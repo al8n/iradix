@@ -775,6 +775,24 @@ where
     self.working.remove::<K, _>(key.components())
   }
 
+  /// Inserts, replaces in place, or removes the entry at `key` in a single lazy trie
+  /// descent by applying `f` to the current value (`Option<V>`).
+  ///
+  /// - `f(None) -> None`: no-op; performs zero copy-on-write and preserves structural sharing.
+  /// - `f(None) -> Some(v)`: inserts `v` (same path-splitting semantics as [`insert`](Self::insert)).
+  /// - `f(Some(old)) -> Some(new)`: replaces `old` in place without unlinking or re-splitting
+  ///   edges; when the leaf node is uniquely owned (refcount 1), `old` is moved into `f`
+  ///   without cloning.
+  /// - `f(Some(old)) -> None`: removes the entry and re-compresses the path (same semantics
+  ///   as [`remove`](Self::remove)).
+  pub fn upsert_with<K, F>(&mut self, key: &K, f: F)
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    self.working.upsert_with::<K, _, _>(key.components(), f);
+  }
+
   /// Removes every *strict* descendant of `key` (the value at `key`, if any, is
   /// kept). Returns the number of values removed. Clones no *removed* value — only
   /// the copy-on-write path to `key` may be duplicated, as in every mutator.

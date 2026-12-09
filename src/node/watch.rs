@@ -1,55 +1,143 @@
-use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
+use std::boxed::Box;
 
 use event_listener::{Event, EventListener};
 
 use super::*;
 
-/// A node's change channel for the `watch` feature: an [`Event`] plus a sticky
-/// `notified` flag. The flag closes the lost-wakeup race — a watcher arms a listener
-/// and then re-checks the flag, while the publish-time notify sets the flag *before*
-/// notifying, so a notify landing between arm and re-check is still observed by the
-/// re-check. The flag is sound precisely because firing happens at *publish*, not at
-/// commit: a node is fired only once the published transition replaced it, so
-/// "fired ⟺ superseded" — a still-current node is never fired, and a lost-CAS tree
-/// (discarded without publishing) fires nothing.
+/// Low-bit tag on [`WatchSlot::state`] marking the slot as fired (sticky).
+///
+/// Sound because [`Event`] has alignment >= 2 (verified at compile time), so any
+/// valid `Box<Event>` pointer has bit 0 cleared.
+const FIRED: usize = 1;
+
+/// A node's change channel for the `watch` feature: a single tagged
+/// [`AtomicPtr<Event>`] that stays `null` (zero heap allocation, 8 bytes inline)
+/// until a reader actually arms a [`Watch`](crate::sync::Watch) on this node.
+///
+/// # State encoding
+///
+/// - `null` (`0`): unarmed, not fired.
+/// - `FIRED` (`1`, no provenance): fired while unarmed; subsequent listeners see
+///   the sticky bit immediately without allocating an [`Event`].
+/// - `ptr` (even, non-null): armed `Box<Event>`, not yet fired.
+/// - `ptr | FIRED` (odd, `> 1`, provenance preserved via [`pointer::map_addr`]):
+///   armed `Box<Event>` that has been fired and woken; kept alive until `Drop` so
+///   concurrent readers in [`listen`](Self::listen) never observe a dangling `&Event`.
+///
+/// The sticky `FIRED` bit closes the lost-wakeup race: a watcher arms a listener
+/// and then re-checks the bit, while the publish-time notify sets the bit *before*
+/// notifying. The flag is sound precisely because firing happens at *publish*, not
+/// at commit: a node is fired only once the published transition replaced it, so
+/// "fired ⟺ superseded".
 ///
 /// Notification is **all-or-nothing per transition**: the publish-time diff
 /// ([`Root::collect_changes`]) first *collects* every changed node's slot and only
 /// then fires them, so a panicking user `Ord`/`PartialEq` during the (fallible)
-/// collect walk aborts it with nothing fired for that transition — never a partial
-/// fire that strands the rest. Supply non-panicking key comparisons, as the mutators
-/// already require. The fire step calls [`Event::notify`], which wakes registered
-/// async wakers; a panicking waker (a `Waker`-contract violation) can abort a fire
-/// mid-loop and is **out of scope**, like a panicking `Drop`.
+/// collect walk aborts it with nothing fired for that transition.
 pub(crate) struct WatchSlot {
-  event: Event,
-  notified: AtomicBool,
+  state: AtomicPtr<Event>,
 }
 
 impl WatchSlot {
   #[inline]
   pub(crate) const fn new() -> Self {
+    const {
+      assert!(core::mem::align_of::<Event>() >= 2);
+    }
     Self {
-      event: Event::new(),
-      notified: AtomicBool::new(false),
+      state: AtomicPtr::new(core::ptr::null_mut()),
     }
   }
 
-  /// Arms a listener, then reads the sticky flag. Returns the listener and whether
-  /// the slot was *already* fired (in which case the caller must not block).
+  /// Arms a listener, then re-checks the sticky `FIRED` bit. Returns `None` if the
+  /// slot was *already* fired (in which case the caller must not block, and no
+  /// `Event` is allocated if the slot fired before anyone watched it).
   #[inline]
-  pub(crate) fn listen(&self) -> (EventListener, bool) {
-    let listener = self.event.listen();
-    let already = self.notified.load(AtomicOrdering::Acquire);
-    (listener, already)
+  pub(crate) fn listen(&self) -> Option<EventListener> {
+    let mut cur = self.state.load(AtomicOrdering::Acquire);
+    let event_ptr = loop {
+      if cur.addr() & FIRED != 0 {
+        return None;
+      }
+      if !cur.is_null() {
+        break cur;
+      }
+      let fresh = Box::into_raw(Box::new(Event::new()));
+      match self.state.compare_exchange(
+        core::ptr::null_mut(),
+        fresh,
+        AtomicOrdering::AcqRel,
+        AtomicOrdering::Acquire,
+      ) {
+        Ok(_) => break fresh,
+        Err(observed) => {
+          // SAFETY: `fresh` was never published to any other thread.
+          unsafe {
+            drop(Box::from_raw(fresh));
+          }
+          cur = observed;
+        }
+      }
+    };
+
+    // SAFETY: `event_ptr` is non-null, properly aligned (`FIRED` bit is 0), came
+    // from `Box::into_raw`, and stays live until `Drop for WatchSlot` (`&mut self`).
+    let event = unsafe { &*event_ptr };
+    let listener = event.listen();
+    if self.state.load(AtomicOrdering::Acquire).addr() & FIRED != 0 {
+      None
+    } else {
+      Some(listener)
+    }
   }
 
-  /// Marks the slot fired (sticky) and wakes every current listener. The store
-  /// precedes the notify so a listener that armed too late still sees the flag.
+  /// Marks the slot fired (sticky) and wakes every current listener. For unwatched
+  /// nodes, sets the `FIRED` sentinel with zero heap allocation and no `Event` wake.
   #[inline]
   pub(crate) fn fire(&self) {
-    self.notified.store(true, AtomicOrdering::Release);
-    self.event.notify(usize::MAX);
+    let mut cur = self.state.load(AtomicOrdering::Acquire);
+    loop {
+      if cur.addr() & FIRED != 0 {
+        return;
+      }
+      let next = if cur.is_null() {
+        core::ptr::without_provenance_mut(FIRED)
+      } else {
+        cur.map_addr(|a| a | FIRED)
+      };
+      match self.state.compare_exchange_weak(
+        cur,
+        next,
+        AtomicOrdering::AcqRel,
+        AtomicOrdering::Acquire,
+      ) {
+        Ok(_) => {
+          if !cur.is_null() {
+            // SAFETY: `cur` is non-null, properly aligned (`FIRED` bit was 0), came
+            // from `Box::into_raw`, and stays live until `Drop for WatchSlot`.
+            let event = unsafe { &*cur };
+            event.notify(usize::MAX);
+          }
+          return;
+        }
+        Err(observed) => cur = observed,
+      }
+    }
+  }
+}
+
+impl Drop for WatchSlot {
+  fn drop(&mut self) {
+    let ptr = *self.state.get_mut();
+    let raw = ptr.map_addr(|a| a & !FIRED);
+    if !raw.is_null() {
+      // SAFETY: `raw` came from `Box::into_raw` with provenance preserved through
+      // `map_addr`, and `&mut self` guarantees exclusive access on drop.
+      unsafe {
+        drop(Box::from_raw(raw));
+      }
+    }
   }
 }
 
@@ -77,7 +165,7 @@ where
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         return &node.watch;
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared == label.len() {
@@ -105,7 +193,7 @@ fn collect_subtree<'a, P, C, V>(
   let mut stack = std::vec![node];
   while let Some(n) = stack.pop() {
     out.push(&n.watch);
-    for edge in &n.children {
+    for edge in n.children() {
       stack.push(&edge.child);
     }
   }
@@ -174,7 +262,7 @@ where
           continue;
         }
         out.push(&base.watch);
-        for be in &base.children {
+        for be in base.children() {
           if let Some(next) = locate(work, &be.label, &be.child) {
             stack.push(next);
           }
@@ -182,7 +270,7 @@ where
       }
       Work::MidEdge(base, suf, w) => {
         out.push(&base.watch);
-        for be in &base.children {
+        for be in base.children() {
           if let Some(next) = locate_edge(suf, w, &be.label, &be.child) {
             stack.push(next);
           }
@@ -190,7 +278,7 @@ where
       }
       Work::Subtree(node) => {
         out.push(&node.watch);
-        for edge in &node.children {
+        for edge in node.children() {
           stack.push(Work::Subtree(&edge.child));
         }
       }
@@ -223,7 +311,7 @@ where
     let Ok(i) = cur.child_index(&rest[0]) else {
       return Some(Work::Subtree(child));
     };
-    let edge = &cur.children[i];
+    let edge = &cur.children()[i];
     let common = common_len(rest, &edge.label);
     if common == edge.label.len() {
       // Consumed the whole work edge; keep descending.
