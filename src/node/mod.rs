@@ -18,7 +18,7 @@
 //! unwinding) and allocation failure (it aborts via the alloc-error handler, not an
 //! unwind), so neither can corrupt the trie by returning mid-operation.
 
-use std::{boxed::Box, vec::Vec};
+use std::vec::Vec;
 
 use core::{cmp::Ordering, ops::Bound};
 
@@ -103,54 +103,21 @@ where
   }
 }
 
-/// Out-of-line branch payload for internal nodes (nodes with >= 1 child edge).
-///
-/// Boxed behind [`Node::branch`] so pure leaves (50–80% of nodes in a typical
-/// radix trie) pay 8 bytes (`None`) instead of 48 bytes of empty `Vec` headers.
-pub(crate) struct Branch<P, C, V>
-where
-  P: SharedPointerKind,
-{
-  pub(crate) children: Children<P, C, V>,
-  /// The packed first components of the child edges — a dense array the child
-  /// search scans instead of striding across the full `Edge` structs and
-  /// dereferencing a label per probe — kept only where that pays.
-  ///
-  /// Invariant: empty iff `children.len() <= FIRSTS_THRESHOLD` (small nodes
-  /// search their edges directly, and their copy-on-write clones allocate
-  /// nothing here); otherwise `firsts.len() == children.len()` with
-  /// `firsts[i] == children[i].label[0]`. Every child mutation maintains this,
-  /// so the search may trust it unconditionally. A `Vec`, so the wide-node
-  /// splices amortize their growth instead of reallocating per insert.
-  pub(crate) firsts: Vec<C>,
-}
-
-impl<P, C, V> Clone for Branch<P, C, V>
-where
-  C: Clone,
-  P: SharedPointerKind,
-{
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      children: self.children.clone(),
-      firsts: self.firsts.clone(),
-    }
-  }
-}
-
-/// A node in the trie. Values are stored inline as `Option<V>`; child edges and
-/// the optional packed first-component index live behind `Option<Box<Branch>>` so
-/// leaf nodes stay compact.
-///
-/// Invariant: `branch.is_some()` implies `!branch.children.is_empty()` — whenever
-/// the last child edge is removed, `branch` is reset to `None`.
+/// A node in the trie. Values are stored inline as `Option<V>`; child edges and the
+/// wide-node packed first-component index live inline as `Vec` so lookups stay
+/// single-hop with no extra pointer indirection.
 pub(crate) struct Node<P, C, V>
 where
   P: SharedPointerKind,
 {
   pub(crate) value: Option<V>,
-  pub(crate) branch: Option<Box<Branch<P, C, V>>>,
+  pub(crate) children: Children<P, C, V>,
+  /// Packed first components of the child edges, populated only when
+  /// `children.len() > FIRSTS_THRESHOLD`.
+  ///
+  /// Invariant: empty iff `children.len() <= FIRSTS_THRESHOLD`; otherwise
+  /// `firsts.len() == children.len()` and `firsts[i] == children[i].label[0]`.
+  pub(crate) firsts: Vec<C>,
   /// This version's change channel. A copy-on-write clone makes a *fresh* slot (a
   /// new version is a new channel); the old node keeps its own, fired when the
   /// publish-time structural diff sees it replaced.
@@ -168,7 +135,8 @@ where
   fn clone(&self) -> Self {
     Self {
       value: self.value.clone(),
-      branch: self.branch.clone(),
+      children: self.children.clone(),
+      firsts: self.firsts.clone(),
       // A COW clone is a new version of this node, so it gets a fresh change
       // channel; the original keeps its own, fired when a publish replaces it.
       #[cfg(feature = "watch")]
@@ -185,7 +153,8 @@ where
   pub(crate) const fn new() -> Self {
     Self {
       value: None,
-      branch: None,
+      children: Vec::new(),
+      firsts: Vec::new(),
       #[cfg(feature = "watch")]
       watch: WatchSlot::new(),
     }
@@ -195,21 +164,19 @@ where
   pub(crate) const fn leaf(value: V) -> Self {
     Self {
       value: Some(value),
-      branch: None,
+      children: Vec::new(),
+      firsts: Vec::new(),
       #[cfg(feature = "watch")]
       watch: WatchSlot::new(),
     }
   }
 
   #[inline]
-  fn with_children(value: Option<V>, children: Children<P, C, V>) -> Self {
-    debug_assert!(!children.is_empty());
+  const fn with_children(value: Option<V>, children: Children<P, C, V>) -> Self {
     Self {
       value,
-      branch: Some(Box::new(Branch {
-        children,
-        firsts: Vec::new(),
-      })),
+      children,
+      firsts: Vec::new(),
       #[cfg(feature = "watch")]
       watch: WatchSlot::new(),
     }
@@ -217,79 +184,55 @@ where
 
   #[inline]
   pub(crate) fn children(&self) -> &[Edge<P, C, V>] {
-    match self.branch.as_deref() {
-      Some(b) => &b.children,
-      None => &[],
-    }
+    &self.children
   }
 
   #[inline]
   pub(crate) fn children_mut(&mut self) -> &mut [Edge<P, C, V>] {
-    match self.branch.as_deref_mut() {
-      Some(b) => &mut b.children,
-      None => &mut [],
-    }
+    &mut self.children
   }
 
   /// Inserts a child edge at `insert_at` and applies the precomputed `firsts` update.
+  #[inline]
   fn insert_child_edge(&mut self, insert_at: usize, edge: Edge<P, C, V>, update: FirstsUpdate<C>) {
-    match self.branch.as_deref_mut() {
-      None => {
-        debug_assert_eq!(insert_at, 0);
-        self.branch = Some(Box::new(Branch {
-          children: std::vec![edge],
-          firsts: Vec::new(),
-        }));
-      }
-      Some(b) => {
-        b.children.insert(insert_at, edge);
-        match update {
-          FirstsUpdate::Keep => {}
-          FirstsUpdate::Build(packed) => b.firsts = packed,
-          FirstsUpdate::Splice(first) => b.firsts.insert(insert_at, first),
-        }
-      }
+    self.children.insert(insert_at, edge);
+    match update {
+      FirstsUpdate::Keep => {}
+      FirstsUpdate::Build(packed) => self.firsts = packed,
+      FirstsUpdate::Splice(first) => self.firsts.insert(insert_at, first),
     }
   }
 
-  /// Removes child edge `i`, restores the `firsts` invariant, and resets `branch`
-  /// to `None` if no children remain. Runs no user code (`C` clone / `Ord`), so it
-  /// is safe in the post-commit no-unwind zone shared with [`normalize_child`].
+  /// Removes child edge `i` and restores the `firsts` invariant (dropping the index
+  /// buffer once fanout falls back to `<= FIRSTS_THRESHOLD`). Runs no user code
+  /// (`C` clone / `Ord`), so it is safe in the post-commit no-unwind zone shared
+  /// with [`normalize_child`].
+  #[inline]
   fn remove_child_edge(&mut self, i: usize) {
-    if let Some(b) = self.branch.as_deref_mut() {
-      b.children.remove(i);
-      if b.children.is_empty() {
-        self.branch = None;
-      } else if b.children.len() <= FIRSTS_THRESHOLD {
-        b.firsts.clear();
-      } else if !b.firsts.is_empty() {
-        b.firsts.remove(i);
-      }
+    self.children.remove(i);
+    if self.children.len() <= FIRSTS_THRESHOLD {
+      self.firsts = Vec::new();
+    } else if !self.firsts.is_empty() {
+      self.firsts.remove(i);
     }
   }
 
   /// Counts values stored in this subtree (this node plus all descendants).
   pub(crate) fn count(&self) -> usize {
     let mut total = usize::from(self.value.is_some());
-    for edge in self.children() {
+    for edge in &self.children {
       total += edge.child.count();
     }
     total
   }
 
-  /// The structure-only slice of the `firsts` and `branch` invariants — non-empty
-  /// `Branch`, threshold, and length agreement. Runs NO user code.
+  /// The structure-only slice of the `firsts` invariant — threshold and length
+  /// agreement. Runs NO user code.
   fn firsts_shape_ok(&self) -> bool {
-    match self.branch.as_deref() {
-      None => true,
-      Some(b) => {
-        !b.children.is_empty()
-          && if b.firsts.is_empty() {
-            b.children.len() <= FIRSTS_THRESHOLD
-          } else {
-            b.children.len() > FIRSTS_THRESHOLD && b.firsts.len() == b.children.len()
-          }
-      }
+    if self.firsts.is_empty() {
+      self.children.len() <= FIRSTS_THRESHOLD
+    } else {
+      self.children.len() > FIRSTS_THRESHOLD && self.firsts.len() == self.children.len()
     }
   }
 
@@ -300,14 +243,9 @@ where
     C: PartialEq,
   {
     self.firsts_shape_ok()
-      && match self.branch.as_deref() {
-        None => true,
-        Some(b) => {
-          b.firsts.is_empty()
-            || core::iter::zip(&b.firsts, &b.children)
-              .all(|(first, edge)| edge.label.first() == Some(first))
-        }
-      }
+      && (self.firsts.is_empty()
+        || core::iter::zip(&self.firsts, &self.children)
+          .all(|(first, edge)| edge.label.first() == Some(first)))
   }
 
   /// The `firsts` change required for inserting at `i` an edge whose label
@@ -317,20 +255,17 @@ where
   where
     C: Clone,
   {
-    let Some(b) = self.branch.as_deref() else {
-      return FirstsUpdate::Keep;
-    };
-    let new_len = b.children.len() + 1;
+    let new_len = self.children.len() + 1;
     if new_len <= FIRSTS_THRESHOLD {
       return FirstsUpdate::Keep;
     }
-    if b.firsts.is_empty() {
+    if self.firsts.is_empty() {
       // Crossing the threshold: build the index from the edges, with the new
       // component already in place.
       let mut packed = Vec::with_capacity(new_len);
-      packed.extend(b.children[..i].iter().map(|edge| edge.label[0].clone()));
+      packed.extend(self.children[..i].iter().map(|edge| edge.label[0].clone()));
       packed.push(first);
-      packed.extend(b.children[i..].iter().map(|edge| edge.label[0].clone()));
+      packed.extend(self.children[i..].iter().map(|edge| edge.label[0].clone()));
       FirstsUpdate::Build(packed)
     } else {
       FirstsUpdate::Splice(first)
@@ -346,14 +281,13 @@ where
   where
     C: PartialEq,
   {
-    let children = self.children();
-    if !is_root && self.value.is_none() && children.len() == 1 {
+    if !is_root && self.value.is_none() && self.children.len() == 1 {
       return false;
     }
     if !self.firsts_synced() {
       return false;
     }
-    for edge in children {
+    for edge in &self.children {
       if edge.label.is_empty() || !edge.child.is_canonical(false) {
         return false;
       }
@@ -377,13 +311,12 @@ where
   /// where the query component is already an owned `C`.
   #[inline]
   pub(crate) fn child_index(&self, first: &C) -> Result<usize, usize> {
-    let Some(b) = self.branch.as_deref() else {
-      return Err(0);
-    };
-    if b.firsts.is_empty() {
-      b.children.binary_search_by(|edge| edge.label[0].cmp(first))
+    if self.firsts.is_empty() {
+      self
+        .children
+        .binary_search_by(|edge| edge.label[0].cmp(first))
     } else {
-      b.firsts.binary_search(first)
+      self.firsts.binary_search(first)
     }
   }
 
@@ -400,14 +333,13 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    let Some(b) = self.branch.as_deref() else {
-      return Err(0);
-    };
-    if b.firsts.is_empty() {
-      b.children
+    if self.firsts.is_empty() {
+      self
+        .children
         .binary_search_by(|edge| K::compare(&edge.label[0], first.clone()))
     } else {
-      b.firsts
+      self
+        .firsts
         .binary_search_by(|stored| K::compare(stored, first.clone()))
     }
   }
@@ -1182,7 +1114,8 @@ where
       // with the unlink (after the fallible make-mut above).
       let removed: usize = node.children().iter().map(|edge| edge.child.count()).sum();
       *len -= removed;
-      node.branch = None;
+      node.children.clear();
+      node.firsts = Vec::new();
       return removed;
     }
 
@@ -1890,13 +1823,7 @@ where
         let child = SharedPointer::make_mut(&mut node.children_mut()[i].child);
         // A single-child node is under the threshold, so it carries no packed
         // index to maintain here; it is dropped right after popping.
-        child
-          .branch
-          .as_deref_mut()
-          .expect("checked exactly one child")
-          .children
-          .pop()
-          .expect("checked exactly one child")
+        child.children.pop().expect("checked exactly one child")
       };
       merged.extend(core::mem::take(&mut node.children_mut()[i].label));
       merged.extend(grandchild_edge.label);
