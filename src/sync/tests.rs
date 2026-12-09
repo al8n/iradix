@@ -1624,3 +1624,130 @@ mod async_timeout {
     assert!(rt.block_on(fut).is_ok());
   }
 }
+
+#[test]
+fn upsert_with_all_transitions_sharing_and_unique_move() {
+  use std::sync::Arc as StdArc;
+
+  // Empty trie None -> None stays empty and canonical.
+  let base: Radix<u8, StdArc<Vec<u32>>> = Radix::new();
+  let mut t = base.txn();
+  t.upsert_with(b"missing".as_slice(), |old| {
+    assert!(old.is_none());
+    None
+  });
+  assert!(t.is_empty());
+
+  // None -> Some inserts new keys and splits edges cleanly.
+  t.upsert_with(b"alpha".as_slice(), |_| Some(StdArc::new(std::vec![1])));
+  t.upsert_with(b"alpine".as_slice(), |_| Some(StdArc::new(std::vec![2])));
+  t.upsert_with(b"beta".as_slice(), |_| Some(StdArc::new(std::vec![3])));
+  let r1 = t.commit();
+  assert_eq!(r1.len(), 3);
+  assert!(r1.is_canonical());
+
+  // None -> None on deep missing and mid-edge keys preserves structural sharing verbatim.
+  let mut t2 = r1.txn();
+  t2.upsert_with(b"alp".as_slice(), |old| {
+    assert!(old.is_none());
+    None
+  });
+  t2.upsert_with(b"alpha/deep".as_slice(), |old| {
+    assert!(old.is_none());
+    None
+  });
+  t2.upsert_with(b"gamma".as_slice(), |old| {
+    assert!(old.is_none());
+    None
+  });
+  let r1_same = t2.commit();
+  assert!(archery::SharedPointer::ptr_eq(
+    &r1.edge_child(&b'a').unwrap(),
+    &r1_same.edge_child(&b'a').unwrap()
+  ));
+  assert!(archery::SharedPointer::ptr_eq(
+    &r1.edge_child(&b'b').unwrap(),
+    &r1_same.edge_child(&b'b').unwrap()
+  ));
+
+  // Some -> Some on shared node isolates r1, then repeated update on the now-unique
+  // working leaf moves `StdArc` with strong_count == 1 (zero clone!).
+  let mut t3 = r1.txn();
+  t3.upsert_with(b"alpha".as_slice(), |old| {
+    let mut arc = old.unwrap();
+    StdArc::make_mut(&mut arc).push(10);
+    Some(arc)
+  });
+  t3.upsert_with(b"alpha".as_slice(), |old| {
+    let mut arc = old.unwrap();
+    assert_eq!(StdArc::strong_count(&arc), 1);
+    StdArc::make_mut(&mut arc).push(20);
+    Some(arc)
+  });
+  // Some -> None removes and re-compresses.
+  t3.upsert_with(b"alpine".as_slice(), |old| {
+    assert_eq!(old.unwrap().as_slice(), &[2]);
+    None
+  });
+  let r2 = t3.commit();
+
+  assert_eq!(r1.get(b"alpha".as_slice()).unwrap().as_slice(), &[1]);
+  assert_eq!(r1.get(b"alpine".as_slice()).unwrap().as_slice(), &[2]);
+  assert_eq!(
+    r2.get(b"alpha".as_slice()).unwrap().as_slice(),
+    &[1, 10, 20]
+  );
+  assert_eq!(r2.get(b"alpine".as_slice()), None);
+  assert_eq!(r2.len(), 2);
+  assert_eq!(r2.count_values(), 2);
+  assert!(r2.is_canonical());
+  // Untouched sibling subtree `b` remains physically shared.
+  assert!(archery::SharedPointer::ptr_eq(
+    &r1.edge_child(&b'b').unwrap(),
+    &r2.edge_child(&b'b').unwrap()
+  ));
+
+  // Verify unsync::Radix::upsert_with parity.
+  let mut u: crate::unsync::Radix<u8, u32> = crate::unsync::Radix::new();
+  u.upsert_with(b"k".as_slice(), |_| None);
+  assert!(u.is_empty());
+  u.upsert_with(b"k".as_slice(), |_| Some(7));
+  u.upsert_with(b"k".as_slice(), |v| Some(v.unwrap() + 1));
+  assert_eq!(u.get(b"k".as_slice()), Some(&8));
+  u.upsert_with(b"k".as_slice(), |_| None);
+  assert!(u.is_empty());
+}
+
+#[cfg(feature = "watch")]
+#[test]
+fn lazy_watch_slot_fires_on_upsert_with_and_stays_quiet_on_noop() {
+  let r0 = build([(b"a", 1), (b"b", 2)]);
+
+  // No-op upsert_with (None -> None) must NOT fire watches.
+  let w_noop = r0.watch(b"a".as_slice());
+  let mut t0 = r0.txn();
+  t0.upsert_with(b"missing".as_slice(), |_| None);
+  let r0_same = t0.commit();
+  r0_same.notify_changes_since(&r0);
+  #[cfg(feature = "std")]
+  assert!(!w_noop.block_wait_timeout(std::time::Duration::ZERO));
+  #[cfg(not(feature = "std"))]
+  let _ = w_noop;
+
+  // In-place Some -> Some upsert_with DOES fire the watched key's slot, while
+  // untouched sibling `b` stays quiet and unwatched nodes fire without allocating.
+  let w_a = r0.watch(b"a".as_slice());
+  let w_b = r0.watch(b"b".as_slice());
+  let mut t1 = r0.txn();
+  t1.upsert_with(b"a".as_slice(), |v| Some(v.unwrap() + 10));
+  let r1 = t1.commit();
+  r1.notify_changes_since(&r0);
+  assert_eq!(r1.get(b"a".as_slice()), Some(&11));
+  #[cfg(feature = "std")]
+  {
+    assert!(w_a.block_wait_timeout(std::time::Duration::ZERO));
+    assert!(!w_b.block_wait_timeout(std::time::Duration::ZERO));
+  }
+  #[cfg(not(feature = "std"))]
+  let _ = (w_a, w_b);
+}
