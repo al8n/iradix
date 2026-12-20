@@ -1213,7 +1213,7 @@ where
     }
 
     if let Some(node) = SharedPointer::get_mut(node_ptr) {
-      let mut guard = NormalizeOnUnwind { node, index: i };
+      let guard = NormalizeOnUnwind { node, index: i };
       let outcome =
         Node::upsert_with::<K, _, _>(&mut guard.node.children_mut()[i].child, key, len, f);
       if outcome != UpsertOutcome::Removed {
