@@ -67,6 +67,53 @@ enum FirstsUpdate<C> {
   Splice(C),
 }
 
+/// Outcome of [`Node::upsert_with`], used by ancestors to decide whether to
+/// copy-on-write or re-compress and by [`Root::upsert_with`] to update `len`
+/// only after all fallible copy-on-write work succeeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpsertOutcome {
+  Unchanged,
+  Inserted,
+  Replaced,
+  Removed,
+}
+
+/// Decrements `*len` if `f(Some(old))` unwinds after taking `node.value` in
+/// place on a uniquely owned target node. Disarmed via [`core::mem::forget`]
+/// on normal return.
+struct DecLenOnUnwind<'a>(&'a mut usize);
+
+impl Drop for DecLenOnUnwind<'_> {
+  fn drop(&mut self) {
+    *self.0 -= 1;
+  }
+}
+
+/// Restores canonical shape at `node.children[index]` when an in-place
+/// `upsert_with` beneath a uniquely owned ancestor removes a value or unwinds
+/// after taking one. Disarmed via [`core::mem::forget`] when no removal occurs.
+struct NormalizeOnUnwind<'a, P, C, V>
+where
+  C: Clone,
+  V: Clone,
+  P: SharedPointerKind,
+{
+  node: &'a mut Node<P, C, V>,
+  index: usize,
+}
+
+impl<P, C, V> Drop for NormalizeOnUnwind<'_, P, C, V>
+where
+  C: Clone,
+  V: Clone,
+  P: SharedPointerKind,
+{
+  fn drop(&mut self) {
+    normalize_child(self.node, self.index);
+    debug_assert!(self.node.firsts_shape_ok());
+  }
+}
+
 #[cfg(feature = "watch")]
 pub(crate) use watch::WatchSlot;
 
@@ -177,6 +224,22 @@ where
       value,
       children,
       firsts: Vec::new(),
+      #[cfg(feature = "watch")]
+      watch: WatchSlot::new(),
+    }
+  }
+
+  /// Clones this node's child edges and `firsts` index with a caller-supplied
+  /// `value` (and a fresh change slot under `watch`), without cloning `self.value`.
+  #[inline]
+  fn clone_with_value(&self, value: Option<V>) -> Self
+  where
+    C: Clone,
+  {
+    Self {
+      value,
+      children: self.children.clone(),
+      firsts: self.firsts.clone(),
       #[cfg(feature = "watch")]
       watch: WatchSlot::new(),
     }
@@ -949,19 +1012,104 @@ where
     Some(removed)
   }
 
+  /// Deletes the value at the components yielded by `key` from the subtree rooted
+  /// at `node_ptr` without returning or cloning the removed value, preserving any
+  /// surviving strict descendants, copying on write, and re-compressing. Returns
+  /// `true` iff a value was present and removed.
+  ///
+  /// Single lazy descent (mirroring [`remove`](Node::remove)): every miss is
+  /// decided on shared nodes before any copy-on-write, so an absent key clones
+  /// nothing and preserves structural sharing. Unlike `remove`, the discarded `V`
+  /// is never cloned even when the matched node is shared (`refcount > 1`): pure
+  /// leaves are unlinked directly from the parent edge, and shared nodes with
+  /// surviving descendants are rebuilt with `value: None` via
+  /// [`clone_with_value`](Node::clone_with_value).
+  ///
+  /// Panic safety matches [`remove`](Node::remove): all fallible work precedes any
+  /// mutation of the live tree, and the caller decrements `len` only on a `true`
+  /// return.
+  pub(crate) fn delete_exact<'k, K, I>(
+    node_ptr: &mut SharedPointer<Node<P, C, V>, P>,
+    key: &mut core::iter::Peekable<I>,
+  ) -> bool
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
+    if key.peek().is_none() {
+      if node_ptr.value.is_none() {
+        return false;
+      }
+      if let Some(node) = SharedPointer::get_mut(node_ptr) {
+        node.value = None;
+      } else {
+        *node_ptr = SharedPointer::new(node_ptr.clone_with_value(None));
+      }
+      return true;
+    }
+
+    let first = key.peek().expect("key has a next component").clone();
+    let Ok(i) = node_ptr.child_index_cmp::<K>(first) else {
+      return false;
+    };
+    {
+      let label = node_ptr.children()[i].label.as_slice();
+      if match_prefix::<K, _>(label, key) != label.len() {
+        return false;
+      }
+    }
+
+    if key.peek().is_none() {
+      let target = &node_ptr.children()[i].child;
+      if target.value.is_none() {
+        return false;
+      }
+      if target.children().is_empty() {
+        let node = SharedPointer::make_mut(node_ptr);
+        node.remove_child_edge(i);
+        debug_assert!(node.firsts_shape_ok());
+        return true;
+      }
+    }
+
+    if let Some(node) = SharedPointer::get_mut(node_ptr) {
+      let deleted = Node::delete_exact::<K, _>(&mut node.children_mut()[i].child, key);
+      if deleted {
+        normalize_child(node, i);
+        debug_assert!(node.firsts_shape_ok());
+      }
+      return deleted;
+    }
+
+    let mut child = node_ptr.children()[i].child.clone();
+    if !Node::delete_exact::<K, _>(&mut child, key) {
+      return false;
+    }
+    let node = SharedPointer::make_mut(node_ptr);
+    node.children_mut()[i].child = child;
+    normalize_child(node, i);
+    debug_assert!(node.firsts_shape_ok());
+    true
+  }
+
   /// Single-descent lazy upsert: inserts, updates in place, or removes the value at
-  /// `key` by applying `f` to `Option<V>`. Returns `true` iff a value was removed
-  /// (signalling the parent to run [`normalize_child`]).
+  /// `key` by applying `f` to `Option<V>`. Returns an [`UpsertOutcome`] telling
+  /// ancestors whether to copy-on-write / normalize and [`Root::upsert_with`] how
+  /// to adjust `len` once all fallible copy-on-write work succeeds.
   ///
   /// When `f(None) -> None`, performs zero `make_mut` along the entire path. When
-  /// the target leaf is uniquely owned (`rc == 1`), moves the old value into `f`
-  /// without cloning so callers (e.g. copy-on-write buckets) preserve refcount 1.
-  pub(crate) fn upsert_with<'k, K, I, F>(
+  /// the target node is uniquely owned (`rc == 1`), moves the old value into `f`
+  /// without cloning so callers (e.g. copy-on-write buckets) preserve refcount 1;
+  /// unwind guards restore canonical shape and decrement `len` if `f` panics after
+  /// taking the value. When the target node is shared, builds the replacement node
+  /// via [`clone_with_value`](Node::clone_with_value) so `V` is cloned only once
+  /// (for `f`), never a second time for the discarded slot.
+  fn upsert_with<'k, K, I, F>(
     node_ptr: &mut SharedPointer<Node<P, C, V>, P>,
     key: &mut core::iter::Peekable<I>,
     len: &mut usize,
     f: F,
-  ) -> bool
+  ) -> UpsertOutcome
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
@@ -970,22 +1118,24 @@ where
     if key.peek().is_none() {
       if node_ptr.value.is_none() {
         let Some(value) = f(None) else {
-          return false;
+          return UpsertOutcome::Unchanged;
         };
         SharedPointer::make_mut(node_ptr).value = Some(value);
-        *len += 1;
-        return false;
+        return UpsertOutcome::Inserted;
       }
 
       if let Some(node) = SharedPointer::get_mut(node_ptr) {
         let old = node.value.take().expect("checked value.is_some()");
-        *len -= 1;
-        if let Some(new_val) = f(Some(old)) {
-          node.value = Some(new_val);
-          *len += 1;
-          return false;
-        }
-        return true;
+        let guard = DecLenOnUnwind(len);
+        let next = f(Some(old));
+        core::mem::forget(guard);
+        return match next {
+          Some(new_val) => {
+            node.value = Some(new_val);
+            UpsertOutcome::Replaced
+          }
+          None => UpsertOutcome::Removed,
+        };
       }
 
       let old = node_ptr
@@ -994,19 +1144,20 @@ where
         .expect("checked value.is_some()")
         .clone();
       let next = f(Some(old));
-      let removed = next.is_none();
-      SharedPointer::make_mut(node_ptr).value = next;
-      if removed {
-        *len -= 1;
-      }
-      return removed;
+      let outcome = if next.is_none() {
+        UpsertOutcome::Removed
+      } else {
+        UpsertOutcome::Replaced
+      };
+      *node_ptr = SharedPointer::new(node_ptr.clone_with_value(next));
+      return outcome;
     }
 
     let first = key.peek().expect("key has a next component").clone();
     let i = match node_ptr.child_index_cmp::<K>(first) {
       Err(insert_at) => {
         let Some(value) = f(None) else {
-          return false;
+          return UpsertOutcome::Unchanged;
         };
         let label: Label<C> = key.map(K::to_owned).collect();
         let update = node_ptr.firsts_with_inserted(insert_at, label[0].clone());
@@ -1016,9 +1167,8 @@ where
         };
         let node = SharedPointer::make_mut(node_ptr);
         node.insert_child_edge(insert_at, edge, update);
-        *len += 1;
         debug_assert!(node.firsts_shape_ok());
-        return false;
+        return UpsertOutcome::Inserted;
       }
       Ok(i) => i,
     };
@@ -1030,7 +1180,7 @@ where
 
     if shared != label_len {
       let Some(value) = f(None) else {
-        return false;
+        return UpsertOutcome::Unchanged;
       };
       let key_rest: Label<C> = key.map(K::to_owned).collect();
       let (head, tail) = node_ptr.children()[i].label.split_at(shared);
@@ -1058,32 +1208,32 @@ where
         label: head,
         child: SharedPointer::new(mid_node),
       };
-      *len += 1;
       debug_assert!(node.firsts_shape_ok());
-      return false;
+      return UpsertOutcome::Inserted;
     }
 
     if let Some(node) = SharedPointer::get_mut(node_ptr) {
-      let removed = Node::upsert_with::<K, _, _>(&mut node.children_mut()[i].child, key, len, f);
-      if removed {
-        normalize_child(node, i);
-        debug_assert!(node.firsts_shape_ok());
+      let mut guard = NormalizeOnUnwind { node, index: i };
+      let outcome =
+        Node::upsert_with::<K, _, _>(&mut guard.node.children_mut()[i].child, key, len, f);
+      if outcome != UpsertOutcome::Removed {
+        core::mem::forget(guard);
       }
-      return removed;
+      return outcome;
     }
 
     let mut child = node_ptr.children()[i].child.clone();
-    let removed = Node::upsert_with::<K, _, _>(&mut child, key, len, f);
-    if SharedPointer::ptr_eq(&child, &node_ptr.children()[i].child) {
-      return false;
+    let outcome = Node::upsert_with::<K, _, _>(&mut child, key, len, f);
+    if outcome == UpsertOutcome::Unchanged {
+      return UpsertOutcome::Unchanged;
     }
     let node = SharedPointer::make_mut(node_ptr);
     node.children_mut()[i].child = child;
-    if removed {
+    if outcome == UpsertOutcome::Removed {
       normalize_child(node, i);
     }
     debug_assert!(node.firsts_shape_ok());
-    removed
+    outcome
   }
 
   /// Unlinks every strict descendant of `key` under `node_ptr`, copying on write
@@ -1529,6 +1679,33 @@ where
     removed
   }
 
+  /// Deletes the value at exactly the components yielded by `key`, preserving any
+  /// surviving strict descendants, and returns `true` iff a value was removed.
+  ///
+  /// Like [`remove`](Root::remove), this is a single lazy descent that avoids
+  /// copy-on-write on a miss. Unlike `remove`, it never clones the discarded value
+  /// even when the matched node is shared between snapshots.
+  pub(crate) fn delete_exact<'k, K, I>(&mut self, key: I) -> bool
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
+    let Some(root) = self.root.as_mut() else {
+      return false;
+    };
+    let mut key = key.peekable();
+    if key.peek().is_none() && root.value.is_some() && root.children().is_empty() {
+      self.root = None;
+      self.len = 0;
+      return true;
+    }
+    let deleted = Node::delete_exact::<K, _>(root, &mut key);
+    if deleted {
+      self.len -= 1;
+    }
+    deleted
+  }
+
   /// Inserts, updates in place, or removes the entry at `key` in a single lazy
   /// descent by applying `f` to `Option<V>`.
   pub(crate) fn upsert_with<'k, K, I, F>(&mut self, key: I, f: F)
@@ -1547,7 +1724,11 @@ where
       }
       return;
     };
-    Node::upsert_with::<K, _, _>(root, &mut key, &mut self.len, f);
+    match Node::upsert_with::<K, _, _>(root, &mut key, &mut self.len, f) {
+      UpsertOutcome::Inserted => self.len += 1,
+      UpsertOutcome::Removed => self.len -= 1,
+      UpsertOutcome::Unchanged | UpsertOutcome::Replaced => {}
+    }
   }
 
   /// Removes every *strict* descendant of the components yielded by `make_key`

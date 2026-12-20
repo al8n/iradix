@@ -451,6 +451,7 @@ prop_compose! {
 enum Op {
   Insert(Vec<u8>, u32),
   Remove(Vec<u8>),
+  DeleteExact(Vec<u8>),
   RemoveDescendants(Vec<u8>),
 }
 
@@ -458,6 +459,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
   prop_oneof![
     (key_strategy(), 0u32..1000).prop_map(|(k, v)| Op::Insert(k, v)),
     key_strategy().prop_map(Op::Remove),
+    key_strategy().prop_map(Op::DeleteExact),
     key_strategy().prop_map(Op::RemoveDescendants),
   ]
 }
@@ -523,6 +525,11 @@ proptest! {
           let model_old = model.remove(&k);
           prop_assert_eq!(trie_old, model_old);
         }
+        Op::DeleteExact(k) => {
+          let deleted = trie.delete_exact(k.as_slice());
+          let expected = model.remove(&k).is_some();
+          prop_assert_eq!(deleted, expected);
+        }
         Op::RemoveDescendants(k) => {
           let n = trie.remove_descendants(k.as_slice());
           let m = model_remove_descendants(&mut model, &k);
@@ -576,6 +583,7 @@ proptest! {
       match op {
         Op::Insert(k, v) => { trie.insert(&k, v); }
         Op::Remove(k) => { trie.remove(k.as_slice()); }
+        Op::DeleteExact(k) => { trie.delete_exact(k.as_slice()); }
         Op::RemoveDescendants(k) => { trie.remove_descendants(k.as_slice()); }
       }
     }
@@ -1901,4 +1909,266 @@ fn drain_prefix_panic_in_value_clone_keeps_trie_intact() {
   assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&ValBomb(3)));
   assert_eq!(t.len(), 3);
   assert_eq!(t.count_values(), 3);
+}
+
+// ----- delete_exact, upsert_with, and wide-node coverage ------------------
+
+#[derive(Debug)]
+struct UnsyncCountVal {
+  val: u32,
+  clones: std::rc::Rc<Cell<usize>>,
+}
+
+impl UnsyncCountVal {
+  fn new(val: u32, clones: &std::rc::Rc<Cell<usize>>) -> Self {
+    Self {
+      val,
+      clones: std::rc::Rc::clone(clones),
+    }
+  }
+}
+
+impl Clone for UnsyncCountVal {
+  fn clone(&self) -> Self {
+    self.clones.set(self.clones.get() + 1);
+    Self {
+      val: self.val,
+      clones: std::rc::Rc::clone(&self.clones),
+    }
+  }
+}
+
+#[test]
+fn delete_exact_empty_missing_root_and_zero_clones_on_shared() {
+  use std::rc::Rc;
+
+  let clones = Rc::new(Cell::new(0usize));
+  let cv = |v: u32| UnsyncCountVal::new(v, &clones);
+
+  // Empty trie misses cleanly.
+  let mut t: Radix<u8, UnsyncCountVal> = Radix::new();
+  assert!(!t.delete_exact(b"x".as_slice()));
+  assert!(!t.delete_exact(b"".as_slice()));
+  assert!(t.is_empty());
+
+  // Sole empty root key deleted from shared trie with zero value clones.
+  t.insert(b"".as_slice(), cv(1));
+  let snap_solo = t.clone();
+  assert!(t.delete_exact(b"".as_slice()));
+  assert!(t.is_empty());
+  assert_eq!(snap_solo.get(b"".as_slice()).unwrap().val, 1);
+  assert_eq!(clones.get(), 0);
+
+  // Root key with surviving children deleted from shared trie with zero value clones.
+  let mut t: Radix<u8, UnsyncCountVal> = Radix::new();
+  t.insert(b"".as_slice(), cv(10));
+  t.insert(b"a".as_slice(), cv(11));
+  t.insert(b"b".as_slice(), cv(12));
+  let snap_root = t.clone();
+  assert!(t.delete_exact(b"".as_slice()));
+  assert!(t.get(b"".as_slice()).is_none());
+  assert_eq!(t.get(b"a".as_slice()).unwrap().val, 11);
+  assert_eq!(t.get(b"b".as_slice()).unwrap().val, 12);
+  assert_eq!(t.len(), 2);
+  assert!(t.is_canonical());
+  assert_eq!(snap_root.get(b"".as_slice()).unwrap().val, 10);
+  assert_eq!(clones.get(), 0);
+
+  // Shared internal node with 2 surviving children: zero clones of V.
+  let mut t: Radix<u8, UnsyncCountVal> = Radix::new();
+  t.insert(b"a".as_slice(), cv(1));
+  t.insert(b"ab".as_slice(), cv(2));
+  t.insert(b"ac".as_slice(), cv(3));
+  t.insert(b"b".as_slice(), cv(4));
+  let snap = t.clone();
+
+  // Missing keys on shared trie preserve sharing and clone nothing.
+  assert!(!t.delete_exact(b"".as_slice()));
+  assert!(!t.delete_exact(b"z".as_slice()));
+  assert!(!t.delete_exact(b"ax".as_slice()));
+  assert!(SharedPointer::ptr_eq(
+    &snap.edge_child(&b'a').unwrap(),
+    &t.edge_child(&b'a').unwrap()
+  ));
+  assert_eq!(clones.get(), 0);
+
+  assert!(t.delete_exact(b"a".as_slice()));
+  assert!(t.get(b"a".as_slice()).is_none());
+  assert_eq!(t.get(b"ab".as_slice()).unwrap().val, 2);
+  assert_eq!(t.get(b"ac".as_slice()).unwrap().val, 3);
+  assert_eq!(t.len(), 3);
+  assert_eq!(t.count_values(), 3);
+  assert!(t.is_canonical());
+  assert_eq!(snap.get(b"a".as_slice()).unwrap().val, 1);
+  assert_eq!(clones.get(), 0);
+
+  // Deleting an already-valueless split node returns false and keeps sharing.
+  let snap2 = t.clone();
+  assert!(!t.delete_exact(b"a".as_slice()));
+  assert!(SharedPointer::ptr_eq(
+    &snap2.edge_child(&b'a').unwrap(),
+    &t.edge_child(&b'a').unwrap()
+  ));
+  assert_eq!(clones.get(), 0);
+
+  // Shared internal node with 1 surviving child: edge re-compresses with zero V clones.
+  let mut t: Radix<u8, UnsyncCountVal> = Radix::new();
+  t.insert(b"a".as_slice(), cv(1));
+  t.insert(b"abc".as_slice(), cv(2));
+  let snap_single = t.clone();
+  assert!(t.delete_exact(b"a".as_slice()));
+  assert!(t.get(b"a".as_slice()).is_none());
+  assert_eq!(t.get(b"abc".as_slice()).unwrap().val, 2);
+  assert_eq!(t.len(), 1);
+  assert_eq!(t.root_child_count(), 1);
+  assert!(t.is_canonical());
+  assert_eq!(snap_single.get(b"a".as_slice()).unwrap().val, 1);
+  assert_eq!(clones.get(), 0);
+
+  // Unique merge moves labels with zero C clones and zero V clones.
+  let mut t: Radix<KeyBomb, ValBomb> = Radix::new();
+  t.insert(&key(&[1, 2]), ValBomb(10));
+  t.insert(&key(&[1, 2, 3]), ValBomb(20));
+  KEY_FUSE.with(|c| c.set(Some(0)));
+  VAL_FUSE.with(|c| c.set(Some(0)));
+  let r = catch_unwind(AssertUnwindSafe(|| t.delete_exact(key(&[1, 2]).as_slice())));
+  KEY_FUSE.with(|c| c.set(None));
+  VAL_FUSE.with(|c| c.set(None));
+  assert_eq!(r.ok(), Some(true));
+  assert_eq!(t.len(), 1);
+  assert_eq!(t.root_child_count(), 1);
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&ValBomb(20)));
+  assert!(t.is_canonical());
+}
+
+#[test]
+fn delete_exact_panic_in_make_mut_keeps_len() {
+  let mut t: Radix<KeyBomb, ValBomb> = Radix::new();
+  t.insert(&key(&[1]), ValBomb(1));
+  t.insert(&key(&[1, 2]), ValBomb(2));
+  t.insert(&key(&[1, 2, 3]), ValBomb(3));
+  let snap = t.clone();
+
+  VAL_FUSE.with(|c| c.set(Some(0)));
+  let r = catch_unwind(AssertUnwindSafe(|| t.delete_exact(key(&[1, 2]).as_slice())));
+  VAL_FUSE.with(|c| c.set(None));
+  assert!(r.is_err());
+  assert_eq!(t.len(), 3);
+  assert_eq!(t.count_values(), 3);
+  assert_eq!(t.get(key(&[1, 2]).as_slice()), Some(&ValBomb(2)));
+
+  KEY_FUSE.with(|c| c.set(Some(0)));
+  let r = catch_unwind(AssertUnwindSafe(|| {
+    t.delete_exact(key(&[1, 2, 3]).as_slice())
+  }));
+  KEY_FUSE.with(|c| c.set(None));
+  assert!(r.is_err());
+  assert_eq!(t.len(), 3);
+  assert_eq!(t.count_values(), 3);
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&ValBomb(3)));
+  drop(snap);
+}
+
+#[test]
+fn upsert_with_panic_safety_and_branches_on_unsync() {
+  let mut t: Trie = Radix::new();
+  t.upsert_with(b"alpha".as_slice(), |_| Some(1));
+  t.upsert_with(b"alpine".as_slice(), |_| Some(2));
+  t.upsert_with(b"beta".as_slice(), |_| Some(3));
+  t.upsert_with(b"alp".as_slice(), |_| Some(4));
+  t.upsert_with(b"be".as_slice(), |_| Some(5));
+  t.upsert_with(b"bale".as_slice(), |_| Some(6));
+  t.upsert_with(b"alx".as_slice(), |_| None);
+  assert_eq!(t.len(), 6);
+  assert!(t.is_canonical());
+
+  // Unique callback panic removes the moved value cleanly, keeping canonical shape and len.
+  let r = catch_unwind(AssertUnwindSafe(|| {
+    t.upsert_with(b"alp".as_slice(), |_| panic!("boom"));
+  }));
+  assert!(r.is_err());
+  assert_eq!(t.len(), 5);
+  assert_eq!(t.count_values(), 5);
+  assert!(t.is_canonical());
+
+  let r = catch_unwind(AssertUnwindSafe(|| {
+    t.upsert_with(b"alpha".as_slice(), |_| panic!("boom"));
+  }));
+  assert!(r.is_err());
+  assert_eq!(t.len(), 4);
+  assert_eq!(t.count_values(), 4);
+  assert!(t.is_canonical());
+  assert_eq!(t.minimum(), Some((bytes(b"alpine"), &2)));
+}
+
+#[test]
+fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
+  // Exceed FIRSTS_THRESHOLD (8) to exercise `FirstsUpdate::Build`, `FirstsUpdate::Splice`,
+  // wide-node `firsts` binary search (`child_index` & `child_index_cmp`), `firsts.clone()`,
+  // `firsts.remove(i)` (staying > 8), and dropping `firsts` back to empty (<= 8).
+  let mut t: Trie = Radix::new();
+  for idx in 0u8..10 {
+    let k = [b'a' + idx, b'0'];
+    assert_eq!(t.insert(k.as_slice(), u32::from(idx)), None);
+    assert!(t.is_canonical());
+  }
+  // Cross further via upsert_with (hits `FirstsUpdate::Splice` through upsert_with).
+  for idx in 10u8..12 {
+    let k = [b'a' + idx, b'0'];
+    t.upsert_with(k.as_slice(), |old| {
+      assert!(old.is_none());
+      Some(u32::from(idx))
+    });
+    assert!(t.is_canonical());
+  }
+  assert_eq!(t.len(), 12);
+  assert_eq!(t.root_child_count(), 12);
+
+  // Exercise wide `child_index_cmp` (get) and wide `child_index` (range / range_rev).
+  for idx in 0u8..12 {
+    let k = [b'a' + idx, b'0'];
+    assert_eq!(t.get(k.as_slice()), Some(&u32::from(idx)));
+  }
+  let mid_fwd: Vec<u32> = t
+    .range::<[u8], _>((
+      Bound::Included(b"d0".as_slice()),
+      Bound::Included(b"i0".as_slice()),
+    ))
+    .map(|(_, v)| *v)
+    .collect();
+  assert_eq!(mid_fwd, vec![3, 4, 5, 6, 7, 8]);
+  let mid_rev: Vec<u32> = t
+    .range_rev::<[u8], _>((
+      Bound::Included(b"d0".as_slice()),
+      Bound::Included(b"i0".as_slice()),
+    ))
+    .map(|(_, v)| *v)
+    .collect();
+  assert_eq!(mid_rev, vec![8, 7, 6, 5, 4, 3]);
+
+  // Snapshot shares the wide root (exercises `firsts.clone()` on subsequent COW).
+  let snap = t.clone();
+
+  // Remove while staying > 8 children (exercises `firsts.remove(i)`).
+  assert!(t.delete_exact(b"a0".as_slice())); // 12 -> 11
+  assert!(t.is_canonical());
+  t.upsert_with(b"b0".as_slice(), |old| {
+    assert_eq!(old, Some(1));
+    None
+  }); // 11 -> 10
+  assert!(t.is_canonical());
+  assert_eq!(t.remove(b"c0".as_slice()), Some(2)); // 10 -> 9
+  assert!(t.is_canonical());
+  assert_eq!(t.delete_prefix(b"d0".as_slice()), 1); // 9 -> 8 (drops `firsts`)
+  assert!(t.is_canonical());
+  assert_eq!(t.len(), 8);
+  assert_eq!(t.count_values(), 8);
+
+  // Snapshot remains completely untouched with all 12 entries.
+  assert_eq!(snap.len(), 12);
+  assert!(snap.is_canonical());
+  for idx in 0u8..12 {
+    let k = [b'a' + idx, b'0'];
+    assert_eq!(snap.get(k.as_slice()), Some(&u32::from(idx)));
+  }
 }

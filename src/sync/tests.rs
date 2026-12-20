@@ -470,6 +470,7 @@ prop_compose! {
 enum Op {
   Insert(Vec<u8>, u32),
   Remove(Vec<u8>),
+  DeleteExact(Vec<u8>),
   RemoveDescendants(Vec<u8>),
 }
 
@@ -477,6 +478,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
   prop_oneof![
     (key_strategy(), 0u32..1000).prop_map(|(k, v)| Op::Insert(k, v)),
     key_strategy().prop_map(Op::Remove),
+    key_strategy().prop_map(Op::DeleteExact),
     key_strategy().prop_map(Op::RemoveDescendants),
   ]
 }
@@ -522,6 +524,9 @@ proptest! {
         }
         Op::Remove(k) => {
           prop_assert_eq!(txn.remove(k.as_slice()), model.remove(&k));
+        }
+        Op::DeleteExact(k) => {
+          prop_assert_eq!(txn.delete_exact(k.as_slice()), model.remove(&k).is_some());
         }
         Op::RemoveDescendants(k) => {
           prop_assert_eq!(
@@ -1552,6 +1557,108 @@ mod watch {
     drop_deep(base);
     drop_deep(r1);
   }
+
+  #[test]
+  fn watch_fires_on_delete_exact_leaf_and_sibling_stays_quiet() {
+    let r0 = build([(b"a", 1), (b"b", 2)]);
+    let wa = r0.watch(b"a".as_slice());
+    let wb = r0.watch(b"b".as_slice());
+    let mut t = r0.txn();
+    assert!(t.delete_exact(b"a".as_slice()));
+    let r1 = t.commit();
+    r1.notify_changes_since(&r0);
+    assert!(wa.block_wait_timeout(FIRED));
+    assert!(!wb.block_wait_timeout(QUIET));
+  }
+
+  #[test]
+  fn watch_fires_on_delete_exact_internal_and_recompressed_descendant_stays_quiet() {
+    // Deleting "a" merges "a" + "bc" into "abc" while reusing the "abc" node:
+    // watch on "a" fires, while watches on "abc" and untouched sibling "b" stay quiet.
+    let r0 = build([(b"a", 1), (b"abc", 3), (b"b", 2)]);
+    let wa = r0.watch(b"a".as_slice());
+    let wabc = r0.watch(b"abc".as_slice());
+    let wb = r0.watch(b"b".as_slice());
+    let mut t = r0.txn();
+    assert!(t.delete_exact(b"a".as_slice()));
+    let r1 = t.commit();
+    r1.notify_changes_since(&r0);
+    assert!(wa.block_wait_timeout(FIRED));
+    assert!(!wabc.block_wait_timeout(QUIET));
+    assert!(!wb.block_wait_timeout(QUIET));
+  }
+
+  #[test]
+  fn watch_fires_on_delete_exact_internal_multi_child_descendants_stay_quiet() {
+    let r0 = build([(b"a", 1), (b"ab", 2), (b"ac", 3)]);
+    let wa = r0.watch(b"a".as_slice());
+    let wab = r0.watch(b"ab".as_slice());
+    let wac = r0.watch(b"ac".as_slice());
+    let mut t = r0.txn();
+    assert!(t.delete_exact(b"a".as_slice()));
+    let r1 = t.commit();
+    r1.notify_changes_since(&r0);
+    assert!(wa.block_wait_timeout(FIRED));
+    assert!(!wab.block_wait_timeout(QUIET));
+    assert!(!wac.block_wait_timeout(QUIET));
+  }
+
+  #[test]
+  fn watch_fires_on_delete_exact_sole_root_key_and_noop_stays_quiet() {
+    let r0 = build([(b"", 1)]);
+    let w_noop = r0.watch(b"".as_slice());
+    let mut t_noop = r0.txn();
+    assert!(!t_noop.delete_exact(b"missing".as_slice()));
+    let r0_same = t_noop.commit();
+    r0_same.notify_changes_since(&r0);
+    assert!(!w_noop.block_wait_timeout(QUIET));
+
+    let w_del = r0.watch(b"".as_slice());
+    let mut t = r0.txn();
+    assert!(t.delete_exact(b"".as_slice()));
+    let r1 = t.commit();
+    assert!(r1.is_empty());
+    r1.notify_changes_since(&r0);
+    assert!(w_del.block_wait_timeout(FIRED));
+  }
+
+  #[test]
+  #[cfg_attr(miri, ignore = "multi-thread barrier race loop")]
+  fn watch_slot_concurrent_listen_and_fire() {
+    use std::sync::Barrier;
+
+    const ROUNDS: usize = 512;
+    let slots: Vec<WatchSlot> = (0..ROUNDS).map(|_| WatchSlot::new()).collect();
+    let barrier = Barrier::new(3);
+
+    std::thread::scope(|s| {
+      for _ in 0..2 {
+        let slots = &slots;
+        let barrier = &barrier;
+        s.spawn(move || {
+          for slot in slots {
+            barrier.wait();
+            if let Some(listener) = slot.listen() {
+              assert!(
+                listener.wait_timeout(FIRED).is_some(),
+                "a concurrent listen/fire race must never lose a wakeup"
+              );
+            }
+          }
+        });
+      }
+      {
+        let slots = &slots;
+        let barrier = &barrier;
+        s.spawn(move || {
+          for slot in slots {
+            barrier.wait();
+            slot.fire();
+          }
+        });
+      }
+    });
+  }
 }
 
 // Async, runtime-agnostic timeout via agnostic-lite's `RuntimeLite` (here the tokio
@@ -1750,4 +1857,358 @@ fn lazy_watch_slot_fires_on_upsert_with_and_stays_quiet_on_noop() {
   }
   #[cfg(not(feature = "std"))]
   let _ = (w_a, w_b);
+}
+
+#[cfg(feature = "watch")]
+#[test]
+fn watch_slot_fire_idempotent_unwatched_and_watched() {
+  // Firing an unwatched slot twice is a no-op on the second call and stays fired.
+  let unwatched = WatchSlot::new();
+  unwatched.fire();
+  unwatched.fire();
+  assert!(unwatched.listen().is_none());
+
+  // Arming two listeners shares the lazily allocated Event; firing twice is idempotent.
+  let watched = WatchSlot::new();
+  let l1 = watched.listen().expect("first listener armed");
+  let l2 = watched.listen().expect("second listener reuses event");
+  watched.fire();
+  watched.fire();
+  assert!(watched.listen().is_none());
+  drop((l1, l2));
+}
+
+#[derive(Debug)]
+struct CountingVal {
+  val: u32,
+  clones: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+}
+
+impl CountingVal {
+  fn new(val: u32, clones: &std::sync::Arc<core::sync::atomic::AtomicUsize>) -> Self {
+    Self {
+      val,
+      clones: std::sync::Arc::clone(clones),
+    }
+  }
+}
+
+impl Clone for CountingVal {
+  fn clone(&self) -> Self {
+    self
+      .clones
+      .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Self {
+      val: self.val,
+      clones: std::sync::Arc::clone(&self.clones),
+    }
+  }
+}
+
+#[test]
+fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
+  use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+  use std::sync::Arc as StdArc;
+
+  let clones = StdArc::new(AtomicUsize::new(0));
+  let cv = |v: u32| CountingVal::new(v, &clones);
+
+  // Empty trie misses cleanly.
+  let empty: Radix<u8, CountingVal> = Radix::new();
+  let mut t = empty.txn();
+  assert!(!t.delete_exact(b"missing".as_slice()));
+  assert!(!t.delete_exact(b"".as_slice()));
+  assert!(t.is_empty());
+
+  // Sole empty root key deleted from shared snapshot with zero value clones.
+  t.insert(b"".as_slice(), cv(1));
+  let solo_root = t.commit();
+  let mut t = solo_root.txn();
+  assert!(t.delete_exact(b"".as_slice()));
+  let after_solo = t.commit();
+  assert!(after_solo.is_empty());
+  assert_eq!(solo_root.get(b"".as_slice()).unwrap().val, 1);
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  // Root key with surviving children deleted from shared snapshot with zero value clones.
+  let root_with_children = {
+    let mut t = Radix::<u8, CountingVal>::new().txn();
+    t.insert(b"".as_slice(), cv(10));
+    t.insert(b"a".as_slice(), cv(11));
+    t.insert(b"b".as_slice(), cv(12));
+    t.commit()
+  };
+  let mut t = root_with_children.txn();
+  assert!(t.delete_exact(b"".as_slice()));
+  let after_root = t.commit();
+  assert!(after_root.get(b"".as_slice()).is_none());
+  assert_eq!(after_root.get(b"a".as_slice()).unwrap().val, 11);
+  assert_eq!(after_root.get(b"b".as_slice()).unwrap().val, 12);
+  assert_eq!(after_root.len(), 2);
+  assert_eq!(after_root.count_values(), 2);
+  assert!(after_root.is_canonical());
+  assert_eq!(root_with_children.get(b"".as_slice()).unwrap().val, 10);
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  // Shared internal node with 2 surviving children: zero clones of discarded or child V.
+  let multi = {
+    let mut t = Radix::<u8, CountingVal>::new().txn();
+    t.insert(b"a".as_slice(), cv(1));
+    t.insert(b"ab".as_slice(), cv(2));
+    t.insert(b"ac".as_slice(), cv(3));
+    t.insert(b"z".as_slice(), cv(9));
+    t.commit()
+  };
+  // Missing keys on shared snapshot preserve structural sharing and clone nothing.
+  let mut t_miss = multi.txn();
+  assert!(!t_miss.delete_exact(b"".as_slice()));
+  assert!(!t_miss.delete_exact(b"nope".as_slice()));
+  assert!(!t_miss.delete_exact(b"ax".as_slice()));
+  assert!(!t_miss.delete_exact(b"ab/deep".as_slice()));
+  let multi_same = t_miss.commit();
+  assert!(SharedPointer::ptr_eq(
+    &multi.edge_child(&b'a').unwrap(),
+    &multi_same.edge_child(&b'a').unwrap()
+  ));
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  let mut t = multi.txn();
+  assert!(t.delete_exact(b"a".as_slice()));
+  let after_multi = t.commit();
+  assert!(after_multi.get(b"a".as_slice()).is_none());
+  assert_eq!(after_multi.get(b"ab".as_slice()).unwrap().val, 2);
+  assert_eq!(after_multi.get(b"ac".as_slice()).unwrap().val, 3);
+  assert_eq!(after_multi.get(b"z".as_slice()).unwrap().val, 9);
+  assert_eq!(after_multi.len(), 3);
+  assert_eq!(after_multi.count_values(), 3);
+  assert!(after_multi.is_canonical());
+  assert!(SharedPointer::ptr_eq(
+    &multi.edge_child(&b'z').unwrap(),
+    &after_multi.edge_child(&b'z').unwrap()
+  ));
+  assert_eq!(multi.get(b"a".as_slice()).unwrap().val, 1);
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  // Deleting an already-valueless split node ("a" in after_multi) returns false with 0 clones.
+  let mut t_valueless = after_multi.txn();
+  assert!(!t_valueless.delete_exact(b"a".as_slice()));
+  let after_valueless = t_valueless.commit();
+  assert!(SharedPointer::ptr_eq(
+    &after_multi.edge_child(&b'a').unwrap(),
+    &after_valueless.edge_child(&b'a').unwrap()
+  ));
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  // Shared internal node with 1 surviving child: edge re-compresses with 0 value clones.
+  let single_child = {
+    let mut t = Radix::<u8, CountingVal>::new().txn();
+    t.insert(b"a".as_slice(), cv(1));
+    t.insert(b"abc".as_slice(), cv(2));
+    t.commit()
+  };
+  let mut t = single_child.txn();
+  assert!(t.delete_exact(b"a".as_slice()));
+  let after_single = t.commit();
+  assert!(after_single.get(b"a".as_slice()).is_none());
+  assert_eq!(after_single.get(b"abc".as_slice()).unwrap().val, 2);
+  assert_eq!(after_single.len(), 1);
+  assert_eq!(after_single.count_values(), 1);
+  assert!(after_single.is_canonical());
+  assert_eq!(single_child.get(b"a".as_slice()).unwrap().val, 1);
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  // Shared pure leaf under a valueless split node: unlinked directly, re-compressed, 0 clones.
+  let split_leaves = {
+    let mut t = Radix::<u8, CountingVal>::new().txn();
+    t.insert(b"ab/x".as_slice(), cv(1));
+    t.insert(b"ab/y".as_slice(), cv(2));
+    t.commit()
+  };
+  let mut t = split_leaves.txn();
+  assert!(t.delete_exact(b"ab/x".as_slice()));
+  let after_leaf = t.commit();
+  assert!(after_leaf.get(b"ab/x".as_slice()).is_none());
+  assert_eq!(after_leaf.get(b"ab/y".as_slice()).unwrap().val, 2);
+  assert_eq!(after_leaf.len(), 1);
+  assert_eq!(after_leaf.count_values(), 1);
+  assert!(after_leaf.is_canonical());
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+
+  // Unique (unshared) in-place delete_exact covers get_mut branches (hit, miss, re-compress).
+  let mut uniq = Radix::<u8, CountingVal>::new().txn();
+  uniq.insert(b"p".as_slice(), cv(1));
+  uniq.insert(b"p/a".as_slice(), cv(2));
+  uniq.insert(b"p/b".as_slice(), cv(3));
+  assert!(!uniq.delete_exact(b"p/missing".as_slice()));
+  assert!(uniq.delete_exact(b"p".as_slice()));
+  assert!(uniq.delete_exact(b"p/a".as_slice()));
+  assert!(uniq.delete_exact(b"p/b".as_slice()));
+  assert!(uniq.is_empty());
+  assert!(uniq.is_canonical());
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 0);
+}
+
+#[test]
+fn delete_exact_panic_safety_on_shared_retained_ancestor() {
+  let source: Radix<KeyBomb, ValBomb> = {
+    let mut t = Radix::<KeyBomb, ValBomb>::new().txn();
+    t.insert(&key(&[1]), ValBomb(1));
+    t.insert(&key(&[1, 2]), ValBomb(2));
+    t.insert(&key(&[1, 2, 3]), ValBomb(3));
+    t.commit()
+  };
+
+  // Panicking on COW of retained ancestor `[1]`'s value leaves txn untouched.
+  let mut t = source.txn();
+  VAL_FUSE.with(|c| c.set(Some(0)));
+  let r = catch_unwind(AssertUnwindSafe(|| t.delete_exact(key(&[1, 2]).as_slice())));
+  VAL_FUSE.with(|c| c.set(None));
+  assert!(r.is_err());
+  assert_eq!(t.len(), 3);
+  assert_eq!(t.count_values(), 3);
+  assert_eq!(t.get(key(&[1]).as_slice()), Some(&ValBomb(1)));
+  assert_eq!(t.get(key(&[1, 2]).as_slice()), Some(&ValBomb(2)));
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&ValBomb(3)));
+
+  // Panicking on COW label clone in `delete_exact` leaves txn untouched.
+  let mut t2 = source.txn();
+  KEY_FUSE.with(|c| c.set(Some(0)));
+  let r = catch_unwind(AssertUnwindSafe(|| {
+    t2.delete_exact(key(&[1, 2, 3]).as_slice())
+  }));
+  KEY_FUSE.with(|c| c.set(None));
+  assert!(r.is_err());
+  assert_eq!(t2.len(), 3);
+  assert_eq!(t2.count_values(), 3);
+  assert_eq!(t2.get(key(&[1, 2, 3]).as_slice()), Some(&ValBomb(3)));
+}
+
+#[test]
+fn upsert_with_all_branches_single_clone_and_panic_safety() {
+  use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+  use std::sync::Arc as StdArc;
+
+  let clones = StdArc::new(AtomicUsize::new(0));
+  let cv = |v: u32| CountingVal::new(v, &clones);
+
+  // Build trie with split node "alp" (children "ha", "ine") and edge "beta".
+  let base = {
+    let mut t = Radix::<u8, CountingVal>::new().txn();
+    t.upsert_with(b"alpha".as_slice(), |_| Some(cv(1)));
+    t.upsert_with(b"alpine".as_slice(), |_| Some(cv(2)));
+    t.upsert_with(b"beta".as_slice(), |_| Some(cv(3)));
+    t.commit()
+  };
+
+  // Mid-edge miss (None -> None) preserves structural sharing verbatim.
+  let mut t_noop = base.txn();
+  t_noop.upsert_with(b"alx".as_slice(), |old| {
+    assert!(old.is_none());
+    None
+  });
+  let base_same = t_noop.commit();
+  assert!(SharedPointer::ptr_eq(
+    &base.edge_child(&b'a').unwrap(),
+    &base_same.edge_child(&b'a').unwrap()
+  ));
+
+  // Existing valueless split node ("alp"): None -> Some inserts onto it.
+  // Mid-edge prefix split ("be", key_rest.is_empty()) and diverging split
+  // where new_leaf < old_child ("bale", 'a' < 'e').
+  let mut t = base.txn();
+  t.upsert_with(b"alp".as_slice(), |old| {
+    assert!(old.is_none());
+    Some(cv(10))
+  });
+  t.upsert_with(b"be".as_slice(), |old| {
+    assert!(old.is_none());
+    Some(cv(20))
+  });
+  t.upsert_with(b"bale".as_slice(), |old| {
+    assert!(old.is_none());
+    Some(cv(30))
+  });
+  let r1 = t.commit();
+  assert_eq!(r1.len(), 6);
+  assert_eq!(r1.count_values(), 6);
+  assert!(r1.is_canonical());
+  assert_eq!(r1.get(b"alp".as_slice()).unwrap().val, 10);
+  assert_eq!(r1.get(b"be".as_slice()).unwrap().val, 20);
+  assert_eq!(r1.get(b"bale".as_slice()).unwrap().val, 30);
+
+  // Shared target Some -> Some and Some -> None must clone the old value ONCE (for f),
+  // never a second time inside `make_mut`.
+  clones.store(0, AtomicOrdering::Relaxed);
+  let mut t_rep = base.txn();
+  t_rep.upsert_with(b"beta".as_slice(), |old| {
+    let old = old.unwrap();
+    assert_eq!(old.val, 3);
+    Some(cv(33))
+  });
+  let r_rep = t_rep.commit();
+  assert_eq!(r_rep.get(b"beta".as_slice()).unwrap().val, 33);
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 1);
+
+  // Shared parent normalization on Some -> None (fresh txn from shared `base`).
+  clones.store(0, AtomicOrdering::Relaxed);
+  let mut t_rem = base.txn();
+  t_rem.upsert_with(b"alpine".as_slice(), |old| {
+    assert_eq!(old.unwrap().val, 2);
+    None
+  });
+  let r_rem = t_rem.commit();
+  assert!(r_rem.get(b"alpine".as_slice()).is_none());
+  assert_eq!(r_rem.get(b"alpha".as_slice()).unwrap().val, 1);
+  assert_eq!(r_rem.len(), 2);
+  assert_eq!(r_rem.count_values(), 2);
+  assert!(r_rem.is_canonical());
+  assert_eq!(clones.load(AtomicOrdering::Relaxed), 1);
+
+  // Panic in callback `f(Some(old))` on unique leaf must keep trie canonical, `len`
+  // accurate, and `minimum()` functional (no dangling valueless leaf).
+  let mut t_panic: Txn<u8, u32> = Radix::new().txn();
+  t_panic.insert(b"a/x".as_slice(), 1);
+  t_panic.insert(b"a/y".as_slice(), 2);
+  t_panic.insert(b"b".as_slice(), 3);
+  let res = catch_unwind(AssertUnwindSafe(|| {
+    t_panic.upsert_with(b"a/x".as_slice(), |_| panic!("callback failed"));
+  }));
+  assert!(res.is_err());
+  assert_eq!(t_panic.len(), 2);
+  assert_eq!(t_panic.count_values(), 2);
+  assert!(t_panic.is_canonical());
+  let after_panic = t_panic.commit();
+  assert_eq!(after_panic.minimum(), Some((bytes(b"a/y"), &2)));
+
+  // Panic in shared ancestor `make_mut` during upsert_with must leave `len` untouched.
+  let shared_bomb: Radix<KeyBomb, ValBomb> = {
+    let mut t = Radix::<KeyBomb, ValBomb>::new().txn();
+    t.insert(&key(&[1]), ValBomb(1));
+    t.insert(&key(&[1, 2]), ValBomb(2));
+    t.commit()
+  };
+  let mut t_b1 = shared_bomb.txn();
+  // Clone 0 is `old = ValBomb(2).clone()` for `f`; clone 1 is retained ancestor `[1]`'s `make_mut`.
+  VAL_FUSE.with(|c| c.set(Some(1)));
+  let r1 = catch_unwind(AssertUnwindSafe(|| {
+    t_b1.upsert_with(key(&[1, 2]).as_slice(), |_| None);
+  }));
+  VAL_FUSE.with(|c| c.set(None));
+  assert!(r1.is_err());
+  assert_eq!(t_b1.len(), 2);
+  assert_eq!(t_b1.count_values(), 2);
+  assert_eq!(t_b1.get(key(&[1, 2]).as_slice()), Some(&ValBomb(2)));
+
+  let mut t_b2 = shared_bomb.txn();
+  // Clone 0 is `[1, 2]`'s `make_mut` (which succeeds and returns Inserted); clone 1 is
+  // retained ancestor `[1]`'s `make_mut` — panicking there must leave `len` untouched.
+  VAL_FUSE.with(|c| c.set(Some(1)));
+  let r2 = catch_unwind(AssertUnwindSafe(|| {
+    t_b2.upsert_with(key(&[1, 2, 3]).as_slice(), |_| Some(ValBomb(3)));
+  }));
+  VAL_FUSE.with(|c| c.set(None));
+  assert!(r2.is_err());
+  assert_eq!(t_b2.len(), 2);
+  assert_eq!(t_b2.count_values(), 2);
+  assert_eq!(t_b2.get(key(&[1, 2, 3]).as_slice()), None);
 }
