@@ -1156,10 +1156,13 @@ where
     let first = key.peek().expect("key has a next component").clone();
     let i = match node_ptr.child_index_cmp::<K>(first) {
       Err(insert_at) => {
+        // Capture the remaining key as owned components before invoking `f(None)` so a
+        // callback cannot mutate an interior-mutable borrowed key and invalidate
+        // `insert_at`. Copy-on-write (`make_mut`) remains deferred until `Some(value)`.
+        let label: Label<C> = key.map(K::to_owned).collect();
         let Some(value) = f(None) else {
           return UpsertOutcome::Unchanged;
         };
-        let label: Label<C> = key.map(K::to_owned).collect();
         let update = node_ptr.firsts_with_inserted(insert_at, label[0].clone());
         let edge = Edge {
           label,
@@ -1179,10 +1182,13 @@ where
     };
 
     if shared != label_len {
+      // Capture the unmatched suffix before invoking `f(None)` so a callback cannot
+      // mutate an interior-mutable borrowed key into matching `tail[0]` (which would
+      // create duplicate child first components). Copy-on-write stays deferred.
+      let key_rest: Label<C> = key.map(K::to_owned).collect();
       let Some(value) = f(None) else {
         return UpsertOutcome::Unchanged;
       };
-      let key_rest: Label<C> = key.map(K::to_owned).collect();
       let (head, tail) = node_ptr.children()[i].label.split_at(shared);
       let head: Label<C> = head.iter().cloned().collect();
       let tail: Label<C> = tail.iter().cloned().collect();
@@ -1714,16 +1720,28 @@ where
     I: Iterator<Item = K::Component<'k>>,
     F: FnOnce(Option<V>) -> Option<V>,
   {
-    let mut key = key.peekable();
     let Some(root) = self.root.as_mut() else {
+      // Capture the key before `f(None)` for snapshot consistency with non-empty
+      // tries while keeping root allocation deferred until `Some(value)`.
+      let label: Label<C> = key.map(K::to_owned).collect();
       if let Some(value) = f(None) {
-        let mut root = SharedPointer::new(Node::new());
-        Node::insert::<K, _>(&mut root, &mut key, value);
-        self.root = Some(root);
+        let root = if label.is_empty() {
+          Node::leaf(value)
+        } else {
+          Node::with_children(
+            None,
+            std::vec![Edge {
+              label,
+              child: SharedPointer::new(Node::leaf(value)),
+            }],
+          )
+        };
+        self.root = Some(SharedPointer::new(root));
         self.len = 1;
       }
       return;
     };
+    let mut key = key.peekable();
     match Node::upsert_with::<K, _, _>(root, &mut key, &mut self.len, f) {
       UpsertOutcome::Inserted => self.len += 1,
       UpsertOutcome::Removed => self.len -= 1,

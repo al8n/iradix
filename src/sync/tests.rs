@@ -2212,3 +2212,112 @@ fn upsert_with_all_branches_single_clone_and_panic_safety() {
   assert_eq!(t_b2.count_values(), 2);
   assert_eq!(t_b2.get(key(&[1, 2, 3]).as_slice()), None);
 }
+
+struct CellKey(Vec<Cell<u8>>);
+
+impl RadixKey for CellKey {
+  type Component<'a>
+    = &'a Cell<u8>
+  where
+    Self: 'a;
+  type Owned = u8;
+  type Iter<'a>
+    = core::slice::Iter<'a, Cell<u8>>
+  where
+    Self: 'a;
+
+  fn components(&self) -> Self::Iter<'_> {
+    self.0.iter()
+  }
+
+  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+    c.get()
+  }
+
+  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> core::cmp::Ordering {
+    owned.cmp(&walked.get())
+  }
+}
+
+#[test]
+fn upsert_with_snapshots_key_before_callback_mutation_and_empty_key_on_empty_trie() {
+  // Empty key on an empty trie via upsert_with (covers both `label.is_empty()` and non-empty).
+  let mut t_empty: Txn<u8, u32> = Radix::new().txn();
+  t_empty.upsert_with(b"".as_slice(), |old| {
+    assert!(old.is_none());
+    Some(42)
+  });
+  let r_empty = t_empty.commit();
+  assert_eq!(r_empty.len(), 1);
+  assert_eq!(r_empty.get(b"".as_slice()), Some(&42));
+  assert!(r_empty.is_canonical());
+
+  // Empty trie with a Cell-backed key mutated inside `f(None)` keeps the pre-callback key.
+  let mut t_cell_empty: Txn<u8, u32> = Radix::new().txn();
+  let q_empty = CellKey(vec![Cell::new(7)]);
+  t_cell_empty.upsert_with(&q_empty, |old| {
+    assert!(old.is_none());
+    q_empty.0[0].set(99);
+    Some(70)
+  });
+  let r_cell_empty = t_cell_empty.commit();
+  assert_eq!(r_cell_empty.get([7u8].as_slice()), Some(&70));
+  assert_eq!(r_cell_empty.get([99u8].as_slice()), None);
+  assert!(r_cell_empty.is_canonical());
+
+  // Missing-edge insertion: callback mutating borrowed Cell query from [2] to [0] or [1]
+  // must not corrupt child ordering [1, 2, 3] or clobber existing key [1].
+  let base = build([(&[1u8], 10), (&[3u8], 30)]);
+  let mut t = base.txn();
+  let q = CellKey(vec![Cell::new(2)]);
+  t.upsert_with(&q, |old| {
+    assert!(old.is_none());
+    q.0[0].set(0);
+    Some(20)
+  });
+  let r = t.commit();
+  assert_eq!(r.len(), 3);
+  assert_eq!(r.count_values(), 3);
+  assert!(r.is_canonical());
+  assert_eq!(r.get([1u8].as_slice()), Some(&10));
+  assert_eq!(r.get([2u8].as_slice()), Some(&20));
+  assert_eq!(r.get([3u8].as_slice()), Some(&30));
+  assert_eq!(r.get([0u8].as_slice()), None);
+  assert_eq!(r.values().copied().collect::<Vec<_>>(), vec![10, 20, 30]);
+
+  let mut t_dup = base.txn();
+  let q_dup = CellKey(vec![Cell::new(2)]);
+  t_dup.upsert_with(&q_dup, |old| {
+    assert!(old.is_none());
+    q_dup.0[0].set(1);
+    Some(20)
+  });
+  let r_dup = t_dup.commit();
+  assert_eq!(r_dup.len(), 3);
+  assert_eq!(r_dup.get([1u8].as_slice()), Some(&10));
+  assert_eq!(r_dup.get([2u8].as_slice()), Some(&20));
+  assert_eq!(r_dup.get([3u8].as_slice()), Some(&30));
+  assert!(r_dup.is_canonical());
+
+  // Divergent mid-edge split: callback mutating the divergent component from 4 to 2
+  // (matching the old suffix) must not produce duplicate child first components.
+  let split_base = build([(&[1u8, 2, 3], 100)]);
+  let mut t_split = split_base.txn();
+  let q_split = CellKey(vec![Cell::new(1), Cell::new(4)]);
+  t_split.upsert_with(&q_split, |old| {
+    assert!(old.is_none());
+    q_split.0[1].set(2);
+    Some(200)
+  });
+  let r_split = t_split.commit();
+  assert_eq!(r_split.len(), 2);
+  assert_eq!(r_split.count_values(), 2);
+  assert!(r_split.is_canonical());
+  assert_eq!(r_split.get([1u8, 2, 3].as_slice()), Some(&100));
+  assert_eq!(r_split.get([1u8, 4].as_slice()), Some(&200));
+  assert_eq!(r_split.get([1u8, 2].as_slice()), None);
+  assert_eq!(
+    r_split.values().copied().collect::<Vec<_>>(),
+    vec![100, 200]
+  );
+}

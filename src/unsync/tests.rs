@@ -2172,3 +2172,68 @@ fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
     assert_eq!(snap.get(k.as_slice()), Some(&u32::from(idx)));
   }
 }
+
+struct CellKey(Vec<Cell<u8>>);
+
+impl RadixKey for CellKey {
+  type Component<'a>
+    = &'a Cell<u8>
+  where
+    Self: 'a;
+  type Owned = u8;
+  type Iter<'a>
+    = core::slice::Iter<'a, Cell<u8>>
+  where
+    Self: 'a;
+
+  fn components(&self) -> Self::Iter<'_> {
+    self.0.iter()
+  }
+
+  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+    c.get()
+  }
+
+  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> core::cmp::Ordering {
+    owned.cmp(&walked.get())
+  }
+}
+
+#[test]
+fn upsert_with_snapshots_key_before_callback_mutation_on_unsync() {
+  // Missing-edge insertion with Cell-backed query mutated from [2] to [0].
+  let mut t: Trie = Radix::new();
+  t.insert([1u8].as_slice(), 10);
+  t.insert([3u8].as_slice(), 30);
+  let q = CellKey(vec![Cell::new(2)]);
+  t.upsert_with(&q, |old| {
+    assert!(old.is_none());
+    q.0[0].set(0);
+    Some(20)
+  });
+  assert_eq!(t.len(), 3);
+  assert_eq!(t.count_values(), 3);
+  assert!(t.is_canonical());
+  assert_eq!(t.get([1u8].as_slice()), Some(&10));
+  assert_eq!(t.get([2u8].as_slice()), Some(&20));
+  assert_eq!(t.get([3u8].as_slice()), Some(&30));
+  assert_eq!(t.get([0u8].as_slice()), None);
+  assert_eq!(t.values().copied().collect::<Vec<_>>(), vec![10, 20, 30]);
+
+  // Divergent mid-edge split with Cell-backed query mutated from [1, 4] to [1, 2].
+  let mut t2: Trie = Radix::new();
+  t2.insert([1u8, 2, 3].as_slice(), 100);
+  let q_split = CellKey(vec![Cell::new(1), Cell::new(4)]);
+  t2.upsert_with(&q_split, |old| {
+    assert!(old.is_none());
+    q_split.0[1].set(2);
+    Some(200)
+  });
+  assert_eq!(t2.len(), 2);
+  assert_eq!(t2.count_values(), 2);
+  assert!(t2.is_canonical());
+  assert_eq!(t2.get([1u8, 2, 3].as_slice()), Some(&100));
+  assert_eq!(t2.get([1u8, 4].as_slice()), Some(&200));
+  assert_eq!(t2.get([1u8, 2].as_slice()), None);
+  assert_eq!(t2.values().copied().collect::<Vec<_>>(), vec![100, 200]);
+}
