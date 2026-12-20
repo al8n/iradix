@@ -374,7 +374,10 @@ fn main() {
         if i >= args.len() {
           usage();
         }
-        iterations = Some(args[i].parse().unwrap_or_else(|_| usage()));
+        let Ok(parsed) = args[i].parse() else {
+          usage();
+        };
+        iterations = Some(parsed);
         i += 1;
       }
       _ => usage(),
@@ -405,8 +408,12 @@ fn main() {
     return;
   }
 
-  let row_name = only.unwrap_or_else(usage);
-  let iters = iterations.unwrap_or_else(usage);
+  let Some(row_name) = only else {
+    usage();
+  };
+  let Some(iters) = iterations else {
+    usage();
+  };
   if iters == 0 {
     usage();
   }
