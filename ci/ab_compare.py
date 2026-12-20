@@ -115,6 +115,40 @@ def abba_pattern(rounds: int) -> str:
     return "".join(tokens)
 
 
+def parse_expected_rounds(meta: dict[str, Any] | None) -> int | None:
+    if not meta or "rounds" not in meta or meta["rounds"] is None:
+        return None
+    val = meta["rounds"]
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        die(f"invalid `rounds` in metadata: {val!r}")
+    return val
+
+
+def validate_side_rounds(
+    side_name: str,
+    side_data: dict[str, dict[int, tuple[str, float]]],
+    expected_rounds: int | None,
+) -> int:
+    """Require every benchmark on `side_name` to hold exact contiguous rounds `0..R-1`."""
+    if not side_data:
+        return 0
+    inferred = expected_rounds
+    for key in sorted(side_data):
+        rdict = side_data[key]
+        indices = sorted(rdict)
+        name = rdict[indices[0]][0]
+        if inferred is None:
+            inferred = len(indices)
+        want = list(range(inferred))
+        if indices != want:
+            die(
+                f"incomplete or unexpected rounds on `{side_name}` for `{name}`: "
+                f"got {indices}, expected {want}"
+            )
+    assert inferred is not None
+    return inferred
+
+
 def render_head_only(
     head: dict[str, dict[int, tuple[str, float]]],
     base_rev: str,
@@ -122,9 +156,11 @@ def render_head_only(
     host: str,
     meta: dict[str, Any] | None,
     reason: str,
+    expected_rounds: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if not head:
         die("head-only fallback selected, but no head benchmark results were found")
+    rounds = validate_side_rounds(HEAD, head, expected_rounds)
 
     rows: list[dict[str, Any]] = []
     for key in sorted(head):
@@ -139,7 +175,7 @@ def render_head_only(
                 "id": name,
                 "head_ns": med,
                 "head_rounds_ns": vals,
-                "rounds": len(vals),
+                "rounds": rounds,
             }
         )
     rows.sort(key=lambda r: r["id"])
@@ -161,7 +197,10 @@ def render_head_only(
             lines.append(
                 f"- filter: `{meta['default_comparison_filter']}` (default for `comparison`)"
             )
-    lines.append(f"- {len(rows)} benchmarks measured on head (informational, no base pair)")
+    lines.append(
+        f"- {len(rows)} benchmarks measured on head across {rounds} round(s) "
+        "(informational, no base pair)"
+    )
     lines += ["", "| benchmark | head |", "|---|---:|"]
     for row in rows:
         lines.append(f"| `{row['id']}` | {duration(row['head_ns'])} |")
@@ -171,6 +210,7 @@ def render_head_only(
         "base_rev": base_rev,
         "head_rev": head_rev,
         "host": host,
+        "rounds": rounds,
         "fallback_reason": reason,
         "meta": meta or {},
         "summary": {"count": len(rows)},
@@ -188,11 +228,23 @@ def build_report(
     allow_head_only: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     base, head = load_rounds(criterion_home)
+    expected_rounds = parse_expected_rounds(meta)
+
+    if head:
+        head_rounds = validate_side_rounds(HEAD, head, expected_rounds)
+    else:
+        head_rounds = 0
+    if base:
+        base_rounds = validate_side_rounds(BASE, base, expected_rounds)
+    else:
+        base_rounds = 0
 
     meta_head_only = bool(meta and meta.get("mode") == "head-only")
     if meta_head_only:
         reason = (meta or {}).get("fallback_reason") or "base lacks common bench targets"
-        return render_head_only(head, base_rev, head_rev, host, meta, reason)
+        return render_head_only(
+            head, base_rev, head_rev, host, meta, reason, expected_rounds=expected_rounds
+        )
 
     if not head:
         die(f"no `{HEAD}` results under `{criterion_home}`: the head side did not run")
@@ -203,8 +255,16 @@ def build_report(
                 f"base `{base_rev}` produced no estimates for the selected filter/targets; "
                 "reporting head-only baseline"
             )
-            return render_head_only(head, base_rev, head_rev, host, meta, reason)
+            return render_head_only(
+                head, base_rev, head_rev, host, meta, reason, expected_rounds=expected_rounds
+            )
         die(f"no `{BASE}` results under `{criterion_home}`: the base side did not run")
+
+    if base_rounds != head_rounds:
+        die(
+            f"mismatched rounds between base and head: "
+            f"base has {base_rounds} round(s), head has {head_rounds} round(s)"
+        )
 
     common = sorted(set(base) & set(head))
     if not common:
@@ -213,11 +273,13 @@ def build_report(
                 f"base `{base_rev}` and head `{head_rev}` share no matching benchmark IDs; "
                 "reporting head-only baseline"
             )
-            return render_head_only(head, base_rev, head_rev, host, meta, reason)
+            return render_head_only(
+                head, base_rev, head_rev, host, meta, reason, expected_rounds=expected_rounds
+            )
         die("the two sides measured no benchmark in common, so there is nothing to compare")
 
     rows: list[dict[str, Any]] = []
-    max_rounds = 1
+    max_rounds = head_rounds
     for key in common:
         b_rounds = base[key]
         h_rounds = head[key]
@@ -237,7 +299,6 @@ def build_report(
         ratio = head_ns / base_ns
         round_ratios = [h / b for b, h in zip(b_vals, h_vals)]
         half_spread = 0.5 * (max(round_ratios) - min(round_ratios)) if len(round_ratios) > 1 else 0.0
-        max_rounds = max(max_rounds, len(b_indices))
         rows.append(
             {
                 "key": key,
@@ -525,6 +586,66 @@ def selftest() -> int:
         roots.append(root)
         code, out = run(root)
         expect("non-positive estimate fails", code == 1 and "non-positive" in out, out)
+
+        # 9. Missing round against meta.rounds=2 fails even when both sides omit r1.
+        root = tree({"base-r0": {"g/a": 100.0}, "head-r0": {"g/a": 100.0}})
+        roots.append(root)
+        meta2 = os.path.join(root, "meta-2r.json")
+        with open(meta2, "w", encoding="utf-8") as handle:
+            json.dump({"mode": "ab", "rounds": 2}, handle)
+        code, out = run(root, extra=["--meta", meta2])
+        expect(
+            "2-round meta with only r0 fails",
+            code == 1 and "incomplete or unexpected rounds" in out,
+            out,
+        )
+
+        # 10. Head-only report with non-zero starting round (head-r1 only) fails.
+        root = tree({"head-r1": {"g/a": 100.0}})
+        roots.append(root)
+        meta_ho = os.path.join(root, "meta-ho.json")
+        with open(meta_ho, "w", encoding="utf-8") as handle:
+            json.dump({"mode": "head-only", "rounds": 1}, handle)
+        code, out = run(root, extra=["--meta", meta_ho])
+        expect(
+            "head-only with only head-r1 fails",
+            code == 1 and "incomplete or unexpected rounds" in out,
+            out,
+        )
+
+        # 11. Gap in round indices ([0, 2]) fails without meta.
+        root = tree(
+            {
+                "base-r0": {"g/a": 100.0},
+                "base-r2": {"g/a": 102.0},
+                "head-r0": {"g/a": 100.0},
+                "head-r2": {"g/a": 102.0},
+            }
+        )
+        roots.append(root)
+        code, out = run(root)
+        expect(
+            "round index gap [0, 2] fails",
+            code == 1 and "incomplete or unexpected rounds" in out,
+            out,
+        )
+
+        # 12. Inconsistent round counts across benchmarks fail.
+        root = tree(
+            {
+                "base-r0": {"g/a": 100.0, "g/b": 100.0},
+                "base-r1": {"g/a": 101.0},
+                "head-r0": {"g/a": 100.0, "g/b": 100.0},
+                "head-r1": {"g/a": 101.0},
+            }
+        )
+        roots.append(root)
+        code, out = run(root)
+        expect(
+            "inconsistent round counts across benchmarks fail",
+            code == 1 and "incomplete or unexpected rounds" in out,
+            out,
+        )
     finally:
         for root in roots:
             shutil.rmtree(root, ignore_errors=True)

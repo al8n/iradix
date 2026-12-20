@@ -66,52 +66,58 @@ def duration(ns: float) -> str:
     return f"{ns:.3g} ns"
 
 
-def read_meta(leg_dir: str, fallback_label: str) -> dict[str, str]:
-    meta: dict[str, str] = {"label": fallback_label}
+REQUIRED_META_FIELDS = ("label", "os", "arch", "cpu", "rustc", "sha")
+
+
+def read_meta(leg_dir: str) -> dict[str, str]:
     meta_path = os.path.join(leg_dir, "meta.txt")
     if not os.path.isfile(meta_path):
-        return meta
+        die(f"missing required metadata file `{meta_path}`")
+    meta: dict[str, str] = {}
     with open(meta_path, encoding="utf-8", errors="replace") as handle:
         for raw in handle:
             line = raw.rstrip("\r\n")
-            if "=" not in line:
+            if not line:
                 continue
+            if "=" not in line:
+                die(f"malformed line in `{meta_path}`: {line!r}")
             k, v = line.split("=", 1)
             k = k.strip()
-            if k:
-                meta[k] = v.strip()
+            if not k:
+                die(f"empty key in `{meta_path}`: {line!r}")
+            meta[k] = v.strip()
+    missing = [field for field in REQUIRED_META_FIELDS if not meta.get(field)]
+    if missing:
+        die(
+            f"`{meta_path}` is missing required metadata field(s): "
+            f"{', '.join(missing)}"
+        )
+    meta.setdefault("filter", "")
     return meta
 
 
-def parse_bench_identity(
-    bench_json_path: str, rel_key: str
-) -> tuple[str, str, str, str]:
-    """Return `(group, contender, param, full_id)` from `benchmark.json` or path."""
-    group = ""
-    contender = ""
-    param = ""
-    full_id = rel_key.replace(os.sep, "/")
+def parse_bench_identity(bench_json_path: str) -> tuple[str, str, str, str]:
+    """Return `(group, contender, param, full_id)` strictly from `benchmark.json`."""
+    if not os.path.isfile(bench_json_path):
+        die(f"missing required `{bench_json_path}` beside estimates.json")
+    try:
+        with open(bench_json_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as err:
+        die(f"cannot read `{bench_json_path}`: {err}")
+    if not isinstance(data, dict):
+        die(f"`{bench_json_path}` must contain a JSON object")
 
-    if os.path.isfile(bench_json_path):
-        try:
-            with open(bench_json_path, encoding="utf-8") as handle:
-                data = json.load(handle)
-            if isinstance(data, dict):
-                group = str(data.get("group_id") or "")
-                contender = str(data.get("function_id") or "")
-                param = str(data.get("value_str") or "")
-                if data.get("full_id"):
-                    full_id = str(data["full_id"])
-        except (OSError, ValueError):
-            pass
+    group = str(data.get("group_id") or "").strip()
+    contender = str(data.get("function_id") or "").strip()
+    param = str(data.get("value_str") or "").strip()
+    full_id = str(data.get("full_id") or "").strip()
 
-    if not group:
-        parts = full_id.split("/")
-        group = parts[0] if parts else full_id
-        if not contender and len(parts) >= 2:
-            contender = parts[1]
-        if not param and len(parts) >= 3:
-            param = "/".join(parts[2:])
+    if not group or not full_id:
+        die(
+            f"`{bench_json_path}` is missing required `group_id` or `full_id` "
+            f"(got group_id={group!r}, full_id={full_id!r})"
+        )
     if not contender:
         contender = "default"
     if not param:
@@ -120,11 +126,10 @@ def parse_bench_identity(
 
 
 def load_platform(leg_dir: str, baseline: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    dirname = os.path.basename(os.path.normpath(leg_dir))
-    fallback_label = dirname.removeprefix("matrix-results-")
-    meta = read_meta(leg_dir, fallback_label)
+    meta = read_meta(leg_dir)
 
     rows: list[dict[str, Any]] = []
+    seen_identities: set[tuple[str, str, str]] = set()
     for dirpath, _dirnames, filenames in os.walk(leg_dir):
         if os.path.basename(dirpath) != baseline or "estimates.json" not in filenames:
             continue
@@ -137,10 +142,16 @@ def load_platform(leg_dir: str, baseline: str) -> tuple[dict[str, str], list[dic
         if not math.isfinite(median_ns) or median_ns <= 0:
             die(f"non-positive or non-finite median ({median_ns}) in `{est_path}`")
 
-        rel_key = os.path.relpath(os.path.dirname(dirpath), leg_dir)
         group, contender, param, full_id = parse_bench_identity(
-            os.path.join(dirpath, "benchmark.json"), rel_key
+            os.path.join(dirpath, "benchmark.json")
         )
+        identity = (group, contender, param)
+        if identity in seen_identities:
+            die(
+                f"duplicate benchmark identity `{group}/{contender}/{param}` "
+                f"in platform `{meta['label']}` (`{est_path}`)"
+            )
+        seen_identities.add(identity)
         rows.append(
             {
                 "group": group,
@@ -159,7 +170,11 @@ def load_platform(leg_dir: str, baseline: str) -> tuple[dict[str, str], list[dic
     return meta, rows
 
 
-def build_summary(input_dir: str, baseline: str) -> tuple[str, dict[str, Any]]:
+def build_summary(
+    input_dir: str,
+    baseline: str,
+    expected_platforms: list[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
     if not os.path.isdir(input_dir):
         die(f"input directory does not exist: `{input_dir}`")
 
@@ -181,13 +196,28 @@ def build_summary(input_dir: str, baseline: str) -> tuple[str, dict[str, Any]]:
     if len(set(labels)) != len(labels):
         die(f"duplicate platform labels discovered: {labels}")
 
+    if expected_platforms:
+        want = set(expected_platforms)
+        got = set(labels)
+        missing_plats = sorted(want - got)
+        extra_plats = sorted(got - want)
+        if missing_plats or extra_plats:
+            die(
+                f"platform set mismatch: missing={missing_plats}, "
+                f"unexpected={extra_plats}, got={sorted(got)}"
+            )
+
+    shas = sorted({m["sha"] for m, _ in platforms})
+    if len(shas) != 1:
+        die(f"inconsistent commit revisions across platforms: {shas}")
+    filters = sorted({m.get("filter", "") for m, _ in platforms})
+    if len(filters) != 1:
+        die(f"inconsistent filters across platforms: {filters}")
+
     lines: list[str] = ["## Cross-OS / Cross-Arch Contender Benchmark Summary", ""]
-    shas = sorted({m.get("sha", "") for m, _ in platforms if m.get("sha")})
-    filters = sorted({m.get("filter", "") for m, _ in platforms if m.get("filter")})
-    if shas:
-        lines.append(f"- commit: `{', '.join(shas)}`")
-    if filters:
-        lines.append(f"- filter: `{', '.join(filters)}`")
+    lines.append(f"- commit: `{shas[0]}`")
+    if filters[0]:
+        lines.append(f"- filter: `{filters[0]}`")
     lines.append(
         "- mode: Criterion `--quick` medians (lower is better; fastest contender per column in **bold**)"
     )
@@ -392,9 +422,92 @@ def selftest() -> int:
         bad = tempfile.mkdtemp(prefix="ab-matrix-bad-")
         roots.append(bad)
         leg = os.path.join(bad, "matrix-results-ubuntu-x86_64")
+        os.makedirs(leg, exist_ok=True)
+        with open(os.path.join(leg, "meta.txt"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "label=ubuntu-x86_64\nos=ubuntu-latest\narch=x86_64\ncpu=EPYC\n"
+                "rustc=rustc 1.95.0\nsha=abcdef1\nfilter=\n"
+            )
         write_bench(leg, "insert", "iradix", "paths/1000", 100.0, broken=True)
         code, out = run(bad)
         expect("corrupt estimates.json fails", code == 1 and "cannot read median" in out, out)
+
+        # 4. Missing meta.txt fails.
+        no_meta = tempfile.mkdtemp(prefix="ab-matrix-nometa-")
+        roots.append(no_meta)
+        leg = os.path.join(no_meta, "matrix-results-ubuntu-x86_64")
+        write_bench(leg, "insert", "iradix", "paths/1000", 100.0)
+        code, out = run(no_meta)
+        expect("missing meta.txt fails", code == 1 and "missing required metadata" in out, out)
+
+        # 5. Missing benchmark.json fails instead of falling back to target/criterion path.
+        no_bjson = tempfile.mkdtemp(prefix="ab-matrix-nobjson-")
+        roots.append(no_bjson)
+        leg = os.path.join(no_bjson, "matrix-results-ubuntu-x86_64")
+        os.makedirs(leg, exist_ok=True)
+        with open(os.path.join(leg, "meta.txt"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "label=ubuntu-x86_64\nos=ubuntu-latest\narch=x86_64\ncpu=EPYC\n"
+                "rustc=rustc 1.95.0\nsha=abcdef1\nfilter=\n"
+            )
+        write_bench(leg, "insert", "iradix", "paths/1000", 100.0)
+        os.remove(
+            os.path.join(
+                leg, "target", "criterion", "insert", "iradix", "paths_1000", "matrix", "benchmark.json"
+            )
+        )
+        code, out = run(no_bjson)
+        expect("missing benchmark.json fails", code == 1 and "benchmark.json" in out, out)
+
+        # 6. Missing expected platform fails.
+        code, out = run(
+            root,
+            extra=["--expected-platforms", "ubuntu-x86_64,ubuntu-aarch64,macos-aarch64,windows-x86_64"],
+        )
+        expect("missing expected platforms fail", code == 1 and "platform set mismatch" in out, out)
+
+        # 7. Mismatched commit SHA across platforms fails.
+        mismatch = tempfile.mkdtemp(prefix="ab-matrix-mismatch-")
+        roots.append(mismatch)
+        for label, sha in (("ubuntu-x86_64", "aaaaaaa"), ("macos-aarch64", "bbbbbbb")):
+            leg = os.path.join(mismatch, f"matrix-results-{label}")
+            os.makedirs(leg, exist_ok=True)
+            with open(os.path.join(leg, "meta.txt"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    f"label={label}\nos=os\narch=arch\ncpu=cpu\n"
+                    f"rustc=rustc 1.95.0\nsha={sha}\nfilter=\n"
+                )
+            write_bench(leg, "insert", "iradix", "paths/1000", 100.0)
+        code, out = run(mismatch)
+        expect("inconsistent commit SHAs fail", code == 1 and "inconsistent commit revisions" in out, out)
+
+        # 8. Duplicate benchmark identity in same platform fails.
+        dup_id = tempfile.mkdtemp(prefix="ab-matrix-dupid-")
+        roots.append(dup_id)
+        leg = os.path.join(dup_id, "matrix-results-ubuntu-x86_64")
+        os.makedirs(leg, exist_ok=True)
+        with open(os.path.join(leg, "meta.txt"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "label=ubuntu-x86_64\nos=ubuntu-latest\narch=x86_64\ncpu=EPYC\n"
+                "rustc=rustc 1.95.0\nsha=abcdef1\nfilter=\n"
+            )
+        write_bench(leg, "insert", "iradix", "paths/1000", 100.0)
+        dup_dir = os.path.join(leg, "extra-copy", "matrix")
+        os.makedirs(dup_dir, exist_ok=True)
+        with open(os.path.join(dup_dir, "estimates.json"), "w", encoding="utf-8") as handle:
+            json.dump({"median": {"point_estimate": 200.0}}, handle)
+        with open(os.path.join(dup_dir, "benchmark.json"), "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "group_id": "insert",
+                    "function_id": "iradix",
+                    "value_str": "paths/1000",
+                    "full_id": "insert/iradix/paths/1000",
+                },
+                handle,
+            )
+        code, out = run(dup_id)
+        expect("duplicate benchmark identity fails", code == 1 and "duplicate benchmark identity" in out, out)
     finally:
         for root in roots:
             shutil.rmtree(root, ignore_errors=True)
@@ -408,6 +521,10 @@ def main() -> int:
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--input-dir")
     parser.add_argument("--baseline", default="matrix")
+    parser.add_argument(
+        "--expected-platforms",
+        help="Optional comma-separated list of exact platform labels required.",
+    )
     parser.add_argument("--json-out")
     args = parser.parse_args()
 
@@ -416,7 +533,14 @@ def main() -> int:
     if not args.input_dir:
         parser.error("--input-dir is required")
 
-    markdown, payload = build_summary(args.input_dir, args.baseline)
+    expected = (
+        [p.strip() for p in args.expected_platforms.split(",") if p.strip()]
+        if args.expected_platforms
+        else None
+    )
+    markdown, payload = build_summary(
+        args.input_dir, args.baseline, expected_platforms=expected
+    )
     if args.json_out:
         out_dir = os.path.dirname(os.path.abspath(args.json_out))
         if out_dir:

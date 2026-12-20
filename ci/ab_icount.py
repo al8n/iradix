@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Count instructions and branches across `iradix` workloads under Callgrind.
 
-Overlays `head`'s `ci/icount/` crate onto `base`, builds both sides in release
-with target-scoped `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (`-C symbol-mangling-version=v0`),
-verifies functional checksums with `--check`, runs `valgrind --tool=callgrind
---branch-sim=yes --collect-jumps=yes --dump-instr=yes` at `n`, `2n`, and `3n`
-(default `n = 20`), checks linearity on `Ir`, `Bct`, and `Jmp`, and emits a
+Stages `head`'s `ci/icount/` crate into disposable per-side harness directories
+(leaving both `base` and `head` checkouts untouched), builds both sides in
+release with target-scoped `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`
+(`-C symbol-mangling-version=v0`), verifies functional checksums with `--check`,
+runs `valgrind --tool=callgrind --branch-sim=yes --collect-jumps=yes
+--dump-instr=yes` at `n`, `2n`, and `3n` (default `n = 20`), verifies
+monotonicity and linearity on `Ir`, `Bc`, `Bct`, and `Jmp`, and emits a
 Markdown delta table (`Ir`, `Bc`, `Bcm`, plus collapsible `Bi`, `Bim`, `Bct`,
 `Jmp`) and optional JSON artifact.
 """
@@ -17,6 +19,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +29,7 @@ from typing import Any
 REQUIRED_EVENTS = ("Ir", "Bc", "Bcm", "Bi", "Bim")
 JUMP_EVENTS = ("Bct", "Jmp")
 OUTPUT_METRICS = REQUIRED_EVENTS + JUMP_EVENTS
-STRICT_POSITIVE_LINEAR = ("Ir", "Bct")
+STRICT_POSITIVE_LINEAR = ("Ir", "Bc", "Bct")
 NONNEG_LINEAR = ("Jmp",)
 DEFAULT_LINEARITY_TOLERANCE = 0.005
 HOST_OPTIONS = (
@@ -81,6 +84,11 @@ def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, i
                     raise ValueError(
                         f"negative count in `jcnd=` line of `{path}`: {line.rstrip()}"
                     )
+                if taken > executed:
+                    raise ValueError(
+                        f"impossible `jcnd=` count (taken > executed) in `{path}`: "
+                        f"{line.rstrip()}"
+                    )
                 bct += taken
                 jcnd_lines += 1
             elif line.startswith("jump="):
@@ -103,6 +111,10 @@ def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, i
 
     if events is None:
         raise ValueError(f"`{path}` has no `events:` line")
+    if len(set(events)) != len(events):
+        raise ValueError(
+            f"`{path}` `events:` contains duplicate event names: {' '.join(events)}"
+        )
     missing_events = [ev for ev in REQUIRED_EVENTS if ev not in events]
     if missing_events:
         raise ValueError(
@@ -116,12 +128,24 @@ def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, i
     if require_jumps and jcnd_lines == 0:
         raise ValueError(f"`{path}` has no `jcnd=` lines (jumps were requested)")
     vals = totals_lines[0]
+    if not vals:
+        raise ValueError(f"`{path}` has an empty `totals:` line")
+    if any(v < 0 for v in vals):
+        raise ValueError(f"`{path}` `totals:` contains a negative count: {vals}")
     if len(vals) > len(events):
         raise ValueError(
             f"`{path}` `totals:` has {len(vals)} numbers for {len(events)} events"
         )
     padded = vals + [0] * (len(events) - len(vals))
     out = dict(zip(events, padded))
+    if out["Bcm"] > out["Bc"]:
+        raise ValueError(
+            f"`{path}` has Bcm ({out['Bcm']}) > Bc ({out['Bc']})"
+        )
+    if out["Bim"] > out["Bi"]:
+        raise ValueError(
+            f"`{path}` has Bim ({out['Bim']}) > Bi ({out['Bi']})"
+        )
     out["Bct"] = bct
     out["Jmp"] = jmp
     return out
@@ -134,10 +158,18 @@ def compute_per_iter(
     totals_by_n: dict[int, dict[str, int]],
     tolerance: float = DEFAULT_LINEARITY_TOLERANCE,
 ) -> dict[str, float]:
-    """Verify `Ir`, `Bct`, and `Jmp` linearity and return per-iteration counts."""
+    """Verify monotonicity and `Ir`/`Bc`/`Bct`/`Jmp` linearity, returning per-iter counts."""
     t1 = totals_by_n[base_n]
     t2 = totals_by_n[2 * base_n]
     t3 = totals_by_n[3 * base_n]
+
+    for ev in OUTPUT_METRICS:
+        if t2[ev] < t1[ev] or t3[ev] < t2[ev]:
+            raise ValueError(
+                f"non-monotonic {ev} totals for `{side}` `{row}`: "
+                f"{ev}({base_n})={t1[ev]}, {ev}({2 * base_n})={t2[ev]}, "
+                f"{ev}({3 * base_n})={t3[ev]}"
+            )
 
     for metric in STRICT_POSITIVE_LINEAR:
         d1 = t2[metric] - t1[metric]
@@ -200,31 +232,52 @@ def detect_host_triple() -> str:
     raise AssertionError("unreachable")
 
 
-def overlay_icount(base_tree: str, head_tree: str) -> None:
-    """Copy `head_tree/ci/icount/` onto `base_tree/ci/icount/` cleanly."""
+def stage_icount(head_tree: str, target_crate_tree: str, dst_dir: str) -> str:
+    """Copy `head_tree/ci/icount/` into fresh `dst_dir` pointing `iradix` at `target_crate_tree`.
+
+    Never mutates `head_tree` or `target_crate_tree`.
+    """
     src = os.path.join(head_tree, "ci", "icount")
-    dst = os.path.join(base_tree, "ci", "icount")
     if not os.path.isdir(src):
         die(f"head icount crate not found at `{src}`")
-    if os.path.realpath(src) == os.path.realpath(dst):
-        return
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
+    if os.path.exists(dst_dir):
+        die(f"staging directory already exists: `{dst_dir}`")
     shutil.copytree(
         src,
-        dst,
+        dst_dir,
         ignore=shutil.ignore_patterns("target", "Cargo.lock"),
     )
+    manifest = os.path.join(dst_dir, "Cargo.toml")
+    try:
+        with open(manifest, encoding="utf-8") as handle:
+            content = handle.read()
+    except OSError as err:
+        die(f"cannot read staged manifest `{manifest}`: {err}")
+
+    abs_crate = os.path.abspath(target_crate_tree)
+    replacement = f"iradix = {{ path = {json.dumps(abs_crate)} }}"
+    updated, count = re.subn(
+        r'(?m)^iradix\s*=\s*\{\s*path\s*=\s*"[^"]*"\s*\}\s*$',
+        lambda _: replacement,
+        content,
+    )
+    if count != 1:
+        die(
+            f"expected exactly 1 `iradix = {{ path = ... }}` line in `{manifest}`, "
+            f"found {count}"
+        )
+    with open(manifest, "w", encoding="utf-8") as handle:
+        handle.write(updated)
+    return manifest
 
 
 def build_side(
-    tree: str,
+    manifest: str,
     target_dir: str,
     host_triple: str,
     rustflags: str | None,
 ) -> str:
     """Build `iradix-icount` in release with target-scoped rustflags."""
-    manifest = os.path.join(tree, "ci", "icount", "Cargo.toml")
     cmd = [
         "cargo",
         "build",
@@ -347,7 +400,7 @@ def format_report(
         lines.append(f"- base `{base_rev or 'unknown'}`, head `{head_rev or 'unknown'}`")
     lines.append(
         f"- iterations: `{base_n}`, `{2 * base_n}`, `{3 * base_n}` "
-        f"(linearity tolerance: `{tolerance:.1%}` on `Ir`, `Bct`, `Jmp`)"
+        f"(linearity tolerance: `{tolerance:.1%}` on `Ir`, `Bc`, `Bct`, `Jmp`)"
     )
     lines.append(
         f"- {len(rows)} workloads; geometric mean `head Ir / base Ir`: `{geomean_ir:.4f}`"
@@ -441,11 +494,19 @@ def run_ab_icount(
     if not shutil.which("valgrind"):
         die("`valgrind` is not on PATH; install it before running `ci/ab_icount.py`")
 
+    work_dir = os.path.abspath(work_dir)
+    head_tree = os.path.abspath(head_tree)
+    if base_tree is not None:
+        base_tree = os.path.abspath(base_tree)
+
     os.makedirs(work_dir, exist_ok=True)
-    cg_dir = os.path.join(work_dir, "callgrind")
+    run_stage = tempfile.mkdtemp(prefix="run-", dir=work_dir)
+    cg_dir = os.path.join(run_stage, "callgrind")
     os.makedirs(cg_dir, exist_ok=True)
 
+    wt_parent: str | None = None
     created_worktree: str | None = None
+    wt_created = False
     resolved_base_rev = base_rev
     resolved_head_rev: str | None = None
     try:
@@ -460,15 +521,8 @@ def run_ab_icount(
         if base_tree is None:
             assert base_rev is not None
             resolved_base_rev = git_rev_parse(head_tree, base_rev)
-            created_worktree = os.path.join(work_dir, "base")
-            if os.path.exists(created_worktree):
-                subprocess.run(
-                    ["git", "-C", head_tree, "worktree", "remove", "--force", created_worktree],
-                    capture_output=True,
-                    text=True,
-                )
-                if os.path.exists(created_worktree):
-                    shutil.rmtree(created_worktree)
+            wt_parent = tempfile.mkdtemp(prefix="base-wt-", dir=run_stage)
+            created_worktree = os.path.join(wt_parent, "base")
             proc = subprocess.run(
                 [
                     "git",
@@ -485,6 +539,7 @@ def run_ab_icount(
             )
             if proc.returncode != 0:
                 die(f"git worktree add failed: {proc.stderr.strip()}")
+            wt_created = True
             base_tree = created_worktree
         else:
             proc = subprocess.run(
@@ -496,13 +551,18 @@ def run_ab_icount(
                 resolved_base_rev = proc.stdout.strip()
 
         host_triple = detect_host_triple()
-        overlay_icount(base_tree, head_tree)
-        # Keep target-base and target-head the exact same path length.
+        # Keep harness-base/harness-head and target-base/target-head identical lengths.
+        base_manifest = stage_icount(
+            head_tree, base_tree, os.path.join(run_stage, "harness-base")
+        )
+        head_manifest = stage_icount(
+            head_tree, head_tree, os.path.join(run_stage, "harness-head")
+        )
         base_bin = build_side(
-            base_tree, os.path.join(work_dir, "target-base"), host_triple, rustflags
+            base_manifest, os.path.join(run_stage, "target-base"), host_triple, rustflags
         )
         head_bin = build_side(
-            head_tree, os.path.join(work_dir, "target-head"), host_triple, rustflags
+            head_manifest, os.path.join(run_stage, "target-head"), host_triple, rustflags
         )
 
         check_binary(base_bin, "base")
@@ -529,12 +589,17 @@ def run_ab_icount(
             head_rev=resolved_head_rev,
         )
     finally:
-        if created_worktree is not None and os.path.exists(created_worktree):
+        if wt_created and created_worktree is not None:
             subprocess.run(
                 ["git", "-C", head_tree, "worktree", "remove", "--force", created_worktree],
                 capture_output=True,
                 text=True,
             )
+        if wt_parent is not None and os.path.isdir(wt_parent):
+            try:
+                os.rmdir(wt_parent)
+            except OSError:
+                pass
 
 
 def selftest() -> int:
@@ -676,6 +741,86 @@ def selftest() -> int:
             expect("non-linear Jmp totals fail", False, "unexpectedly succeeded")
         except ValueError as err:
             expect("non-linear Jmp totals fail", "non-linear Jmp" in str(err), str(err))
+
+        # Negative event totals must fail.
+        neg_totals = os.path.join(root, "neg_totals.out")
+        write_cg(neg_totals, ev, (1000, -5, 0, 0, 0), jcnds=((1, 2),))
+        try:
+            parse_callgrind_totals(neg_totals)
+            expect("negative totals fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("negative totals fail", "negative" in str(err), str(err))
+
+        # Duplicate event names must fail.
+        dup_events = os.path.join(root, "dup_events.out")
+        write_cg(dup_events, "Ir Bc Bcm Bi Bim Ir", (1000, 100, 10, 5, 0, 1000), jcnds=((1, 2),))
+        try:
+            parse_callgrind_totals(dup_events)
+            expect("duplicate event names fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("duplicate event names fail", "duplicate" in str(err), str(err))
+
+        # Conditional jump with taken > executed must fail.
+        bad_jcnd = os.path.join(root, "bad_jcnd.out")
+        write_cg(bad_jcnd, ev, (1000, 100, 10, 5, 0), jcnds=((5, 2),))
+        try:
+            parse_callgrind_totals(bad_jcnd)
+            expect("jcnd taken > executed fails", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("jcnd taken > executed fails", "taken > executed" in str(err), str(err))
+
+        # Truncated 3n totals omitting Bc/Bcm must fail instead of producing negative deltas.
+        trunc_totals: dict[int, dict[str, int]] = {}
+        for mult, vals in (
+            (1, (10000, 2000, 100, 0, 0)),
+            (2, (20000, 4000, 200, 0, 0)),
+            (3, (30000,)),
+        ):
+            n = mult * 20
+            p = os.path.join(root, f"trunc_{n}.out")
+            write_cg(p, ev, vals, jcnds=((n * 10, n * 20),), jumps=(n * 5,))
+            trunc_totals[n] = parse_callgrind_totals(p)
+        try:
+            compute_per_iter("head", row, 20, trunc_totals)
+            expect("truncated 3n totals fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("truncated 3n totals fail", "non-monotonic" in str(err), str(err))
+
+        # Legitimate omitted trailing zeros (Bi=0, Bim=0) across n/2n/3n succeed.
+        short_zero_totals: dict[int, dict[str, int]] = {}
+        for mult in (1, 2, 3):
+            n = mult * 20
+            p = os.path.join(root, f"short_zero_{n}.out")
+            write_cg(p, ev, (n * 500, n * 100, n * 5), jcnds=((n * 10, n * 20),), jumps=(n * 5,))
+            short_zero_totals[n] = parse_callgrind_totals(p)
+        got_short = compute_per_iter("head", row, 20, short_zero_totals)
+        expect(
+            "omitted trailing zero counters succeed",
+            got_short["Ir"] == 500.0 and got_short["Bi"] == 0.0 and got_short["Bim"] == 0.0,
+        )
+
+        # Staging harness into a disposable dir never mutates caller's base_tree.
+        fake_head = os.path.join(root, "fake_head")
+        fake_base = os.path.join(root, "fake_base")
+        os.makedirs(os.path.join(fake_head, "ci", "icount", "src"))
+        os.makedirs(os.path.join(fake_base, "ci", "icount"))
+        with open(os.path.join(fake_head, "ci", "icount", "Cargo.toml"), "w", encoding="utf-8") as h:
+            h.write('[package]\nname = "iradix-icount"\n[dependencies]\niradix = { path = "../.." }\n')
+        with open(os.path.join(fake_head, "ci", "icount", "src", "main.rs"), "w", encoding="utf-8") as h:
+            h.write("fn main() {}\n")
+        marker = os.path.join(fake_base, "ci", "icount", "caller-marker.txt")
+        with open(marker, "w", encoding="utf-8") as h:
+            h.write("do-not-delete")
+        staged_dir = os.path.join(root, "staged-base")
+        staged_manifest = stage_icount(fake_head, fake_base, staged_dir)
+        staged_text = open(staged_manifest, encoding="utf-8").read()
+        expect(
+            "stage_icount leaves base_tree untouched and rewrites path",
+            os.path.isfile(marker)
+            and open(marker, encoding="utf-8").read() == "do-not-delete"
+            and json.dumps(os.path.abspath(fake_base)) in staged_text,
+            staged_text,
+        )
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

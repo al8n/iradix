@@ -71,11 +71,12 @@ if [ -n "$filter" ] && [[ "$filter" == -* ]]; then
 fi
 
 base_arg="$1"
-work="$2"
-head_tree="$PWD"
+work_arg="$2"
+head_tree="$(pwd -P)"
+mkdir -p "$work_arg"
+work="$(cd "$work_arg" && pwd -P)"
 base_rev="$(git rev-parse --verify "${base_arg}^{commit}")"
 head_rev="$(git rev-parse HEAD)"
-base_tree="$work/base"
 criterion_home="$work/criterion"
 
 host_triple="$(rustc -vV | awk '/^host:/ {print $2}')"
@@ -106,17 +107,28 @@ echo "ab_bench: ${triple_var}=${scoped_flags}"
 
 mkdir -p "$work" "$criterion_home"
 
+existing_estimate="$(find "$criterion_home" -name 'estimates.json' -print -quit)"
+if [ -n "$existing_estimate" ]; then
+  echo "::error::criterion output directory '$criterion_home' already contains estimates ($existing_estimate); use a fresh work directory" >&2
+  exit 1
+fi
+
+wt_parent="$(mktemp -d "$work/base-wt.XXXXXX")"
+base_tree="$wt_parent/base"
+wt_created=0
+
 cleanup_worktree() {
-  if [ -e "$base_tree" ]; then
+  if [ "$wt_created" = "1" ]; then
     git -C "$head_tree" worktree remove --force "$base_tree" >/dev/null 2>&1 || true
+  fi
+  if [ -d "$wt_parent" ]; then
+    rmdir "$wt_parent" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup_worktree EXIT
 
-if [ -e "$base_tree" ]; then
-  git -C "$head_tree" worktree remove --force "$base_tree" >/dev/null 2>&1 || rm -rf "$base_tree"
-fi
 git -C "$head_tree" worktree add --detach "$base_tree" "$base_rev"
+wt_created=1
 
 # List bench targets declared by a tree's manifest, one per line, sorted.
 benches() {

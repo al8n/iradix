@@ -144,15 +144,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$BASE_INPUT" ]; then
-            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin "$BASE_INPUT"
+            if git rev-parse --verify --quiet "${BASE_INPUT}^{commit}" >/dev/null; then
+              base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
+            elif git rev-parse --verify --quiet "refs/remotes/origin/${BASE_INPUT}^{commit}" >/dev/null; then
+              base_rev="$(git rev-parse --verify "refs/remotes/origin/${BASE_INPUT}^{commit}")"
+            else
+              fetch_spec="${BASE_INPUT#origin/}"
+              git fetch --no-tags origin "$fetch_spec"
+              base_rev="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
             fi
-            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
           else
-            if ! git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null; then
+            if ! git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}" >/dev/null; then
               git fetch --no-tags origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             fi
-            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
+            base_rev="$(git merge-base HEAD "refs/remotes/origin/${BASE_REF}")"
           fi
           head_rev="$(git rev-parse HEAD)"
 
@@ -270,15 +275,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$BASE_INPUT" ]; then
-            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin "$BASE_INPUT"
+            if git rev-parse --verify --quiet "${BASE_INPUT}^{commit}" >/dev/null; then
+              base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
+            elif git rev-parse --verify --quiet "refs/remotes/origin/${BASE_INPUT}^{commit}" >/dev/null; then
+              base_rev="$(git rev-parse --verify "refs/remotes/origin/${BASE_INPUT}^{commit}")"
+            else
+              fetch_spec="${BASE_INPUT#origin/}"
+              git fetch --no-tags origin "$fetch_spec"
+              base_rev="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
             fi
-            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
           else
-            if ! git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null; then
+            if ! git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}" >/dev/null; then
               git fetch --no-tags origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             fi
-            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
+            base_rev="$(git merge-base HEAD "refs/remotes/origin/${BASE_REF}")"
           fi
           echo "AB_BASE_REV=$base_rev" >> "$GITHUB_ENV"
 
@@ -432,10 +442,23 @@ jobs:
           fi
           args+=(--noplot --quick --save-baseline matrix)
 
-          cargo bench "${args[@]}" | tee "benchmark-${MATRIX_LABEL}.txt"
+          # Write Criterion output outside cached `target/` so prior cached runs
+          # can never contaminate a fresh or filtered sweep, and disable MSYS2
+          # path conversion so slash-prefixed regex filters (e.g. `/iradix/`)
+          # pass verbatim on Windows Git Bash.
+          rm -rf matrix-criterion
+          mkdir -p matrix-criterion
+          MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' CRITERION_HOME=matrix-criterion \
+            cargo bench "${args[@]}" | tee "benchmark-${MATRIX_LABEL}.txt"
+
+          first_estimate="$(find matrix-criterion -path '*/matrix/estimates.json' -print -quit)"
+          if [ -z "$first_estimate" ]; then
+            echo "::error::matrix sweep produced no fresh estimates under matrix-criterion"
+            exit 1
+          fi
 
           rustc_ver="$(rustc --version | tr '\r\n' '  ' | xargs)"
-          sha="$(git rev-parse --short HEAD)"
+          sha="$(git rev-parse HEAD)"
           now="$(date -u +"%Y-%m-%d %H:%M:%S UTC")"
           {
             printf 'label=%s\n' "$MATRIX_LABEL"
@@ -456,8 +479,8 @@ jobs:
           path: |
             benchmark-${{ matrix.label }}.txt
             meta.txt
-            target/criterion/**/matrix/estimates.json
-            target/criterion/**/matrix/benchmark.json
+            matrix-criterion/**/matrix/estimates.json
+            matrix-criterion/**/matrix/benchmark.json
           if-no-files-found: warn
           retention-days: 90
 
@@ -490,6 +513,7 @@ jobs:
           python3 ci/ab_matrix.py \
             --input-dir matrix-results \
             --baseline matrix \
+            --expected-platforms ubuntu-x86_64,ubuntu-aarch64,macos-aarch64,windows-x86_64 \
             --json-out matrix-summary.json \
             | tee matrix-summary.md
           if ! grep -q '^|' matrix-summary.md; then
