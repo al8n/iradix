@@ -775,6 +775,50 @@ where
     self.working.remove::<K, _>(key.components())
   }
 
+  /// Deletes the value at exactly `key` in the working copy, preserving any
+  /// surviving strict descendants, and returns `true` iff a value was removed.
+  ///
+  /// Unlike [`remove`](Self::remove), this discards the removed value without
+  /// cloning it even when the matched node is shared with an earlier snapshot —
+  /// only retained ancestors on the copied path may be cloned by copy-on-write,
+  /// as in every mutator. Like `remove`, an absent key performs no copy-on-write
+  /// and preserves structural sharing.
+  pub fn delete_exact<K>(&mut self, key: &K) -> bool
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    self.working.delete_exact::<K, _>(key.components())
+  }
+
+  /// Inserts, replaces in place, or removes the entry at `key` in a single lazy trie
+  /// descent by applying `f` to the current value (`Option<V>`).
+  ///
+  /// - `f(None) -> None`: no-op; performs zero copy-on-write and preserves structural sharing.
+  /// - `f(None) -> Some(v)`: inserts `v` (same path-splitting semantics as [`insert`](Self::insert)).
+  /// - `f(Some(old)) -> Some(new)`: replaces `old` in place without unlinking or re-splitting
+  ///   edges; when the target node is uniquely owned (refcount 1), `old` is moved into `f`
+  ///   without cloning.
+  /// - `f(Some(old)) -> None`: removes the entry and re-compresses the path (same semantics
+  ///   as [`remove`](Self::remove)).
+  ///
+  /// # Panic safety
+  ///
+  /// Strong exception safety holds if `C`/`V` `Clone`/`Ord`, `f(None)`, or a
+  /// shared-node `f(Some(old))` panics (the working copy and `len` remain unchanged).
+  /// On a uniquely owned target node (refcount 1), `old` is moved into `f(Some(old))`
+  /// without cloning so in-place copy-on-write values preserve refcount 1; if `f` panics
+  /// after taking `old`, the entry is cleanly removed and the working copy remains
+  /// canonical with an accurate `len` (basic exception guarantee). Panics before
+  /// mutating the working copy if `f(None)` mutates an aliased interior-mutable key
+  /// component in a way that invalidates the insertion or split order.
+  pub fn upsert_with<K, F>(&mut self, key: &K, f: F)
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    self.working.upsert_with::<K, _, _>(key.components(), f);
+  }
+
   /// Removes every *strict* descendant of `key` (the value at `key`, if any, is
   /// kept). Returns the number of values removed. Clones no *removed* value — only
   /// the copy-on-write path to `key` may be duplicated, as in every mutator.

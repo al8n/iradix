@@ -13,10 +13,16 @@
 //! irreversible structural change and adjusts `len` only at the infallible
 //! take/unlink point, so an unwind leaves the trie and `len` consistent and never
 //! drops a value being returned. Post-commit re-compression performs no user
-//! `Clone`/`Ord` (it MOVES labels), so it cannot unwind on user code. Two failure
-//! modes are out of scope (see the crate docs): panicking `Drop` (it aborts while
-//! unwinding) and allocation failure (it aborts via the alloc-error handler, not an
-//! unwind), so neither can corrupt the trie by returning mid-operation.
+//! `Clone`/`Ord` (it MOVES labels), so it cannot unwind on user code. For
+//! `upsert_with`, the same strong guarantee holds for `Clone`/`Ord`/`PartialEq`,
+//! `f(None)`, and shared-node `f(Some(old))`; on a uniquely owned target node
+//! (`rc == 1`), `old` is moved into `f(Some(old))` without cloning (preserving
+//! refcount 1 for in-place copy-on-write values), so if `f` panics after taking
+//! `old`, the entry is cleanly removed while unwind guards keep `len` exact and
+//! the trie canonical (basic exception guarantee). Two failure modes are out of
+//! scope (see the crate docs): panicking `Drop` (it aborts while unwinding) and
+//! allocation failure (it aborts via the alloc-error handler, not an unwind), so
+//! neither can corrupt the trie by returning mid-operation.
 
 use std::vec::Vec;
 
@@ -67,6 +73,53 @@ enum FirstsUpdate<C> {
   Splice(C),
 }
 
+/// Outcome of [`Node::upsert_with`], used by ancestors to decide whether to
+/// copy-on-write or re-compress and by [`Root::upsert_with`] to update `len`
+/// only after all fallible copy-on-write work succeeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpsertOutcome {
+  Unchanged,
+  Inserted,
+  Replaced,
+  Removed,
+}
+
+/// Decrements `*len` if `f(Some(old))` unwinds after taking `node.value` in
+/// place on a uniquely owned target node. Disarmed via [`core::mem::forget`]
+/// on normal return.
+struct DecLenOnUnwind<'a>(&'a mut usize);
+
+impl Drop for DecLenOnUnwind<'_> {
+  fn drop(&mut self) {
+    *self.0 -= 1;
+  }
+}
+
+/// Restores canonical shape at `node.children[index]` when an in-place
+/// `upsert_with` beneath a uniquely owned ancestor removes a value or unwinds
+/// after taking one. Disarmed via [`core::mem::forget`] when no removal occurs.
+struct NormalizeOnUnwind<'a, P, C, V>
+where
+  C: Clone,
+  V: Clone,
+  P: SharedPointerKind,
+{
+  node: &'a mut Node<P, C, V>,
+  index: usize,
+}
+
+impl<P, C, V> Drop for NormalizeOnUnwind<'_, P, C, V>
+where
+  C: Clone,
+  V: Clone,
+  P: SharedPointerKind,
+{
+  fn drop(&mut self) {
+    normalize_child(self.node, self.index);
+    debug_assert!(self.node.firsts_shape_ok());
+  }
+}
+
 #[cfg(feature = "watch")]
 pub(crate) use watch::WatchSlot;
 
@@ -103,24 +156,20 @@ where
   }
 }
 
-/// A node in the trie. Values are stored inline as `Option<V>`; children are kept
-/// sorted by their edge label's first component, located by binary search.
+/// A node in the trie. Values are stored inline as `Option<V>`; child edges and the
+/// wide-node packed first-component index live inline as `Vec` so lookups stay
+/// single-hop with no extra pointer indirection.
 pub(crate) struct Node<P, C, V>
 where
   P: SharedPointerKind,
 {
   pub(crate) value: Option<V>,
   pub(crate) children: Children<P, C, V>,
-  /// The packed first components of the child edges — a dense array the child
-  /// search scans instead of striding across the full `Edge` structs and
-  /// dereferencing a label per probe — kept only where that pays.
+  /// Packed first components of the child edges, populated only when
+  /// `children.len() > FIRSTS_THRESHOLD`.
   ///
-  /// Invariant: empty iff `children.len() <= FIRSTS_THRESHOLD` (small nodes
-  /// search their edges directly, and their copy-on-write clones allocate
-  /// nothing here); otherwise `firsts.len() == children.len()` with
-  /// `firsts[i] == children[i].label[0]`. Every child mutation maintains this,
-  /// so the search may trust it unconditionally. A `Vec`, so the wide-node
-  /// splices amortize their growth instead of reallocating per insert.
+  /// Invariant: empty iff `children.len() <= FIRSTS_THRESHOLD`; otherwise
+  /// `firsts.len() == children.len()` and `firsts[i] == children[i].label[0]`.
   pub(crate) firsts: Vec<C>,
   /// This version's change channel. A copy-on-write clone makes a *fresh* slot (a
   /// new version is a new channel); the old node keeps its own, fired when the
@@ -164,6 +213,79 @@ where
     }
   }
 
+  #[inline]
+  pub(crate) const fn leaf(value: V) -> Self {
+    Self {
+      value: Some(value),
+      children: Vec::new(),
+      firsts: Vec::new(),
+      #[cfg(feature = "watch")]
+      watch: WatchSlot::new(),
+    }
+  }
+
+  #[inline]
+  const fn with_children(value: Option<V>, children: Children<P, C, V>) -> Self {
+    Self {
+      value,
+      children,
+      firsts: Vec::new(),
+      #[cfg(feature = "watch")]
+      watch: WatchSlot::new(),
+    }
+  }
+
+  /// Clones this node's child edges and `firsts` index with a caller-supplied
+  /// `value` (and a fresh change slot under `watch`), without cloning `self.value`.
+  #[inline]
+  fn clone_with_value(&self, value: Option<V>) -> Self
+  where
+    C: Clone,
+  {
+    Self {
+      value,
+      children: self.children.clone(),
+      firsts: self.firsts.clone(),
+      #[cfg(feature = "watch")]
+      watch: WatchSlot::new(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn children(&self) -> &[Edge<P, C, V>] {
+    &self.children
+  }
+
+  #[inline]
+  pub(crate) fn children_mut(&mut self) -> &mut [Edge<P, C, V>] {
+    &mut self.children
+  }
+
+  /// Inserts a child edge at `insert_at` and applies the precomputed `firsts` update.
+  #[inline]
+  fn insert_child_edge(&mut self, insert_at: usize, edge: Edge<P, C, V>, update: FirstsUpdate<C>) {
+    self.children.insert(insert_at, edge);
+    match update {
+      FirstsUpdate::Keep => {}
+      FirstsUpdate::Build(packed) => self.firsts = packed,
+      FirstsUpdate::Splice(first) => self.firsts.insert(insert_at, first),
+    }
+  }
+
+  /// Removes child edge `i` and restores the `firsts` invariant (dropping the index
+  /// buffer once fanout falls back to `<= FIRSTS_THRESHOLD`). Runs no user code
+  /// (`C` clone / `Ord`), so it is safe in the post-commit no-unwind zone shared
+  /// with [`normalize_child`].
+  #[inline]
+  fn remove_child_edge(&mut self, i: usize) {
+    self.children.remove(i);
+    if self.children.len() <= FIRSTS_THRESHOLD {
+      self.firsts = Vec::new();
+    } else if !self.firsts.is_empty() {
+      self.firsts.remove(i);
+    }
+  }
+
   /// Counts values stored in this subtree (this node plus all descendants).
   pub(crate) fn count(&self) -> usize {
     let mut total = usize::from(self.value.is_some());
@@ -173,13 +295,8 @@ where
     total
   }
 
-  /// The structure-only slice of the `firsts` invariant — emptiness, threshold,
-  /// and length agreement. This is what the mutators debug-assert after each
-  /// child mutation: it runs NO user code, because a user `PartialEq` panicking
-  /// inside a post-mutation assertion would fire after the tree changed but
-  /// before the root committed `len`, breaking the strong exception guarantee.
-  /// The full elementwise mirror check is the test-only
-  /// [`firsts_synced`](Self::firsts_synced), reached through `is_canonical`.
+  /// The structure-only slice of the `firsts` invariant — threshold and length
+  /// agreement. Runs NO user code.
   fn firsts_shape_ok(&self) -> bool {
     if self.firsts.is_empty() {
       self.children.len() <= FIRSTS_THRESHOLD
@@ -188,11 +305,7 @@ where
     }
   }
 
-  /// Whether the packed first-component index fully matches `children` (the
-  /// invariant documented on the `firsts` field): the structural shape of
-  /// [`firsts_shape_ok`](Self::firsts_shape_ok) plus the elementwise mirror.
-  /// Test-only — it runs user `PartialEq`, which mutators must never invoke in
-  /// their post-commit assertions.
+  /// Whether the packed first-component index fully matches `children` (test-only).
   #[cfg(test)]
   fn firsts_synced(&self) -> bool
   where
@@ -206,10 +319,7 @@ where
 
   /// The `firsts` change required for inserting at `i` an edge whose label
   /// begins with `first`, computed *before* the children splice so that every
-  /// user-`Clone`-capable step — cloning a first component, and on a threshold
-  /// crossing the full build from the edges — precedes the irreversible mutation
-  /// (the mutator panic-safety contract). The caller applies the result after
-  /// the splice with only moves and abort-on-OOM allocation.
+  /// user-`Clone`-capable step precedes the irreversible mutation.
   fn firsts_with_inserted(&self, i: usize, first: C) -> FirstsUpdate<C>
   where
     C: Clone,
@@ -228,19 +338,6 @@ where
       FirstsUpdate::Build(packed)
     } else {
       FirstsUpdate::Splice(first)
-    }
-  }
-
-  /// Restores the `firsts` invariant after the child edge at `i` was removed:
-  /// empties the index once the fanout is back at or under [`FIRSTS_THRESHOLD`],
-  /// otherwise closes the gap by MOVING the survivors. No `C` clone, no fresh
-  /// allocation, and no user code runs here, so it is safe in the post-commit
-  /// no-unwind zone shared with [`normalize_child`].
-  fn firsts_remove(&mut self, i: usize) {
-    if self.children.len() <= FIRSTS_THRESHOLD {
-      self.firsts.clear();
-    } else if !self.firsts.is_empty() {
-      self.firsts.remove(i);
     }
   }
 
@@ -330,7 +427,7 @@ where
         return node.value.as_ref();
       };
       let i = node.child_index_cmp::<K>(first.clone()).ok()?;
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       // One label deref per level: the walk below reuses the slice.
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
@@ -364,7 +461,7 @@ where
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         return deepest;
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared != label.len() {
@@ -393,7 +490,7 @@ where
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         break;
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared != label.len() {
@@ -425,7 +522,7 @@ where
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         break;
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared != label.len() {
@@ -470,12 +567,12 @@ where
     loop {
       let Some(first) = key.peek() else {
         // key ends exactly at `node`: descendants are everything strictly below.
-        return node.children.iter().map(|edge| &*edge.child).collect();
+        return node.children().iter().map(|edge| &*edge.child).collect();
       };
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         return Vec::new();
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared == label.len() {
@@ -503,7 +600,7 @@ where
       if let Some(v) = node.value.as_ref() {
         return Some((key, v));
       }
-      let edge = node.children.first()?;
+      let edge = node.children().first()?;
       extend_key::<C>(&mut key, &edge.label);
       node = &edge.child;
     }
@@ -520,7 +617,7 @@ where
     let mut node = self;
     let mut key: Vec<C> = Vec::new();
     loop {
-      match node.children.last() {
+      match node.children().last() {
         Some(edge) => {
           extend_key::<C>(&mut key, &edge.label);
           node = &edge.child;
@@ -613,7 +710,7 @@ where
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         return None;
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared == label.len() {
@@ -663,7 +760,7 @@ where
           return std::vec![(node, acc)];
         }
         return node
-          .children
+          .children()
           .iter()
           .map(|edge| {
             let mut k = dup_key::<C>(&acc);
@@ -675,7 +772,7 @@ where
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         return Vec::new();
       };
-      let edge = &node.children[i];
+      let edge = &node.children()[i];
       let label = edge.label.as_slice();
       let shared = match_prefix::<K, _>(label, &mut key);
       if shared == label.len() {
@@ -776,23 +873,11 @@ where
         // update is computed up front — the last user-panic-capable step — so
         // everything after it is move-only and an unwind leaves the trie untouched.
         let update = node.firsts_with_inserted(insert_at, label[0].clone());
-        let leaf = Node {
-          value: Some(value),
-          children: Vec::new(),
-          firsts: Vec::new(),
-          #[cfg(feature = "watch")]
-          watch: WatchSlot::new(),
-        };
         let edge = Edge {
           label,
-          child: SharedPointer::new(leaf),
+          child: SharedPointer::new(Node::leaf(value)),
         };
-        node.children.insert(insert_at, edge);
-        match update {
-          FirstsUpdate::Keep => {}
-          FirstsUpdate::Build(packed) => node.firsts = packed,
-          FirstsUpdate::Splice(first) => node.firsts.insert(insert_at, first),
-        }
+        node.insert_child_edge(insert_at, edge, update);
         debug_assert!(node.firsts_shape_ok());
         return None;
       }
@@ -800,14 +885,14 @@ where
     };
 
     let (shared, label_len) = {
-      let label = node.children[i].label.as_slice();
+      let label = node.children()[i].label.as_slice();
       (match_prefix::<K, _>(label, key), label.len())
     };
 
     if shared == label_len {
       // The whole edge label is consumed; descend into the child with the same
       // (now-advanced) key iterator.
-      return Node::insert::<K, _>(&mut node.children[i].child, key, value);
+      return Node::insert::<K, _>(&mut node.children_mut()[i].child, key, value);
     }
 
     // Split edge `i` at `shared`. Build the COMPLETE replacement `mid` subtree —
@@ -819,59 +904,35 @@ where
     // untouched. Only the final single move splices `mid` in, dropping the old
     // edge (whose child was already cloned, so no subtree is lost).
     let key_rest: Label<C> = key.map(K::to_owned).collect();
-    let (head, tail) = node.children[i].label.split_at(shared);
+    let (head, tail) = node.children()[i].label.split_at(shared);
     let head: Label<C> = head.iter().cloned().collect();
     let tail: Label<C> = tail.iter().cloned().collect();
     let old_child_edge = Edge {
       label: tail,
-      child: node.children[i].child.clone(),
+      child: node.children()[i].child.clone(),
     };
 
     // The mid node has at most two children — under the threshold, so no index.
     let mid_node = if key_rest.is_empty() {
       // The new key ends exactly at the split point: value lives on `mid`.
-      Node {
-        value: Some(value),
-        children: std::vec![old_child_edge],
-        firsts: Vec::new(),
-        #[cfg(feature = "watch")]
-        watch: WatchSlot::new(),
-      }
+      Node::with_children(Some(value), std::vec![old_child_edge])
     } else {
       // The new key diverges from the old child within this edge: two children in
       // sorted order. The ordering `Ord` is the last fallible step before splicing.
       let new_leaf = Edge {
         label: key_rest,
-        child: SharedPointer::new(Node {
-          value: Some(value),
-          children: Vec::new(),
-          firsts: Vec::new(),
-          #[cfg(feature = "watch")]
-          watch: WatchSlot::new(),
-        }),
+        child: SharedPointer::new(Node::leaf(value)),
       };
       if new_leaf.label[0] < old_child_edge.label[0] {
-        Node {
-          value: None,
-          children: std::vec![new_leaf, old_child_edge],
-          firsts: Vec::new(),
-          #[cfg(feature = "watch")]
-          watch: WatchSlot::new(),
-        }
+        Node::with_children(None, std::vec![new_leaf, old_child_edge])
       } else {
-        Node {
-          value: None,
-          children: std::vec![old_child_edge, new_leaf],
-          firsts: Vec::new(),
-          #[cfg(feature = "watch")]
-          watch: WatchSlot::new(),
-        }
+        Node::with_children(None, std::vec![old_child_edge, new_leaf])
       }
     };
 
     // `head` keeps the original label's first component (`shared >= 1`), so the
     // packed index (when this node has one) still matches after the splice.
-    node.children[i] = Edge {
+    node.children_mut()[i] = Edge {
       label: head,
       child: SharedPointer::new(mid_node),
     };
@@ -926,7 +987,7 @@ where
     // divergence is a miss that clones nothing.
     let i = node_ptr.child_index_cmp::<K>(first).ok()?;
     {
-      let label = node_ptr.children[i].label.as_slice();
+      let label = node_ptr.children()[i].label.as_slice();
       if match_prefix::<K, _>(label, key) != label.len() {
         return None;
       }
@@ -936,7 +997,7 @@ where
     // (no clone, exactly like a non-persistent trie); a shared node defers its copy
     // until a descendant is known to have changed.
     if let Some(node) = SharedPointer::get_mut(node_ptr) {
-      let removed = Node::remove::<K, _>(&mut node.children[i].child, key);
+      let removed = Node::remove::<K, _>(&mut node.children_mut()[i].child, key);
       if removed.is_some() {
         normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
@@ -947,14 +1008,265 @@ where
     // Shared: recurse into a clone of the child pointer (an O(1) refcount bump, not a
     // node copy). On a miss below, the clone is dropped and this node is never copied
     // — so an absent key preserves sharing no matter how deep the divergence is.
-    let mut child = node_ptr.children[i].child.clone();
+    let mut child = node_ptr.children()[i].child.clone();
     let removed = Node::remove::<K, _>(&mut child, key)?;
     // A descendant changed: copy this node now and splice the rebuilt child.
     let node = SharedPointer::make_mut(node_ptr);
-    node.children[i].child = child;
+    node.children_mut()[i].child = child;
     normalize_child(node, i);
     debug_assert!(node.firsts_shape_ok());
     Some(removed)
+  }
+
+  /// Deletes the value at the components yielded by `key` from the subtree rooted
+  /// at `node_ptr` without returning or cloning the removed value, preserving any
+  /// surviving strict descendants, copying on write, and re-compressing. Returns
+  /// `true` iff a value was present and removed.
+  ///
+  /// Single lazy descent (mirroring [`remove`](Node::remove)): every miss is
+  /// decided on shared nodes before any copy-on-write, so an absent key clones
+  /// nothing and preserves structural sharing. Unlike `remove`, the discarded `V`
+  /// is never cloned even when the matched node is shared (`refcount > 1`): pure
+  /// leaves are unlinked directly from the parent edge, and shared nodes with
+  /// surviving descendants are rebuilt with `value: None` via
+  /// [`clone_with_value`](Node::clone_with_value).
+  ///
+  /// Panic safety matches [`remove`](Node::remove): all fallible work precedes any
+  /// mutation of the live tree, and the caller decrements `len` only on a `true`
+  /// return.
+  pub(crate) fn delete_exact<'k, K, I>(
+    node_ptr: &mut SharedPointer<Node<P, C, V>, P>,
+    key: &mut core::iter::Peekable<I>,
+  ) -> bool
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
+    if key.peek().is_none() {
+      if node_ptr.value.is_none() {
+        return false;
+      }
+      if let Some(node) = SharedPointer::get_mut(node_ptr) {
+        node.value = None;
+      } else {
+        *node_ptr = SharedPointer::new(node_ptr.clone_with_value(None));
+      }
+      return true;
+    }
+
+    let first = key.peek().expect("key has a next component").clone();
+    let Ok(i) = node_ptr.child_index_cmp::<K>(first) else {
+      return false;
+    };
+    {
+      let label = node_ptr.children()[i].label.as_slice();
+      if match_prefix::<K, _>(label, key) != label.len() {
+        return false;
+      }
+    }
+
+    if key.peek().is_none() {
+      let target = &node_ptr.children()[i].child;
+      if target.value.is_none() {
+        return false;
+      }
+      if target.children().is_empty() {
+        let node = SharedPointer::make_mut(node_ptr);
+        node.remove_child_edge(i);
+        debug_assert!(node.firsts_shape_ok());
+        return true;
+      }
+    }
+
+    if let Some(node) = SharedPointer::get_mut(node_ptr) {
+      let deleted = Node::delete_exact::<K, _>(&mut node.children_mut()[i].child, key);
+      if deleted {
+        normalize_child(node, i);
+        debug_assert!(node.firsts_shape_ok());
+      }
+      return deleted;
+    }
+
+    let mut child = node_ptr.children()[i].child.clone();
+    if !Node::delete_exact::<K, _>(&mut child, key) {
+      return false;
+    }
+    let node = SharedPointer::make_mut(node_ptr);
+    node.children_mut()[i].child = child;
+    normalize_child(node, i);
+    debug_assert!(node.firsts_shape_ok());
+    true
+  }
+
+  /// Single-descent lazy upsert: inserts, updates in place, or removes the value at
+  /// `key` by applying `f` to `Option<V>`. Returns an [`UpsertOutcome`] telling
+  /// ancestors whether to copy-on-write / normalize and [`Root::upsert_with`] how
+  /// to adjust `len` once all fallible copy-on-write work succeeds.
+  ///
+  /// When `f(None) -> None`, performs zero `make_mut` along the entire path. When
+  /// the target node is uniquely owned (`rc == 1`), moves the old value into `f`
+  /// without cloning so callers (e.g. copy-on-write buckets) preserve refcount 1;
+  /// unwind guards restore canonical shape and decrement `len` if `f` panics after
+  /// taking the value. When the target node is shared, builds the replacement node
+  /// via [`clone_with_value`](Node::clone_with_value) so `V` is cloned only once
+  /// (for `f`), never a second time for the discarded slot.
+  fn upsert_with<'k, K, I, F>(
+    node_ptr: &mut SharedPointer<Node<P, C, V>, P>,
+    key: &mut core::iter::Peekable<I>,
+    len: &mut usize,
+    f: F,
+  ) -> UpsertOutcome
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    if key.peek().is_none() {
+      if node_ptr.value.is_none() {
+        let Some(value) = f(None) else {
+          return UpsertOutcome::Unchanged;
+        };
+        SharedPointer::make_mut(node_ptr).value = Some(value);
+        return UpsertOutcome::Inserted;
+      }
+
+      if let Some(node) = SharedPointer::get_mut(node_ptr) {
+        let old = node.value.take().expect("checked value.is_some()");
+        let guard = DecLenOnUnwind(len);
+        let next = f(Some(old));
+        core::mem::forget(guard);
+        return match next {
+          Some(new_val) => {
+            node.value = Some(new_val);
+            UpsertOutcome::Replaced
+          }
+          None => UpsertOutcome::Removed,
+        };
+      }
+
+      let old = node_ptr
+        .value
+        .as_ref()
+        .expect("checked value.is_some()")
+        .clone();
+      let next = f(Some(old));
+      let outcome = if next.is_none() {
+        UpsertOutcome::Removed
+      } else {
+        UpsertOutcome::Replaced
+      };
+      *node_ptr = SharedPointer::new(node_ptr.clone_with_value(next));
+      return outcome;
+    }
+
+    let first = key.peek().expect("key has a next component").clone();
+    let i = match node_ptr.child_index_cmp::<K>(first) {
+      Err(insert_at) => {
+        // Capture the remaining key as owned components before invoking `f(None)`,
+        // then re-verify strict neighbor order afterward in case `Owned` carries
+        // aliased interior mutability (e.g. `Rc<Cell<_>>`) that `f` mutated.
+        // Copy-on-write (`make_mut`) stays deferred until `Some(value)` validates.
+        let label: Label<C> = key.map(K::to_owned).collect();
+        let Some(value) = f(None) else {
+          return UpsertOutcome::Unchanged;
+        };
+        assert!(
+          insert_at
+            .checked_sub(1)
+            .is_none_or(|prev| node_ptr.children()[prev].label[0] < label[0])
+            && node_ptr
+              .children()
+              .get(insert_at)
+              .is_none_or(|next| label[0] < next.label[0]),
+          "key component ordering changed during upsert_with callback"
+        );
+        let update = node_ptr.firsts_with_inserted(insert_at, label[0].clone());
+        let edge = Edge {
+          label,
+          child: SharedPointer::new(Node::leaf(value)),
+        };
+        let node = SharedPointer::make_mut(node_ptr);
+        node.insert_child_edge(insert_at, edge, update);
+        debug_assert!(node.firsts_shape_ok());
+        return UpsertOutcome::Inserted;
+      }
+      Ok(i) => i,
+    };
+
+    let (shared, label_len) = {
+      let label = node_ptr.children()[i].label.as_slice();
+      (match_prefix::<K, _>(label, key), label.len())
+    };
+
+    if shared != label_len {
+      // Capture the unmatched suffix before invoking `f(None)`, then validate
+      // divergence via `cmp` afterward in case `Owned` carries aliased interior
+      // mutability that `f` mutated to match `tail[0]`. Copy-on-write stays deferred.
+      let key_rest: Label<C> = key.map(K::to_owned).collect();
+      let Some(value) = f(None) else {
+        return UpsertOutcome::Unchanged;
+      };
+      let (head, tail) = node_ptr.children()[i].label.split_at(shared);
+      let ord = key_rest.first().map(|c| c.cmp(&tail[0]));
+      assert_ne!(
+        ord,
+        Some(Ordering::Equal),
+        "key component ordering changed during upsert_with callback"
+      );
+      let head: Label<C> = head.iter().cloned().collect();
+      let tail: Label<C> = tail.iter().cloned().collect();
+      let old_child_edge = Edge {
+        label: tail,
+        child: node_ptr.children()[i].child.clone(),
+      };
+      let mid_node = match ord {
+        None => Node::with_children(Some(value), std::vec![old_child_edge]),
+        Some(Ordering::Less) => {
+          let new_leaf = Edge {
+            label: key_rest,
+            child: SharedPointer::new(Node::leaf(value)),
+          };
+          Node::with_children(None, std::vec![new_leaf, old_child_edge])
+        }
+        Some(Ordering::Greater | Ordering::Equal) => {
+          let new_leaf = Edge {
+            label: key_rest,
+            child: SharedPointer::new(Node::leaf(value)),
+          };
+          Node::with_children(None, std::vec![old_child_edge, new_leaf])
+        }
+      };
+      let node = SharedPointer::make_mut(node_ptr);
+      node.children_mut()[i] = Edge {
+        label: head,
+        child: SharedPointer::new(mid_node),
+      };
+      debug_assert!(node.firsts_shape_ok());
+      return UpsertOutcome::Inserted;
+    }
+
+    if let Some(node) = SharedPointer::get_mut(node_ptr) {
+      let guard = NormalizeOnUnwind { node, index: i };
+      let outcome =
+        Node::upsert_with::<K, _, _>(&mut guard.node.children_mut()[i].child, key, len, f);
+      if outcome != UpsertOutcome::Removed {
+        core::mem::forget(guard);
+      }
+      return outcome;
+    }
+
+    let mut child = node_ptr.children()[i].child.clone();
+    let outcome = Node::upsert_with::<K, _, _>(&mut child, key, len, f);
+    if outcome == UpsertOutcome::Unchanged {
+      return UpsertOutcome::Unchanged;
+    }
+    let node = SharedPointer::make_mut(node_ptr);
+    node.children_mut()[i].child = child;
+    if outcome == UpsertOutcome::Removed {
+      normalize_child(node, i);
+    }
+    debug_assert!(node.firsts_shape_ok());
+    outcome
   }
 
   /// Unlinks every strict descendant of `key` under `node_ptr`, copying on write
@@ -983,10 +1295,10 @@ where
       // `key` ends here: every child subtree is a strict descendant — drop them.
       // Counting and clearing are infallible, so `len` is corrected atomically
       // with the unlink (after the fallible make-mut above).
-      let removed: usize = node.children.iter().map(|edge| edge.child.count()).sum();
+      let removed: usize = node.children().iter().map(|edge| edge.child.count()).sum();
       *len -= removed;
       node.children.clear();
-      node.firsts.clear();
+      node.firsts = Vec::new();
       return removed;
     }
 
@@ -995,7 +1307,7 @@ where
       return 0;
     };
     let (shared, label_len) = {
-      let label = node.children[i].label.as_slice();
+      let label = node.children()[i].label.as_slice();
       (match_prefix::<K, _>(label, key), label.len())
     };
 
@@ -1003,7 +1315,7 @@ where
       // Whole label consumed: recurse (which unlinks and corrects `len` deeper),
       // then re-canonicalize this node — the (fallible) normalize runs only after
       // the deeper unlink already adjusted `len`.
-      let removed = Node::unlink_descendants::<K, _>(&mut node.children[i].child, key, len);
+      let removed = Node::unlink_descendants::<K, _>(&mut node.children_mut()[i].child, key, len);
       if removed > 0 {
         normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
@@ -1012,10 +1324,9 @@ where
     } else if key.peek().is_none() {
       // `key` ends mid-edge: the whole child subtree is strict descendants.
       // Count and remove are infallible, so `len` is corrected with the unlink.
-      let removed = node.children[i].child.count();
+      let removed = node.children()[i].child.count();
       *len -= removed;
-      node.children.remove(i);
-      node.firsts_remove(i);
+      node.remove_child_edge(i);
       debug_assert!(node.firsts_shape_ok());
       removed
     } else {
@@ -1064,7 +1375,7 @@ where
       return 0;
     };
     let (shared, label_len) = {
-      let label = node.children[i].label.as_slice();
+      let label = node.children()[i].label.as_slice();
       (match_prefix::<K, _>(label, key), label.len())
     };
 
@@ -1077,16 +1388,15 @@ where
       // (infallible) removal. Checked before the descend case so a `key` ending
       // exactly at the child node boundary unlinks here rather than recursing into
       // (and copying) the target.
-      let removed = node.children[i].child.count();
+      let removed = node.children()[i].child.count();
       *len -= removed;
-      node.children.remove(i);
-      node.firsts_remove(i);
+      node.remove_child_edge(i);
       debug_assert!(node.firsts_shape_ok());
       removed
     } else if shared == label_len {
       // Whole label consumed and `key` continues: recurse, then re-canonicalize
       // this node (which may now have a pruned-empty or single-child child).
-      let removed = Node::unlink_prefix::<K, _>(&mut node.children[i].child, key, len);
+      let removed = Node::unlink_prefix::<K, _>(&mut node.children_mut()[i].child, key, len);
       if removed > 0 {
         normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
@@ -1402,6 +1712,70 @@ where
     removed
   }
 
+  /// Deletes the value at exactly the components yielded by `key`, preserving any
+  /// surviving strict descendants, and returns `true` iff a value was removed.
+  ///
+  /// Like [`remove`](Root::remove), this is a single lazy descent that avoids
+  /// copy-on-write on a miss. Unlike `remove`, it never clones the discarded value
+  /// even when the matched node is shared between snapshots.
+  pub(crate) fn delete_exact<'k, K, I>(&mut self, key: I) -> bool
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
+    let Some(root) = self.root.as_mut() else {
+      return false;
+    };
+    let mut key = key.peekable();
+    if key.peek().is_none() && root.value.is_some() && root.children().is_empty() {
+      self.root = None;
+      self.len = 0;
+      return true;
+    }
+    let deleted = Node::delete_exact::<K, _>(root, &mut key);
+    if deleted {
+      self.len -= 1;
+    }
+    deleted
+  }
+
+  /// Inserts, updates in place, or removes the entry at `key` in a single lazy
+  /// descent by applying `f` to `Option<V>`.
+  pub(crate) fn upsert_with<'k, K, I, F>(&mut self, key: I, f: F)
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    let Some(root) = self.root.as_mut() else {
+      // Capture the key before `f(None)` for snapshot consistency with non-empty
+      // tries while keeping root allocation deferred until `Some(value)`.
+      let label: Label<C> = key.map(K::to_owned).collect();
+      if let Some(value) = f(None) {
+        let root = if label.is_empty() {
+          Node::leaf(value)
+        } else {
+          Node::with_children(
+            None,
+            std::vec![Edge {
+              label,
+              child: SharedPointer::new(Node::leaf(value)),
+            }],
+          )
+        };
+        self.root = Some(SharedPointer::new(root));
+        self.len = 1;
+      }
+      return;
+    };
+    let mut key = key.peekable();
+    match Node::upsert_with::<K, _, _>(root, &mut key, &mut self.len, f) {
+      UpsertOutcome::Inserted => self.len += 1,
+      UpsertOutcome::Removed => self.len -= 1,
+      UpsertOutcome::Unchanged | UpsertOutcome::Replaced => {}
+    }
+  }
+
   /// Removes every *strict* descendant of the components yielded by `make_key`
   /// (the value at the key, if any, is kept), returning the number of values
   /// removed. Never clones a `V`. Two-pass over `make_key` (existence, then
@@ -1542,7 +1916,7 @@ where
 {
   /// Test-only: number of direct edges from the root.
   pub(crate) fn root_child_count(&self) -> usize {
-    self.root.as_ref().map_or(0, |r| r.children.len())
+    self.root.as_ref().map_or(0, |r| r.children().len())
   }
 
   /// Test-only: whether the root holds a value.
@@ -1566,7 +1940,7 @@ where
   pub(crate) fn edge_child(&self, first: &C) -> Option<SharedPointer<Node<P, C, V>, P>> {
     let root = self.root.as_ref()?;
     let i = root.child_index(first).ok()?;
-    Some(root.children[i].child.clone())
+    Some(root.children()[i].child.clone())
   }
 }
 
@@ -1603,7 +1977,7 @@ where
   fn next(&mut self) -> Option<Self::Item> {
     while let Some(node) = self.stack.pop() {
       // push children in reverse so the smallest is visited first (key order)
-      for edge in node.children.iter().rev() {
+      for edge in node.children().iter().rev() {
         self.stack.push(&edge.child);
       }
       if let Some(v) = node.value.as_ref() {
@@ -1649,14 +2023,13 @@ where
   V: Clone,
   P: SharedPointerKind,
 {
-  if node.children[i].child.value.is_some() {
+  if node.children()[i].child.value.is_some() {
     return;
   }
-  match node.children[i].child.children.len() {
+  match node.children()[i].child.children().len() {
     0 => {
       // Dead end: drop the edge entirely.
-      node.children.remove(i);
-      node.firsts_remove(i);
+      node.remove_child_edge(i);
     }
     1 => {
       // Redundant node: splice its single grandchild edge into this edge by
@@ -1670,20 +2043,21 @@ where
       // rather than unwinds (see the crate panic-safety docs), so the in-flight
       // return value is never dropped by an unwind here.
       let merged_len =
-        node.children[i].label.len() + node.children[i].child.children[0].label.len();
+        node.children()[i].label.len() + node.children()[i].child.children()[0].label.len();
       let mut merged: Label<C> = SmallVec::with_capacity(merged_len);
       let grandchild_edge = {
-        let child = SharedPointer::make_mut(&mut node.children[i].child);
+        let child = SharedPointer::make_mut(&mut node.children_mut()[i].child);
         // A single-child node is under the threshold, so it carries no packed
-        // index to maintain here.
+        // index to maintain here; it is dropped right after popping.
         child.children.pop().expect("checked exactly one child")
       };
-      merged.extend(core::mem::take(&mut node.children[i].label));
+      merged.extend(core::mem::take(&mut node.children_mut()[i].label));
       merged.extend(grandchild_edge.label);
       // The merged label starts with the old label's components, so the packed
       // index (when this node has one) still matches.
-      node.children[i].label = merged;
-      node.children[i].child = grandchild_edge.child;
+      let edge = &mut node.children_mut()[i];
+      edge.label = merged;
+      edge.child = grandchild_edge.child;
     }
     _ => {}
   }
@@ -1793,7 +2167,7 @@ where
           if let Some(v) = node.value.as_ref() {
             self.stack.push(RevFrame::Value(v));
           }
-          for edge in &node.children {
+          for edge in node.children() {
             self.stack.push(RevFrame::Node(&edge.child));
           }
         }
@@ -1863,7 +2237,7 @@ where
         RangeFrame::Node { node, key } => {
           // Push children in reverse so the smallest is visited first (ascending),
           // then the node's own value on top so it precedes its descendants.
-          for edge in node.children.iter().rev() {
+          for edge in node.children().iter().rev() {
             let mut child_key = dup_key::<C>(&key);
             extend_key::<C>(&mut child_key, &edge.label);
             self.stack.push(RangeFrame::Node {
@@ -1922,7 +2296,7 @@ fn seed_lower<'a, P, C, V>(
     if included {
       stack.push(RangeFrame::Node { node, key });
     } else {
-      for edge in node.children.iter().rev() {
+      for edge in node.children().iter().rev() {
         let mut child_key = dup_key::<C>(&key);
         extend_key::<C>(&mut child_key, &edge.label);
         stack.push(RangeFrame::Node {
@@ -1946,7 +2320,7 @@ fn seed_lower<'a, P, C, V>(
   // Children whose first component exceeds `first` are wholly above the bound, and
   // sort after the matching child's subtree — push them first (deepest), reversed
   // so the smallest of them is popped first.
-  for edge in node.children[gt_start..].iter().rev() {
+  for edge in node.children()[gt_start..].iter().rev() {
     let mut child_key = dup_key::<C>(&key);
     extend_key::<C>(&mut child_key, &edge.label);
     stack.push(RangeFrame::Node {
@@ -1957,7 +2331,7 @@ fn seed_lower<'a, P, C, V>(
   // Children whose first component is below `first` are wholly below the bound and
   // excluded. The matching child (if any) is seeded last, so its frames sit on top.
   if let Ok(i) = idx {
-    let edge = &node.children[i];
+    let edge = &node.children()[i];
     let shared = common_len::<C>(&edge.label, suffix);
     let mut child_key = dup_key::<C>(&key);
     extend_key::<C>(&mut child_key, &edge.label);
@@ -2025,7 +2399,7 @@ fn seed_upper<'a, P, C, V>(
   // Children whose first component is below `first` are wholly below the bound and
   // sort before the matching child's subtree; push them next (ascending, so the
   // largest lands higher and is popped first).
-  for edge in node.children[..lt_end].iter() {
+  for edge in node.children()[..lt_end].iter() {
     let mut child_key = dup_key::<C>(&key);
     extend_key::<C>(&mut child_key, &edge.label);
     stack.push(RangeFrame::Node {
@@ -2037,7 +2411,7 @@ fn seed_upper<'a, P, C, V>(
   // frames sit on top and are popped first. Children whose first component exceeds
   // `first` are wholly above the bound and excluded.
   if let Ok(i) = idx {
-    let edge = &node.children[i];
+    let edge = &node.children()[i];
     let shared = common_len::<C>(&edge.label, suffix);
     let mut child_key = dup_key::<C>(&key);
     extend_key::<C>(&mut child_key, &edge.label);
@@ -2108,7 +2482,7 @@ where
               value,
             });
           }
-          for edge in node.children.iter() {
+          for edge in node.children().iter() {
             let mut child_key = dup_key::<C>(&key);
             extend_key::<C>(&mut child_key, &edge.label);
             self.stack.push(RangeFrame::Node {

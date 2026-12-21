@@ -371,10 +371,10 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    let (listener, already) = match self.inner.watch_slot::<K, _>(key.components()) {
+    let listener = match self.inner.watch_slot::<K, _>(key.components()) {
       Some(slot) => slot.listen(),
       None => self.empty.listen(),
     };
-    Watch(if already { None } else { Some(listener) })
+    Watch(listener)
   }
 }
