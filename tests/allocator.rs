@@ -126,6 +126,28 @@ unsafe impl Allocator for CountingAlloc {
   }
 }
 
+#[derive(Clone)]
+struct LargeAlloc {
+  inner: CountingAlloc,
+  _state: [u64; 512],
+}
+
+impl Default for LargeAlloc {
+  fn default() -> Self {
+    const { assert!(size_of::<LargeAlloc>() >= 4096) };
+    Self {
+      inner: CountingAlloc::default(),
+      _state: [0; 512],
+    }
+  }
+}
+
+impl LargeAlloc {
+  fn assert_empty(&self) {
+    self.inner.assert_empty();
+  }
+}
+
 #[derive(Default)]
 struct PanicCloneAlloc {
   inner: CountingAlloc,
@@ -157,18 +179,25 @@ impl PanicCloneAlloc {
   }
 }
 
-// SAFETY: Every instance forwards the block and layout unchanged to the
-// same System-backed allocator and shares its allocation counters.
-unsafe impl Allocator for PanicCloneAlloc {
-  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    self.inner.allocate(layout)
-  }
+macro_rules! forward_counting_allocator {
+  ($ty:ty) => {
+    // SAFETY: Every instance forwards the block and layout unchanged to the
+    // same System-backed allocator and shares its allocation counters.
+    unsafe impl Allocator for $ty {
+      fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.inner.allocate(layout)
+      }
 
-  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: The caller returns a live block with its original layout.
-    unsafe { self.inner.deallocate(ptr, layout) }
-  }
+      unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: The caller returns a live block with its original layout.
+        unsafe { self.inner.deallocate(ptr, layout) }
+      }
+    }
+  };
 }
+
+forward_counting_allocator!(LargeAlloc);
+forward_counting_allocator!(PanicCloneAlloc);
 
 const LONG: &[u8] = b"abcdefghijklmnopqrstuvwxyz/first-long-component";
 const SIBLING: &[u8] = b"abcdefghijklmnopqrstuvwxyz/second-long-component";
@@ -426,6 +455,62 @@ impl Drop for PanicDrop {
 
 fn expect_panic(f: impl FnOnce()) {
   assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
+}
+
+// Each shorter prefix splits the root edge, so only teardown recurses deeply.
+macro_rules! insert_prefix_chain {
+  ($tree:ident, $depth:expr, $leaf:expr) => {{
+    let key = vec![b'a'; $depth];
+    let mut leaf: Option<PanicDrop> = $leaf;
+    for len in (1..=key.len()).rev() {
+      assert!($tree.insert(&key[..len], leaf.take()).is_none());
+    }
+    assert_eq!($tree.len(), key.len());
+  }};
+}
+
+#[test]
+fn large_allocator_prefix_teardown_on_small_stack() {
+  fn check(depth: usize) {
+    let alloc = LargeAlloc::default();
+    let mut local = unsync::Radix::new_in(alloc.clone());
+    insert_prefix_chain!(local, depth, None);
+    local.clear();
+    drop(local);
+    alloc.assert_empty();
+
+    let mut txn = sync::Radix::new_in(alloc.clone()).txn();
+    insert_prefix_chain!(txn, depth, None);
+    drop(txn.commit());
+    alloc.assert_empty();
+  }
+
+  if cfg!(miri) || std::env::var_os("IRADIX_SANITIZER").is_some() {
+    check(32);
+  } else {
+    // Retaining one allocator per level would require at least 2 MiB.
+    std::thread::Builder::new()
+      .stack_size(1024 * 1024)
+      .spawn(|| check(512))
+      .unwrap()
+      .join()
+      .unwrap();
+  }
+}
+
+#[test]
+fn large_allocator_prefix_teardown_releases_blocks_on_unwind() {
+  let alloc = LargeAlloc::default();
+  let mut local = unsync::Radix::new_in(alloc.clone());
+  insert_prefix_chain!(local, 32, Some(PanicDrop));
+  expect_panic(|| drop(local));
+  alloc.assert_empty();
+
+  let mut txn = sync::Radix::new_in(alloc.clone()).txn();
+  insert_prefix_chain!(txn, 32, Some(PanicDrop));
+  let shared = txn.commit();
+  expect_panic(|| drop(shared));
+  alloc.assert_empty();
 }
 
 // Opening the transaction on an empty snapshot keeps all inserted nodes unique.

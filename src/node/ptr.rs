@@ -5,7 +5,6 @@ use core::{
   alloc::{Allocator, Layout},
   cell::Cell,
   marker::PhantomData,
-  mem::ManuallyDrop,
   ops::Deref,
   ptr::{self, NonNull},
   sync::atomic::{AtomicUsize, Ordering},
@@ -65,24 +64,41 @@ extern "C" fn abort_refcount_overflow() -> ! {
   panic!("reference count overflow");
 }
 
-struct DeallocGuard<I, A: Allocator> {
-  ptr: NonNull<I>,
-  alloc: ManuallyDrop<A>,
+trait InnerBlock: Sized {
+  /// # Safety
+  /// The caller must own the live block exclusively. Its data must have
+  /// finished dropping (possibly by unwinding) and its allocator must be live.
+  unsafe fn deallocate_block(ptr: NonNull<Self>);
 }
 
-impl<I, A: Allocator> Drop for DeallocGuard<I, A> {
+#[repr(transparent)]
+struct DeallocGuard<I: InnerBlock> {
+  ptr: NonNull<I>,
+}
+
+impl<I: InnerBlock> Drop for DeallocGuard<I> {
   fn drop(&mut self) {
-    // SAFETY: The last owner moved the allocator out of this block. Its
-    // receiver stays live through deallocation, even if data drop unwound.
-    unsafe {
-      self.alloc.deallocate(self.ptr.cast(), Layout::new::<I>());
-      ManuallyDrop::drop(&mut self.alloc);
-    }
+    // SAFETY: Only the last owner installs this guard. Data drop has exited
+    // and left the allocator in the block on both return and unwind.
+    unsafe { I::deallocate_block(self.ptr) }
   }
 }
 
 macro_rules! impl_node_ptr {
   ($kind:ident, $owner:ident, $inner:ident, $counter:ty) => {
+    impl<T, A: Allocator> InnerBlock for $inner<T, A> {
+      // Keep the by-value allocator out of recursive drop frames.
+      #[inline(never)]
+      unsafe fn deallocate_block(ptr: NonNull<Self>) {
+        // SAFETY: Move the live allocator out exactly once so its receiver
+        // stays valid while it frees the block with its original layout.
+        unsafe {
+          let alloc = ptr::read(&raw const (*ptr.as_ptr()).alloc);
+          alloc.deallocate(ptr.cast(), Layout::new::<Self>());
+        }
+      }
+    }
+
     impl<T, A: Allocator> $owner<T, A> {
       #[inline]
       pub(crate) fn new_in(value: T, alloc: A) -> Self {
@@ -154,18 +170,11 @@ macro_rules! impl_node_ptr {
 
       #[inline(never)]
       fn drop_slow(&mut self) {
+        let _guard = DeallocGuard { ptr: self.ptr };
         let ptr = self.ptr.as_ptr();
-        // SAFETY: Only the final owner reaches here. Move the allocator to
-        // the stack before dropping data, then free even on unwind. Never
-        // borrow the allocator from the block being deallocated.
-        unsafe {
-          let alloc = ptr::read(&raw const (*ptr).alloc);
-          let _guard = DeallocGuard {
-            ptr: self.ptr,
-            alloc: ManuallyDrop::new(alloc),
-          };
-          ptr::drop_in_place(&raw mut (*ptr).data);
-        }
+        // SAFETY: The last owner has exclusive access to data. Drop only
+        // that field, leaving the block and its allocator live for the guard.
+        unsafe { ptr::drop_in_place(&raw mut (*ptr).data) }
       }
     }
 

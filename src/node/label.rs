@@ -56,6 +56,37 @@ impl<A> Drop for AllocDropGuard<'_, A> {
   }
 }
 
+struct HeapDropGuard<'a, C, A: Allocator> {
+  ptr: NonNull<C>,
+  cap: usize,
+  alloc: &'a mut ManuallyDrop<A>,
+}
+
+impl<C, A: Allocator> Drop for HeapDropGuard<'_, C, A> {
+  fn drop(&mut self) {
+    // SAFETY: Slice drop has released the elements, even on unwind. This
+    // guard alone owns the remaining buffer and the live allocator.
+    unsafe { deallocate_heap(self.ptr, self.cap, self.alloc) }
+  }
+}
+
+// Keep the by-value allocator off the stack while components drop recursively.
+// SAFETY: The parts must describe an empty vector. The allocator slot must
+// be live on entry and must never be read or dropped again.
+#[inline(never)]
+unsafe fn deallocate_heap<C, A: Allocator>(
+  ptr: NonNull<C>,
+  cap: usize,
+  alloc_slot: &mut ManuallyDrop<A>,
+) {
+  // SAFETY: Both Vec and reserve use the same layout for this capacity.
+  // The empty Vec frees the buffer (if C is nonzero-sized) and drops A once.
+  unsafe {
+    let alloc = ManuallyDrop::take(alloc_slot);
+    drop(Vec::from_parts_in(ptr, 0, cap, alloc));
+  }
+}
+
 impl<C, A: Allocator> Label<C, A> {
   #[cfg(test)]
   #[inline]
@@ -313,13 +344,16 @@ impl<C, A: Allocator> Drop for Label<C, A> {
         ));
       }
     } else {
-      // SAFETY: Both Vec and reserve use this allocator and Layout::array::<C>
-      // for the recorded capacity (dangling and usize::MAX for ZSTs). Only
-      // the first len elements are initialized and owned by this label.
+      // SAFETY: The old tag selects the heap arm. The first len elements
+      // are initialized and the pointer is aligned even for ZSTs.
       unsafe {
         let (ptr, len) = self.data.heap;
-        let alloc = ManuallyDrop::take(&mut self.alloc);
-        drop(Vec::from_parts_in(ptr, len, cap_or_len, alloc));
+        let _guard = HeapDropGuard {
+          ptr,
+          cap: cap_or_len,
+          alloc: &mut self.alloc,
+        };
+        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len));
       }
     }
   }

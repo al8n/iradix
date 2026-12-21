@@ -21,13 +21,23 @@ struct Stats {
   clones: Cell<usize>,
 }
 
-#[derive(Default)]
-struct BigAlloc {
+type BigAlloc = StatefulAlloc<8>;
+
+struct StatefulAlloc<const N: usize> {
   stats: Rc<Stats>,
-  _state: [u64; 8],
+  _state: [u64; N],
 }
 
-impl Clone for BigAlloc {
+impl<const N: usize> Default for StatefulAlloc<N> {
+  fn default() -> Self {
+    Self {
+      stats: Rc::default(),
+      _state: [0; N],
+    }
+  }
+}
+
+impl<const N: usize> Clone for StatefulAlloc<N> {
   fn clone(&self) -> Self {
     self.stats.clones.set(self.stats.clones.get() + 1);
     assert_ne!(
@@ -42,7 +52,7 @@ impl Clone for BigAlloc {
   }
 }
 
-impl BigAlloc {
+impl<const N: usize> StatefulAlloc<N> {
   fn assert_empty(&self) {
     assert_eq!(self.stats.live.get(), 0);
     assert_eq!(self.stats.bytes.get(), 0);
@@ -51,7 +61,7 @@ impl BigAlloc {
 }
 
 // SAFETY: All clones delegate to System with the original pointer and layout.
-unsafe impl Allocator for BigAlloc {
+unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     let block = System.allocate(layout)?;
     self.stats.allocations.set(self.stats.allocations.get() + 1);
@@ -152,6 +162,30 @@ fn atomic_owners() {
 #[test]
 fn local_owners() {
   check_owners::<RcKind>();
+}
+
+#[test]
+fn large_allocator_unwind_releases_owner_and_heap_label() {
+  type LargeAlloc = StatefulAlloc<512>;
+  const { assert!(size_of::<LargeAlloc>() >= 4096) };
+
+  fn check<P: NodePtr>() {
+    let alloc = LargeAlloc::default();
+    let drops = Cell::new(0);
+    let label = Label::from_iter_in(
+      (0..=LABEL_INLINE).map(|id| Tracked::new(id, &drops, Some(0))),
+      alloc.clone(),
+    );
+    let owner = P::new_in(label, alloc.clone());
+    assert_eq!(core::mem::size_of_val(&owner), size_of::<usize>());
+    assert_eq!(alloc.stats.live.get(), 2);
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err());
+    assert_eq!(drops.get(), LABEL_INLINE + 1);
+    alloc.assert_empty();
+  }
+
+  check::<ArcKind>();
+  check::<RcKind>();
 }
 
 #[test]
