@@ -7,14 +7,14 @@
 //! # Panic safety
 //!
 //! Mutations stage fallible component comparisons and component or value
-//! clones before detaching a subtree. Re-compression moves both labels, so
-//! returning a removed value never requires another component clone.
+//! clones before detaching a subtree. Re-compression extends the existing edge
+//! in place without cloning components or the allocator.
 //!
 //! On a unique node, `upsert_with` moves the old value into the callback.
 //! If the callback unwinds, guards remove that entry and restore the length
 //! and compressed shape. On a shared node, the callback receives a clone,
 //! so a panic leaves the entry intact. These guarantees assume non-panicking
-//! destructors and allocator operations, including allocator cloning.
+//! destructors and non-panicking allocation, growth and deallocation.
 
 use core::{alloc::Allocator, cmp::Ordering, ops::Bound};
 use std::vec::Vec;
@@ -72,8 +72,7 @@ type PrefixRoot<'a, P, C, V, A> = (&'a Node<P, C, V, A>, Vec<C, A>);
 /// [`Node::firsts_with_inserted`] ahead of the children splice: unchanged (fanout
 /// stays under the threshold), replaced by a freshly built index (the insert
 /// crosses the threshold), or spliced in place with one component (already
-/// indexed). Applying it after the splice needs only moves and abort-on-OOM
-/// allocation, keeping the fallible work ahead of the irreversible mutation.
+/// indexed). Both vectors have space reserved before the splice.
 enum FirstsUpdate<C, A: Allocator> {
   Keep,
   Build(Vec<C, A>),
@@ -105,27 +104,14 @@ impl Drop for DecLenOnUnwind<'_> {
 /// Restores canonical shape at `node.children[index]` when an in-place
 /// `upsert_with` beneath a uniquely owned ancestor removes a value or unwinds
 /// after taking one. Disarmed via [`core::mem::forget`] when no removal occurs.
-struct NormalizeOnUnwind<'a, P, C, V, A>
-where
-  C: Clone,
-  V: Clone,
-  P: NodePtr,
-  A: Allocator + Clone,
-{
+struct NormalizeOnUnwind<'a, P: NodePtr, C, V, A: Allocator> {
   node: &'a mut Node<P, C, V, A>,
   index: usize,
-  alloc: &'a A,
 }
 
-impl<P, C, V, A> Drop for NormalizeOnUnwind<'_, P, C, V, A>
-where
-  C: Clone,
-  V: Clone,
-  P: NodePtr,
-  A: Allocator + Clone,
-{
+impl<P: NodePtr, C, V, A: Allocator> Drop for NormalizeOnUnwind<'_, P, C, V, A> {
   fn drop(&mut self) {
-    normalize_child(self.node, self.index, self.alloc);
+    normalize_child(self.node, self.index);
     debug_assert!(self.node.firsts_shape_ok());
   }
 }
@@ -268,6 +254,10 @@ impl<P: NodePtr, C, V, A: Allocator> Node<P, C, V, A> {
     edge: Edge<P, C, V, A>,
     update: FirstsUpdate<C, A>,
   ) {
+    self.children.reserve(1);
+    if matches!(update, FirstsUpdate::Splice(_)) {
+      self.firsts.reserve(1);
+    }
     self.children.insert(insert_at, edge);
     match update {
       FirstsUpdate::Keep => {}
@@ -278,14 +268,15 @@ impl<P: NodePtr, C, V, A: Allocator> Node<P, C, V, A> {
 
   /// Release the packed index when fanout drops back to the threshold.
   #[inline]
-  fn remove_child_edge(&mut self, i: usize)
-  where
-    A: Clone,
-  {
+  fn remove_child_edge(&mut self, i: usize) {
     self.children.remove(i);
-    if self.children.len() == FIRSTS_THRESHOLD {
-      self.firsts = Vec::new_in(self.children.allocator().clone());
-    } else if !self.firsts.is_empty() {
+    if self.firsts.is_empty() {
+      return;
+    }
+    if self.children.len() <= FIRSTS_THRESHOLD {
+      self.firsts.clear();
+      self.firsts.shrink_to_fit();
+    } else {
       self.firsts.remove(i);
     }
   }
@@ -389,7 +380,7 @@ where
     if self.firsts.is_empty() {
       self
         .children
-        .binary_search_by(|edge| edge.label[0].cmp(first))
+        .binary_search_by(|edge| edge.label.first_component().cmp(first))
     } else {
       self.firsts.binary_search(first)
     }
@@ -411,7 +402,7 @@ where
     if self.firsts.is_empty() {
       self
         .children
-        .binary_search_by(|edge| K::compare(&edge.label[0], first.clone()))
+        .binary_search_by(|edge| K::compare(edge.label.first_component(), first.clone()))
     } else {
       self
         .firsts
@@ -421,27 +412,26 @@ where
 
   /// Returns a reference to the value stored at exactly the components yielded by
   /// `key`, if any. Zero allocation: `key` is walked lazily.
-  pub(crate) fn get<'k, K, I>(&self, key: I) -> Option<&V>
+  pub(crate) fn get<'k, K, I>(&self, mut key: I) -> Option<&V>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
     let mut node = self;
-    let mut key = key.peekable();
-    loop {
-      let Some(first) = key.peek() else {
-        return node.value.as_ref();
-      };
-      let i = node.child_index_cmp::<K>(first.clone()).ok()?;
+    while let Some(first) = key.next() {
+      let i = node.child_index_cmp::<K>(first).ok()?;
       let edge = &node.children()[i];
-      // One label deref per level: the walk below reuses the slice.
-      let label = edge.label.as_slice();
-      let shared = match_prefix::<K, _>(label, &mut key);
-      if shared != label.len() {
-        return None;
+      // The child search already matched the first component.
+      let (_, rest) = edge.label.as_slice().split_first()?;
+      for c in rest {
+        let item = key.next()?;
+        if K::compare(c, item) != Ordering::Equal {
+          return None;
+        }
       }
       node = &edge.child;
     }
+    node.value.as_ref()
   }
 
   /// Returns the value of the deepest stored key that is a prefix of `key`. When
@@ -476,6 +466,33 @@ where
       }
       node = &edge.child;
     }
+  }
+
+  /// The edges covering all strict descendants, borrowed so an existence
+  /// check needs neither an iterator stack nor an allocator clone.
+  fn descendant_edges<'k, K, I>(&self, key: I) -> &[Edge<P, C, V, A>]
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
+    let mut node = self;
+    let mut key = key.peekable();
+    while let Some(first) = key.peek() {
+      let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
+        return &[];
+      };
+      let edge = &node.children()[i];
+      let label = edge.label.as_slice();
+      if match_prefix::<K, _>(label, &mut key) == label.len() {
+        node = &edge.child;
+      } else if key.peek().is_none() {
+        // The prefix ends mid-edge, so the child itself is a strict descendant.
+        return core::slice::from_ref(edge);
+      } else {
+        return &[];
+      }
+    }
+    node.children()
   }
 }
 
@@ -570,31 +587,11 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    let mut node = self;
-    let mut key = key.peekable();
-    loop {
-      let Some(first) = key.peek() else {
-        // key ends exactly at `node`: descendants are everything strictly below.
-        return collect_in(
-          node.children().iter().map(|edge| &*edge.child),
-          self.allocator().clone(),
-        );
-      };
-      let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
-        return Vec::new_in(self.allocator().clone());
-      };
-      let edge = &node.children()[i];
-      let label = edge.label.as_slice();
-      let shared = match_prefix::<K, _>(label, &mut key);
-      if shared == label.len() {
-        node = &edge.child;
-      } else if key.peek().is_none() {
-        // key ends mid-edge: the whole child subtree is strict descendants.
-        return collect_in([&*edge.child], self.allocator().clone());
-      } else {
-        return Vec::new_in(self.allocator().clone());
-      }
-    }
+    let edges = self.descendant_edges::<K, _>(key);
+    collect_in(
+      edges.iter().map(|edge| &*edge.child),
+      self.allocator().clone(),
+    )
   }
 
   /// Returns the smallest key in this subtree (component lexicographic order) and
@@ -850,6 +847,48 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
   }
 }
 
+impl<P: NodePtr, C: Clone, V: Clone, A: Allocator + Clone> Node<P, C, V, A> {
+  /// Keep a shared link installed until the entire edit succeeds. Even a
+  /// replacement with identical contents is observable by pointer-based watches.
+  #[inline]
+  fn edit_shared<R>(
+    link: &mut Link<P, C, V, A>,
+    alloc: &A,
+    edit: impl FnOnce(&mut Self) -> R,
+  ) -> R {
+    let mut copy = P::new_in((**link).clone(), alloc.clone());
+    let node = P::get_mut::<Self, A>(&mut copy).expect("fresh node is uniquely owned");
+    let result = edit(node);
+    *link = copy;
+    result
+  }
+
+  #[inline]
+  fn edit<R>(link: &mut Link<P, C, V, A>, alloc: &A, edit: impl FnOnce(&mut Self) -> R) -> R {
+    match P::get_mut::<Self, A>(link) {
+      Some(node) => edit(node),
+      None => Self::edit_shared(link, alloc, edit),
+    }
+  }
+
+  /// A detached copy must also stage the length change until it is installed.
+  #[inline]
+  fn edit_subtree(
+    link: &mut Link<P, C, V, A>,
+    alloc: &A,
+    len: &mut usize,
+    unlink: impl FnOnce(&mut Self, &mut usize) -> usize,
+  ) -> usize {
+    if let Some(node) = P::get_mut::<Self, A>(link) {
+      return unlink(node, len);
+    }
+    let mut next_len = *len;
+    let removed = Self::edit_shared(link, alloc, |node| unlink(node, &mut next_len));
+    *len = next_len;
+    removed
+  }
+}
+
 impl<P, C, V, A> Node<P, C, V, A>
 where
   C: Ord + Clone,
@@ -874,8 +913,21 @@ where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
+    Self::edit(node_ptr, alloc, |node| {
+      Self::insert_mut::<K, _>(node, alloc, key, value)
+    })
+  }
 
+  fn insert_mut<'k, K, I>(
+    node: &mut Self,
+    alloc: &A,
+    key: &mut core::iter::Peekable<I>,
+    value: V,
+  ) -> Option<V>
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
     if key.peek().is_none() {
       return node.value.replace(value);
     }
@@ -888,9 +940,7 @@ where
         // stays inline (no heap buffer); only a long one spills. `to_owned` is the
         // sole allocation of the key walk (for a `Path`, one `OsString` per component).
         let label: Label<C, A> = Label::from_iter_in(key.map(K::to_owned), alloc.clone());
-        // The label is never empty here (`key` had a next component). The index
-        // update is computed up front — the last user-panic-capable step — so
-        // everything after it is move-only and an unwind leaves the trie untouched.
+        // Prepare the packed index and leaf before splicing the new edge.
         let update = node.firsts_with_inserted(insert_at, label[0].clone());
         let edge = Edge {
           label,
@@ -937,7 +987,7 @@ where
       Self::with_children(Some(value), collect_in([old_child_edge], alloc.clone()))
     } else {
       // The new key diverges from the old child within this edge: two children in
-      // sorted order. The ordering `Ord` is the last fallible step before splicing.
+      // sorted order.
       let new_leaf = Edge {
         label: key_rest,
         child: P::new_in(Self::leaf(value, alloc), alloc.clone()),
@@ -1019,7 +1069,7 @@ where
     if let Some(node) = P::get_mut::<Self, A>(node_ptr) {
       let removed = Self::remove::<K, _>(&mut node.children_mut()[i].child, alloc, key);
       if removed.is_some() {
-        normalize_child(node, i, alloc);
+        normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
       }
       return removed;
@@ -1033,7 +1083,7 @@ where
     // A descendant changed: copy this node now and splice the rebuilt child.
     let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
     node.children_mut()[i].child = child;
-    normalize_child(node, i, alloc);
+    normalize_child(node, i);
     debug_assert!(node.firsts_shape_ok());
     Some(removed)
   }
@@ -1102,7 +1152,7 @@ where
     if let Some(node) = P::get_mut::<Self, A>(node_ptr) {
       let deleted = Self::delete_exact::<K, _>(&mut node.children_mut()[i].child, alloc, key);
       if deleted {
-        normalize_child(node, i, alloc);
+        normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
       }
       return deleted;
@@ -1114,7 +1164,7 @@ where
     }
     let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
     node.children_mut()[i].child = child;
-    normalize_child(node, i, alloc);
+    normalize_child(node, i);
     debug_assert!(node.firsts_shape_ok());
     true
   }
@@ -1187,7 +1237,7 @@ where
         // Capture the remaining key as owned components before invoking `f(None)`,
         // then re-verify strict neighbor order afterward in case `Owned` carries
         // aliased interior mutability (e.g. `Rc<Cell<_>>`) that `f` mutated.
-        // Copy-on-write (`make_mut`) stays deferred until `Some(value)` validates.
+        // Copy-on-write stays deferred until `Some(value)` validates.
         let label: Label<C, A> = Label::from_iter_in(key.map(K::to_owned), alloc.clone());
         let Some(value) = f(None) else {
           return UpsertOutcome::Unchanged;
@@ -1207,9 +1257,10 @@ where
           label,
           child: P::new_in(Self::leaf(value, alloc), alloc.clone()),
         };
-        let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
-        node.insert_child_edge(insert_at, edge, update);
-        debug_assert!(node.firsts_shape_ok());
+        Self::edit(node_ptr, alloc, |node| {
+          node.insert_child_edge(insert_at, edge, update);
+          debug_assert!(node.firsts_shape_ok());
+        });
         return UpsertOutcome::Inserted;
       }
       Ok(i) => i,
@@ -1258,21 +1309,18 @@ where
           Self::with_children(None, collect_in([old_child_edge, new_leaf], alloc.clone()))
         }
       };
-      let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
-      node.children_mut()[i] = Edge {
+      let replacement = Edge {
         label: head,
         child: P::new_in(mid_node, alloc.clone()),
       };
+      let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
+      node.children_mut()[i] = replacement;
       debug_assert!(node.firsts_shape_ok());
       return UpsertOutcome::Inserted;
     }
 
     if let Some(node) = P::get_mut::<Self, A>(node_ptr) {
-      let guard = NormalizeOnUnwind {
-        node,
-        index: i,
-        alloc,
-      };
+      let guard = NormalizeOnUnwind { node, index: i };
       let outcome =
         Self::upsert_with::<K, _, _>(&mut guard.node.children_mut()[i].child, alloc, key, len, f);
       if outcome != UpsertOutcome::Removed {
@@ -1289,7 +1337,7 @@ where
     let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
     node.children_mut()[i].child = child;
     if outcome == UpsertOutcome::Removed {
-      normalize_child(node, i, alloc);
+      normalize_child(node, i);
     }
     debug_assert!(node.firsts_shape_ok());
     outcome
@@ -1299,13 +1347,9 @@ where
   /// and re-compressing. Returns the number of values removed and decrements
   /// `*len` by that amount.
   ///
-  /// `len` is corrected atomically with the (infallible) unlink — counting the
-  /// removed subtree and clearing/removing it happen together, after the fallible
-  /// make-mut/traversal and before the (fallible) `normalize_child` on the way
-  /// back up. So an unwind before the unlink leaves `len` untouched, and an
-  /// unwind during re-compression leaves `len` already accurate with every
-  /// surviving key resolvable. Callers still capture any values they need first
-  /// (see [`crate::unsync::Radix::drain_descendants`]).
+  /// Unique nodes adjust `len` at the unlink, before re-compression. A shared
+  /// path stages both the copied subtree and its new length until the edit
+  /// succeeds. Callers capture any values they need before unlinking.
   pub(crate) fn unlink_descendants<'k, K, I>(
     node_ptr: &mut Link<P, C, V, A>,
     alloc: &A,
@@ -1316,16 +1360,30 @@ where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
+    Self::edit_subtree(node_ptr, alloc, len, |node, len| {
+      Self::unlink_descendants_mut::<K, _>(node, alloc, key, len)
+    })
+  }
 
+  fn unlink_descendants_mut<'k, K, I>(
+    node: &mut Self,
+    alloc: &A,
+    key: &mut core::iter::Peekable<I>,
+    len: &mut usize,
+  ) -> usize
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
     if key.peek().is_none() {
       // `key` ends here: every child subtree is a strict descendant — drop them.
-      // Counting and clearing are infallible, so `len` is corrected atomically
-      // with the unlink (after the fallible make-mut above).
       let removed: usize = node.children().iter().map(|edge| edge.child.count()).sum();
       *len -= removed;
       node.children.clear();
-      node.firsts = Vec::new_in(alloc.clone());
+      if !node.firsts.is_empty() {
+        node.firsts.clear();
+        node.firsts.shrink_to_fit();
+      }
       return removed;
     }
 
@@ -1345,7 +1403,7 @@ where
       let removed =
         Self::unlink_descendants::<K, _>(&mut node.children_mut()[i].child, alloc, key, len);
       if removed > 0 {
-        normalize_child(node, i, alloc);
+        normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
       }
       removed
@@ -1367,17 +1425,9 @@ where
   /// rooted at `key`), copying on write and re-compressing. Returns the number of
   /// values removed and decrements `*len` by that amount.
   ///
-  /// This is the node-inclusive counterpart to [`unlink_descendants`]: it also
-  /// drops the value stored exactly at `key`, and like it, drops the doomed subtree
-  /// by unlinking its edge from the (copied) parent — never `make_mut`-ing the
-  /// subtree, so no *removed* value is cloned. `key` must be non-empty (the
-  /// empty-prefix whole-trie case is handled by [`Root`] dropping its root). The
-  /// same panic-safety contract holds — `len` is corrected atomically with the
-  /// (infallible) unlink, after the fallible make-mut/traversal and before the
-  /// (fallible, but label-MOVING and therefore user-panic-free) `normalize_child`
-  /// on the way up.
-  ///
-  /// [`unlink_descendants`]: Node::unlink_descendants
+  /// The inclusive counterpart to [`Self::unlink_descendants`] unlinks the
+  /// edge at its parent so no removed value is cloned. The key must be
+  /// non-empty because [`Root`] handles the empty prefix by dropping its root.
   pub(crate) fn unlink_prefix<'k, K, I>(
     node_ptr: &mut Link<P, C, V, A>,
     alloc: &A,
@@ -1388,13 +1438,21 @@ where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    // PRECONDITION: `key` is non-empty. The whole-trie (empty-prefix) case is
-    // handled by the `Root` wrapper dropping its root pointer, so we never
-    // `make_mut` a node we are about to clear — which would clone the very values
-    // being deleted. Here `make_mut` only copies ANCESTORS on the path to `key`
-    // (ordinary copy-on-write, shared by every mutator); the doomed subtree itself
-    // is dropped by unlinking its edge, never cloned.
-    let node = P::make_mut_in::<Self, A>(node_ptr, alloc);
+    Self::edit_subtree(node_ptr, alloc, len, |node, len| {
+      Self::unlink_prefix_mut::<K, _>(node, alloc, key, len)
+    })
+  }
+
+  fn unlink_prefix_mut<'k, K, I>(
+    node: &mut Self,
+    alloc: &A,
+    key: &mut core::iter::Peekable<I>,
+    len: &mut usize,
+  ) -> usize
+  where
+    K: RadixKey<Owned = C> + ?Sized + 'k,
+    I: Iterator<Item = K::Component<'k>>,
+  {
     let first = key
       .peek()
       .expect("unlink_prefix requires a non-empty key")
@@ -1427,7 +1485,7 @@ where
       // this node (which may now have a pruned-empty or single-child child).
       let removed = Self::unlink_prefix::<K, _>(&mut node.children_mut()[i].child, alloc, key, len);
       if removed > 0 {
-        normalize_child(node, i, alloc);
+        normalize_child(node, i);
         debug_assert!(node.firsts_shape_ok());
       }
       removed
@@ -1736,13 +1794,14 @@ where
     I: Iterator<Item = K::Component<'k>>,
   {
     let mut key = key.peekable();
-    let root = self.root.get_or_insert_with(|| {
-      P::new_in(
-        Node::<P, C, V, A>::with_children(None, Vec::new_in(self.alloc.clone())),
-        self.alloc.clone(),
-      )
-    });
-    let old = Node::<P, C, V, A>::insert::<K, _>(root, &self.alloc, &mut key, value);
+    let old = if let Some(root) = self.root.as_mut() {
+      Node::<P, C, V, A>::insert::<K, _>(root, &self.alloc, &mut key, value)
+    } else {
+      let mut node = Node::<P, C, V, A>::with_children(None, Vec::new_in(self.alloc.clone()));
+      let old = Node::insert_mut::<K, _>(&mut node, &self.alloc, &mut key, value);
+      self.root = Some(P::new_in(node, self.alloc.clone()));
+      old
+    };
     if old.is_none() {
       self.len += 1;
     }
@@ -1840,31 +1899,27 @@ where
 
   /// Removes every *strict* descendant of the components yielded by `make_key`
   /// (the value at the key, if any, is kept), returning the number of values
-  /// removed. Never clones a `V`. Two-pass over `make_key` (existence, then
-  /// unlink); see [`Root::remove`] for the contract.
+  /// removed. Only retained values on a shared path may need cloning.
+  /// Walks `make_key` twice, first to check for descendants and then to unlink.
   pub(crate) fn remove_descendants<'k, K, F, I>(&mut self, make_key: F) -> usize
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     F: Fn() -> I,
     I: Iterator<Item = K::Component<'k>>,
   {
-    // Read-only existence check: nothing to remove means no copy-on-write (so
-    // structural sharing is preserved) and no `len` change. This traversal is
-    // fallible (user comparisons) but mutates nothing, so a panic is harmless.
-    if self.descendants::<K, _>(make_key()).next().is_none() {
+    let Some(root) = self.root.as_mut() else {
+      return 0;
+    };
+    // Preserve sharing on a miss without building a traversal stack.
+    if root.descendant_edges::<K, _>(make_key()).is_empty() {
       return 0;
     }
-    // `unlink_descendants` counts and unlinks the strict descendants, correcting
-    // `len` atomically with the (infallible) unlink — and never cloning a `V`.
-    match self.root.as_mut() {
-      Some(root) => Node::<P, C, V, A>::unlink_descendants::<K, _>(
-        root,
-        &self.alloc,
-        &mut make_key().peekable(),
-        &mut self.len,
-      ),
-      None => 0,
-    }
+    Node::<P, C, V, A>::unlink_descendants::<K, _>(
+      root,
+      &self.alloc,
+      &mut make_key().peekable(),
+      &mut self.len,
+    )
   }
 
   /// Removes every *strict* descendant of the components yielded by `make_key` and
@@ -1920,27 +1975,19 @@ where
       self.clear();
       return removed;
     }
-    // Read-only existence check: if nothing is stored at or below `key`, there is
-    // nothing to remove, so skip the copy-on-write entirely (preserving structural
-    // sharing) and leave `len` alone. The traversal is fallible (user comparisons)
-    // but mutates nothing, so a panic here is harmless.
-    let nothing_here = self.get::<K, _>(make_key()).is_none()
-      && self.descendants::<K, _>(make_key()).next().is_none();
-    if nothing_here {
+    let Some(root) = self.root.as_mut() else {
+      return 0;
+    };
+    // A non-empty prefix can end at a node or partway along its incoming edge.
+    if root.prefix_node::<K, _>(make_key()).is_none() {
       return 0;
     }
-    // `unlink_prefix` counts and unlinks the whole subtree at `key`, correcting
-    // `len` atomically with the (infallible) unlink — unlinking the edge rather than
-    // copying the doomed subtree, so no removed value is cloned.
-    match self.root.as_mut() {
-      Some(root) => Node::<P, C, V, A>::unlink_prefix::<K, _>(
-        root,
-        &self.alloc,
-        &mut make_key().peekable(),
-        &mut self.len,
-      ),
-      None => 0,
-    }
+    Node::<P, C, V, A>::unlink_prefix::<K, _>(
+      root,
+      &self.alloc,
+      &mut make_key().peekable(),
+      &mut self.len,
+    )
   }
 
   /// Removes the value at the components yielded by `make_key` *and* every strict
@@ -2104,13 +2151,7 @@ impl<'a, V, A: Allocator> Iterator for SliceIter<'a, V, A> {
 /// After a child edge has been mutated, restore canonical (path-compressed)
 /// shape at index `i` of `node`: prune an emptied child, or collapse a
 /// valueless single-child child by extending the edge label.
-fn normalize_child<P, C, V, A>(node: &mut Node<P, C, V, A>, i: usize, alloc: &A)
-where
-  C: Clone,
-  V: Clone,
-  P: NodePtr,
-  A: Allocator + Clone,
-{
+fn normalize_child<P: NodePtr, C, V, A: Allocator>(node: &mut Node<P, C, V, A>, i: usize) {
   if node.children()[i].child.value.is_some() {
     return;
   }
@@ -2120,19 +2161,14 @@ where
       node.remove_child_edge(i);
     }
     1 => {
-      // Both labels must move without invoking component clones after the
-      // value has been removed. Reserve before detaching either edge.
+      // The mutation made this child unique. Reserve before detaching its
+      // only edge so the rest of the merge needs only moves.
       let edge = &mut node.children[i];
-      let merged_len = edge
-        .label
-        .len()
-        .checked_add(edge.child.children[0].label.len())
-        .expect("merged label length overflow");
-      let merged = Label::with_capacity_in(merged_len, alloc.clone());
-      let child = P::make_mut_in::<Node<P, C, V, A>, A>(&mut edge.child, alloc);
+      let tail_len = edge.child.children[0].label.len();
+      edge.label.reserve(tail_len);
+      let child = P::get_mut::<Node<P, C, V, A>, A>(&mut edge.child)
+        .expect("normalized child is uniquely owned");
       let grandchild = child.children.pop().expect("checked exactly one child");
-      let head = core::mem::replace(&mut edge.label, merged);
-      edge.label.append_moved(head);
       edge.label.append_moved(grandchild.label);
       // The first component stays the same, so the packed index still matches.
       edge.child = grandchild.child;

@@ -1,4 +1,6 @@
-use super::{ArcKind, Edge, Label, NodeArc, NodePtr, NodeRc, RcKind, label::LABEL_INLINE};
+use super::{
+  ArcKind, Edge, Label, Node, NodeArc, NodePtr, NodeRc, RcKind, Root, label::LABEL_INLINE,
+};
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::Cell,
@@ -12,6 +14,8 @@ use std::{
 
 #[derive(Default)]
 struct Stats {
+  allocations: Cell<usize>,
+  fail_clone_at: Cell<Option<usize>>,
   live: Cell<usize>,
   bytes: Cell<usize>,
   clones: Cell<usize>,
@@ -26,6 +30,11 @@ struct BigAlloc {
 impl Clone for BigAlloc {
   fn clone(&self) -> Self {
     self.stats.clones.set(self.stats.clones.get() + 1);
+    assert_ne!(
+      self.stats.fail_clone_at.get(),
+      Some(self.stats.clones.get()),
+      "allocator clone"
+    );
     Self {
       stats: self.stats.clone(),
       _state: self._state,
@@ -45,6 +54,7 @@ impl BigAlloc {
 unsafe impl Allocator for BigAlloc {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     let block = System.allocate(layout)?;
+    self.stats.allocations.set(self.stats.allocations.get() + 1);
     self.stats.live.set(self.stats.live.get() + 1);
     self.stats.bytes.set(self.stats.bytes.get() + layout.size());
     Ok(block)
@@ -145,6 +155,91 @@ fn local_owners() {
 }
 
 #[test]
+fn inserting_into_shrunk_indexed_node_grows_firsts_and_stays_synced() {
+  type TestNode = Node<RcKind, u8, u8, BigAlloc>;
+  let alloc = BigAlloc::default();
+  let mut node = TestNode::leaf(0, &alloc);
+  let edge = |i| Edge::<RcKind, u8, u8, _> {
+    label: Label::from_iter_in([i], alloc.clone()),
+    child: NodeRc::new_in(TestNode::leaf(i, &alloc), alloc.clone()),
+  };
+  for i in 0..9 {
+    let update = node.firsts_with_inserted(i, i as u8);
+    node.insert_child_edge(i, edge(i as u8), update);
+  }
+  // Force the packed index to reallocate on the next splice while children fits.
+  node.children.reserve(1);
+  node.firsts.shrink_to_fit();
+  let next = edge(9);
+  let update = node.firsts_with_inserted(9, 9);
+  node.insert_child_edge(9, next, update);
+  assert!(node.firsts_synced());
+  assert_eq!(node.children.len(), 10);
+  for i in 0..10 {
+    assert_eq!(node.get::<[u8], _>([i].iter()), Some(&i));
+  }
+  drop(node);
+  alloc.assert_empty();
+}
+
+#[test]
+fn last_allocator_clone_failure_preserves_root_identity_and_length() {
+  type Tree = Root<RcKind, u8, u8, BigAlloc>;
+  fn check(base: &Tree, edit: impl Fn(&mut Tree)) {
+    let stats = &base.allocator().stats;
+    let mut trial = base.clone();
+    let before = stats.clones.get();
+    edit(&mut trial);
+    let clones = stats.clones.get() - before;
+    assert!(clones > 0);
+    drop(trial);
+
+    let mut work = base.clone();
+    stats.fail_clone_at.set(Some(stats.clones.get() + clones));
+    assert!(catch_unwind(AssertUnwindSafe(|| edit(&mut work))).is_err());
+    stats.fail_clone_at.set(None);
+    assert_eq!(work.len(), base.len());
+    assert_eq!(work.count_values(), work.len());
+    assert!(work.is_canonical());
+    match (&base.root, &work.root) {
+      (None, None) => {}
+      (Some(a), Some(b)) => assert!(NodeRc::ptr_eq(a, b)),
+      _ => panic!("root presence changed"),
+    }
+  }
+
+  let alloc = BigAlloc::default();
+  let mut base = Tree::new_in(alloc.clone());
+  check(&base, |work| {
+    work.insert::<[u8], _>(b"first".iter(), 1);
+  });
+  base.insert::<[u8], _>(b"a".iter(), 1);
+  base.insert::<[u8], _>(b"abc".iter(), 2);
+  base.insert::<[u8], _>(b"abd".iter(), 3);
+  base.insert::<[u8], _>(b"xyz".iter(), 4);
+  check(&base, |work| {
+    work.insert::<[u8], _>(b"abe".iter(), 5);
+  });
+  check(&base, |work| {
+    work.upsert_with::<[u8], _, _>(b"xz".iter(), |_| Some(5));
+  });
+  check(&base, |work| {
+    work.remove_descendants::<[u8], _, _>(|| b"ab".iter());
+  });
+  check(&base, |work| {
+    work.delete_prefix::<[u8], _, _>(|| b"abc".iter());
+  });
+  check(&base, |work| {
+    drop(work.drain_descendants::<[u8], _, _>(|| b"ab".iter()));
+  });
+  check(&base, |work| {
+    drop(work.drain_prefix::<[u8], _, _>(|| b"abc".iter()));
+  });
+  drop(base);
+  alloc.assert_empty();
+}
+
+#[test]
 fn labels_across_inline_boundary() {
   let alloc = BigAlloc::default();
   for n in 0..=64usize {
@@ -167,6 +262,121 @@ fn labels_across_inline_boundary() {
     }
     alloc.assert_empty();
   }
+}
+
+#[test]
+fn reserve_keeps_inline_storage_spills_and_grows() {
+  for (len, additional) in [(8, 8), (10, 10), (20, 10)] {
+    let alloc = BigAlloc::default();
+    let drops = Cell::new(0);
+    let parts = |range: core::ops::Range<usize>| {
+      Label::from_iter_in(range.map(|i| Tracked::new(i, &drops, None)), alloc.clone())
+    };
+    let mut label = parts(0..len);
+    let tail = parts(len..len + additional);
+    let clones = alloc.stats.clones.get();
+    assert_eq!(label.first_component().id, 0);
+    label.reserve(additional);
+    assert_eq!(alloc.stats.clones.get(), clones);
+    assert_eq!(label.len(), len);
+    assert_eq!(label.first_component().id, 0);
+    if len + additional <= LABEL_INLINE {
+      assert_eq!(alloc.stats.allocations.get(), 0);
+    } else {
+      assert_eq!(alloc.stats.live.get(), 1);
+      assert_eq!(
+        alloc.stats.bytes.get(),
+        (len + additional) * size_of::<Tracked<'_>>()
+      );
+    }
+    label.append_moved(tail);
+    assert!(label.iter().map(|item| item.id).eq(0..len + additional));
+    assert_eq!(drops.get(), 0);
+    drop(label);
+    assert_eq!(drops.get(), len + additional);
+    alloc.assert_empty();
+  }
+}
+
+#[test]
+fn reserve_reuses_heap_capacity_and_checks_overflow() {
+  let alloc = BigAlloc::default();
+  let mut label = Label::with_capacity_in(32, alloc.clone());
+  label.append_moved(Label::from_iter_in(1u8..=12, alloc.clone()));
+  let ptr = label.as_ptr();
+  let clones = alloc.stats.clones.get();
+  label.reserve(20);
+  assert_eq!(alloc.stats.allocations.get(), 1);
+  assert_eq!(alloc.stats.clones.get(), clones);
+  assert_eq!(label.as_ptr(), ptr);
+  assert_eq!(*label.first_component(), 1);
+  assert!(catch_unwind(AssertUnwindSafe(|| label.reserve(usize::MAX))).is_err());
+  assert!(label.iter().copied().eq(1..=12));
+  drop(label);
+  alloc.assert_empty();
+}
+
+#[test]
+fn reserve_overflow_preserves_the_initialized_prefix() {
+  let alloc = BigAlloc::default();
+  for len in [LABEL_INLINE, LABEL_INLINE + 1] {
+    let mut label = Label::from_iter_in(0..len, alloc.clone());
+    let live = alloc.stats.live.get();
+    // Covers both usize addition overflow and Layout::array size overflow.
+    assert!(catch_unwind(AssertUnwindSafe(|| label.reserve(usize::MAX))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| label.reserve(isize::MAX as usize))).is_err());
+    assert_eq!(alloc.stats.live.get(), live);
+    assert!(label.iter().copied().eq(0..len));
+    drop(label);
+    alloc.assert_empty();
+  }
+}
+
+#[test]
+fn first_component_rejects_empty_labels() {
+  let alloc = BigAlloc::default();
+  for capacity in [0, LABEL_INLINE + 1] {
+    let label = Label::<u8, _>::with_capacity_in(capacity, alloc.clone());
+    assert!(catch_unwind(AssertUnwindSafe(|| label.first_component())).is_err());
+    drop(label);
+    alloc.assert_empty();
+  }
+}
+
+#[test]
+fn reserve_zero_sized_and_overaligned_labels() {
+  #[repr(align(128))]
+  struct Zst;
+  #[repr(align(128))]
+  struct Aligned(usize);
+
+  let alloc = BigAlloc::default();
+  let mut zst = Label::from_iter_in([Zst], alloc.clone());
+  zst.reserve(LABEL_INLINE);
+  zst.reserve(usize::MAX - 1);
+  zst.append_moved(Label::from_iter_in(
+    (0..LABEL_INLINE).map(|_| Zst),
+    alloc.clone(),
+  ));
+  assert_eq!(zst.len(), LABEL_INLINE + 1);
+  assert_eq!(zst.as_ptr().align_offset(128), 0);
+  assert_eq!(alloc.stats.allocations.get(), 0);
+  drop(zst);
+  alloc.assert_empty();
+
+  let mut aligned = Label::from_iter_in((0..10).map(Aligned), alloc.clone());
+  for start in [10, 20] {
+    aligned.reserve(10);
+    assert_eq!(aligned.as_ptr().align_offset(128), 0);
+    assert_eq!(aligned.first_component().0, 0);
+    aligned.append_moved(Label::from_iter_in(
+      (start..start + 10).map(Aligned),
+      alloc.clone(),
+    ));
+    assert!(aligned.iter().map(|item| item.0).eq(0..start + 10));
+  }
+  drop(aligned);
+  alloc.assert_empty();
 }
 
 #[test]

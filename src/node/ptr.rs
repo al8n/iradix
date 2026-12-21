@@ -230,7 +230,7 @@ impl<T, A: Allocator> Clone for NodeArc<T, A> {
   #[inline]
   fn clone(&self) -> Self {
     let old = self.strong().fetch_add(1, Ordering::Relaxed);
-    if old > isize::MAX as usize {
+    if old >= isize::MAX as usize {
       abort_refcount_overflow();
     }
     Self {
@@ -284,4 +284,38 @@ impl<T, A: Allocator> Drop for NodeRc<T, A> {
       self.drop_slow();
     }
   }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires a subprocess to observe an abort")]
+fn arc_clone_refcount_ceiling() {
+  const CHILD: &str = "IRADIX_TEST_ARC_OVERFLOW";
+  let owner = NodeArc::new_in((), std::alloc::Global);
+  let ceiling = isize::MAX as usize;
+  if std::env::var_os(CHILD).is_some() {
+    owner.strong().store(ceiling, Ordering::Relaxed);
+    drop(owner.clone());
+    owner.strong().store(1, Ordering::Relaxed);
+    return;
+  }
+
+  // The last legal increment succeeds. Restore the real count before drop.
+  owner.strong().store(ceiling - 1, Ordering::Relaxed);
+  let last = owner.clone();
+  assert_eq!(last.strong_count(), ceiling);
+  owner.strong().store(2, Ordering::Relaxed);
+  drop((last, owner));
+
+  // The overflow handler cannot unwind through its C ABI.
+  let output = std::process::Command::new(std::env::current_exe().unwrap())
+    .args([
+      "--exact",
+      "node::ptr::arc_clone_refcount_ceiling",
+      "--nocapture",
+    ])
+    .env(CHILD, "1")
+    .output()
+    .unwrap();
+  assert!(!output.status.success());
+  assert!(String::from_utf8_lossy(&output.stderr).contains("reference count overflow"));
 }

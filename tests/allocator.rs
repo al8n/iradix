@@ -5,7 +5,7 @@ use core::{
   marker::PhantomData,
   ops::Bound::{Excluded, Included},
   ptr::NonNull,
-  sync::atomic::{AtomicUsize, Ordering::Relaxed},
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 use std::{
   alloc::{Global, System},
@@ -123,6 +123,50 @@ unsafe impl Allocator for CountingAlloc {
     self.counts.dealloc_calls.fetch_add(1, Relaxed);
     self.counts.live_allocs.fetch_sub(1, Relaxed);
     self.counts.live_bytes.fetch_sub(layout.size(), Relaxed);
+  }
+}
+
+#[derive(Default)]
+struct PanicCloneAlloc {
+  inner: CountingAlloc,
+  fail_clone: Arc<AtomicBool>,
+}
+
+impl Clone for PanicCloneAlloc {
+  fn clone(&self) -> Self {
+    assert!(!self.fail_clone.load(Relaxed), "allocator clone");
+    Self {
+      inner: self.inner.clone(),
+      fail_clone: Arc::clone(&self.fail_clone),
+    }
+  }
+}
+
+impl PanicCloneAlloc {
+  fn live_allocs(&self) -> usize {
+    self.inner.counts.live_allocs.load(Relaxed)
+  }
+
+  fn alloc_calls(&self) -> usize {
+    self.inner.counts.alloc_calls.load(Relaxed)
+  }
+
+  fn assert_empty(&self) {
+    self.inner.assert_empty();
+    assert_eq!(Arc::strong_count(&self.fail_clone), 1);
+  }
+}
+
+// SAFETY: Every instance forwards the block and layout unchanged to the
+// same System-backed allocator and shares its allocation counters.
+unsafe impl Allocator for PanicCloneAlloc {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    self.inner.allocate(layout)
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: The caller returns a live block with its original layout.
+    unsafe { self.inner.deallocate(ptr, layout) }
   }
 }
 
@@ -384,6 +428,198 @@ fn expect_panic(f: impl FnOnce()) {
   assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
 }
 
+// Opening the transaction on an empty snapshot keeps all inserted nodes unique.
+macro_rules! for_both_tries {
+  (|$tree:ident, $alloc:ident| $body:block) => {{
+    let $alloc = PanicCloneAlloc::default();
+    {
+      let mut $tree = unsync::Radix::<u8, u8, _>::new_in($alloc.clone());
+      $body
+    }
+    $alloc.assert_empty();
+
+    let $alloc = PanicCloneAlloc::default();
+    {
+      let mut $tree = sync::Radix::<u8, u8, _>::new_in($alloc.clone()).txn();
+      $body
+      let len = $tree.len();
+      assert_eq!($tree.commit().len(), len);
+    }
+    $alloc.assert_empty();
+  }};
+}
+
+#[derive(Clone, Copy)]
+enum Removal {
+  DeleteExact,
+  Remove,
+  Upsert,
+  Unwind,
+}
+
+const REMOVALS: [Removal; 4] = [
+  Removal::DeleteExact,
+  Removal::Remove,
+  Removal::Upsert,
+  Removal::Unwind,
+];
+
+macro_rules! remove_entry {
+  ($tree:ident, $method:expr, $key:expr, $value:expr) => {
+    match $method {
+      Removal::DeleteExact => assert!($tree.delete_exact($key)),
+      Removal::Remove => assert_eq!($tree.remove($key), Some($value)),
+      Removal::Upsert => $tree.upsert_with($key, |old| {
+        assert_eq!(old, Some($value));
+        None
+      }),
+      Removal::Unwind => expect_panic(|| $tree.upsert_with($key, |_| panic!("callback"))),
+    }
+  };
+}
+
+#[test]
+fn wide_removal_releases_index_without_cloning_allocator() {
+  for method in REMOVALS {
+    for_both_tries!(|tree, alloc| {
+      for i in 0..9 {
+        tree.insert(&[i], i);
+      }
+      let live = alloc.live_allocs();
+      let calls = alloc.alloc_calls();
+      alloc.fail_clone.store(true, Relaxed);
+      remove_entry!(tree, method, &[4], 4);
+      assert_eq!(tree.len(), 8);
+      assert_eq!(alloc.live_allocs(), live - 2); // leaf and packed index
+      assert_eq!(alloc.alloc_calls(), calls);
+      for i in 0..9 {
+        assert_eq!(tree.get(&[i]), (i != 4).then_some(&i));
+      }
+    });
+  }
+}
+
+#[test]
+fn clearing_wide_descendants_keeps_prefix_without_cloning_allocator() {
+  for_both_tries!(|tree, alloc| {
+    tree.insert(b"p", 42);
+    tree.insert(b"q", 43);
+    for i in 0..9 {
+      tree.insert(&[b'p', i], i);
+    }
+    let live = alloc.live_allocs();
+    let calls = alloc.alloc_calls();
+    alloc.fail_clone.store(true, Relaxed);
+    assert_eq!(tree.remove_descendants(b"p"), 9);
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree.get(b"p"), Some(&42));
+    assert_eq!(tree.get(b"q"), Some(&43));
+    for i in 0..9 {
+      assert_eq!(tree.get(&[b'p', i]), None);
+    }
+    assert_eq!(tree.remove_descendants(b"p"), 0);
+    assert_eq!(alloc.live_allocs(), live - 10); // nine leaves and packed index
+    assert_eq!(alloc.alloc_calls(), calls);
+  });
+}
+
+#[test]
+fn mid_edge_removal_and_prefix_misses_do_not_clone_allocator() {
+  for_both_tries!(|tree, alloc| {
+    tree.insert(b"abc", 1);
+    tree.insert(b"axy", 2);
+    tree.insert(b"other", 3);
+    alloc.fail_clone.store(true, Relaxed);
+    assert_eq!(tree.remove_descendants(b"az"), 0);
+    assert_eq!(tree.delete_prefix(b"az"), 0);
+    assert_eq!(tree.remove_descendants(b"ab"), 1);
+    assert_eq!(tree.get(b"abc"), None);
+    assert_eq!(tree.get(b"axy"), Some(&2));
+    assert_eq!(tree.delete_prefix(b"ax"), 1);
+    assert_eq!(tree.get(b"axy"), None);
+    assert_eq!(tree.get(b"other"), Some(&3));
+    assert_eq!(tree.len(), 1);
+  });
+}
+
+#[test]
+fn unary_merges_move_labels_without_cloning_allocator() {
+  for method in REMOVALS {
+    for (head, tail) in [(6, 10), (10, 10), (20, 10)] {
+      let prefix = &LONG[..head];
+      let full = &LONG[..head + tail];
+      for_both_tries!(|tree, alloc| {
+        tree.insert(prefix, 1);
+        tree.insert(full, 2);
+        let calls = alloc.alloc_calls();
+        alloc.fail_clone.store(true, Relaxed);
+        remove_entry!(tree, method, prefix, 1);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree.get(prefix), None);
+        assert_eq!(tree.get(full), Some(&2));
+        assert_eq!(alloc.alloc_calls(), calls + usize::from(head + tail > 16));
+      });
+    }
+  }
+}
+
+#[test]
+fn exact_lookup_matches_each_component_once_on_a_single_path() {
+  struct CellKey([(u8, Cell<usize>); 4]);
+
+  impl iradix::RadixKey for CellKey {
+    type Owned = u8;
+    type Component<'a> = &'a (u8, Cell<usize>);
+    type Iter<'a> = core::slice::Iter<'a, (u8, Cell<usize>)>;
+
+    fn components(&self) -> Self::Iter<'_> {
+      self.0.iter()
+    }
+
+    fn to_owned(c: Self::Component<'_>) -> u8 {
+      c.0
+    }
+
+    fn compare(owned: &u8, walked: Self::Component<'_>) -> Ordering {
+      walked.1.set(walked.1.get() + 1);
+      owned.cmp(&walked.0)
+    }
+  }
+
+  for_both_tries!(|tree, alloc| {
+    tree.insert(b"", 0);
+    tree.insert(b"a", 1);
+    tree.insert(b"abcd", 2);
+    let key = CellKey(b"abcd".map(|byte| (byte, Cell::new(0))));
+    alloc.fail_clone.store(true, Relaxed);
+    assert_zero_global_allocs(|| {
+      assert_eq!(tree.get(b""), Some(&0));
+      assert_eq!(tree.get(b"a"), Some(&1));
+      assert_eq!(tree.get(&key), Some(&2));
+      assert!(key.0.iter().all(|(_, calls)| calls.get() == 1));
+      assert_eq!(tree.get(b"ab"), None);
+      assert_eq!(tree.get(b"abxd"), None);
+      assert_eq!(tree.get(b"abcde"), None);
+    });
+  });
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn path_lookup_matches_normalized_components_without_allocating() {
+  use std::path::Path;
+
+  let mut tree = unsync::Radix::new();
+  tree.insert(Path::new("a"), 1);
+  tree.insert(Path::new("a/b/c/d"), 2);
+  assert_zero_global_allocs(|| {
+    assert_eq!(tree.get(Path::new("a//b/./c/d")), Some(&2));
+    assert_eq!(tree.get(Path::new("a/b")), None);
+    assert_eq!(tree.get(Path::new("a/b/x/d")), None);
+    assert_eq!(tree.get(Path::new("./a/b/c/d")), None);
+  });
+}
+
 macro_rules! check_comparison_panic {
   ($t:ident) => {{
     let key = [1; 32].map(Component);
@@ -569,4 +805,143 @@ fn borrowed_reads_do_not_require_clone() {
   }
   #[cfg(feature = "watch")]
   let _check_watch = read_shared;
+}
+
+#[cfg(feature = "watch")]
+mod publication {
+  use super::*;
+  use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+  };
+
+  fn poll(changed: &mut sync::Changed) -> Poll<()> {
+    Future::poll(Pin::new(changed), &mut Context::from_waker(Waker::noop()))
+  }
+
+  #[test]
+  fn empty_transitions_need_no_allocator_clone_or_buffer() {
+    for publish in [false, true] {
+      let alloc = PanicCloneAlloc::default();
+      let base = sync::Radix::new_in(alloc.clone());
+      let same = base.txn().commit();
+      let mut txn = base.txn();
+      txn.insert(b"k", 1);
+      let next = txn.commit();
+      let mut changed = base.watch(b"k").changed();
+      assert!(poll(&mut changed).is_pending());
+
+      let calls = alloc.alloc_calls();
+      alloc.fail_clone.store(true, Relaxed);
+      let mut swapped = false;
+      same.publish_to(&base, || {
+        swapped = true;
+        true
+      });
+      assert!(swapped);
+      same.notify_changes_since(&base);
+      next.publish_to(&base, || false);
+      assert!(poll(&mut changed).is_pending());
+      if publish {
+        next.publish_to(&base, || true);
+      } else {
+        next.notify_changes_since(&base);
+      }
+      assert!(poll(&mut changed).is_ready());
+      assert_eq!(alloc.alloc_calls(), calls);
+      drop((changed, next, same, base));
+      alloc.assert_empty();
+    }
+  }
+
+  #[test]
+  fn shared_root_skips_collection_but_still_attempts_swap() {
+    let alloc = PanicCloneAlloc::default();
+    let mut txn = sync::Radix::new_in(alloc.clone()).txn();
+    txn.insert(b"k", 1);
+    let base = txn.commit();
+    let same = base.txn().commit();
+    let mut changed = base.watch(b"k").changed();
+    let calls = alloc.alloc_calls();
+    alloc.fail_clone.store(true, Relaxed);
+    let mut swapped = false;
+    same.publish_to(&base, || {
+      swapped = true;
+      true
+    });
+    assert!(swapped);
+    same.notify_changes_since(&base);
+    assert!(poll(&mut changed).is_pending());
+    assert_eq!(alloc.alloc_calls(), calls);
+    drop((changed, same, base));
+    alloc.assert_empty();
+  }
+
+  #[test]
+  fn comparison_panic_during_collection_prevents_swap() {
+    let mut txn = sync::Radix::new().txn();
+    txn.insert(&[Component(99)], 1);
+    let base = txn.commit();
+    let root: &[Component] = &[];
+    let mut changed = base.watch(root).changed();
+    let mut txn = base.txn();
+    txn.insert(root, 2);
+    let next = txn.commit();
+
+    // The root slot is collected before the diff compares its child edges.
+    let mut swap_called = false;
+    expect_panic(|| {
+      next.publish_to(&base, || {
+        swap_called = true;
+        true
+      });
+    });
+    assert!(!swap_called);
+    assert!(poll(&mut changed).is_pending());
+  }
+
+  #[test]
+  fn publication_prepares_changes_before_swap_and_fires_only_on_success() {
+    for clear in [false, true] {
+      let alloc = PanicCloneAlloc::default();
+      let mut txn = sync::Radix::new_in(alloc.clone()).txn();
+      txn.insert(b"k", 1);
+      let base = txn.commit();
+      let mut txn = base.txn();
+      if clear {
+        txn.clear();
+      } else {
+        txn.insert(b"k", 2);
+      }
+      let next = txn.commit();
+      let mut changed = base.watch(b"k").changed();
+      assert!(poll(&mut changed).is_pending());
+
+      let mut swap_called = false;
+      alloc.fail_clone.store(true, Relaxed);
+      expect_panic(|| {
+        next.publish_to(&base, || {
+          swap_called = true;
+          true
+        });
+      });
+      assert!(!swap_called);
+      assert!(poll(&mut changed).is_pending());
+
+      alloc.fail_clone.store(false, Relaxed);
+      next.publish_to(&base, || false);
+      assert!(poll(&mut changed).is_pending());
+      next.publish_to(&base, || {
+        // No allocator clone may intervene between publication and firing.
+        alloc.fail_clone.store(true, Relaxed);
+        swap_called = true;
+        true
+      });
+      assert!(swap_called);
+      assert!(poll(&mut changed).is_ready());
+      drop((changed, next, base));
+      alloc.assert_empty();
+    }
+  }
 }

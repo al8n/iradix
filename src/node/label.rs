@@ -2,13 +2,13 @@
 //! raw parts of a vector so both representations can share one allocator.
 
 use core::{
-  alloc::Allocator,
+  alloc::{Allocator, Layout},
   mem::{ManuallyDrop, MaybeUninit},
   ops::Deref,
   ptr::{self, NonNull},
   slice,
 };
-use std::vec::Vec;
+use std::{alloc::handle_alloc_error, vec::Vec};
 
 pub(crate) const LABEL_INLINE: usize = 16;
 
@@ -57,6 +57,7 @@ impl<A> Drop for AllocDropGuard<'_, A> {
 }
 
 impl<C, A: Allocator> Label<C, A> {
+  #[cfg(test)]
   #[inline]
   pub(crate) fn new_in(alloc: A) -> Self {
     Self {
@@ -68,6 +69,7 @@ impl<C, A: Allocator> Label<C, A> {
     }
   }
 
+  #[cfg(test)]
   #[inline]
   pub(crate) fn with_capacity_in(cap: usize, alloc: A) -> Self {
     if cap <= LABEL_INLINE {
@@ -149,6 +151,55 @@ impl<C, A: Allocator> Label<C, A> {
     Self::from_heap_vec(vec)
   }
 
+  /// Makes room for a suffix without cloning the allocator or any component.
+  pub(crate) fn reserve(&mut self, additional: usize) {
+    let len = self.len();
+    let required = len
+      .checked_add(additional)
+      .expect("label capacity overflow");
+    if size_of::<C>() == 0 {
+      if !self.is_spilled() && required > LABEL_INLINE {
+        // Match Vec's aligned, allocation-free representation for ZSTs.
+        self.data.heap = (NonNull::dangling(), len);
+        self.cap_or_len = usize::MAX;
+      }
+      return;
+    }
+
+    if !self.is_spilled() {
+      if required <= LABEL_INLINE {
+        return;
+      }
+      let layout = Layout::array::<C>(required).expect("label capacity overflow");
+      let ptr = self
+        .alloc
+        .allocate(layout)
+        .unwrap_or_else(|_| handle_alloc_error(layout))
+        .cast::<C>();
+      // SAFETY: The fresh allocation is disjoint and holds at least len
+      // elements. Transfer the initialized prefix before changing the tag.
+      unsafe {
+        ptr::copy_nonoverlapping((&raw const self.data.inline).cast::<C>(), ptr.as_ptr(), len);
+      }
+      self.data.heap = (ptr, len);
+      self.cap_or_len = required;
+    } else if required > self.cap_or_len {
+      let old_cap = self.cap_or_len;
+      let old_layout = Layout::array::<C>(old_cap).expect("label capacity overflow");
+      let new_layout = Layout::array::<C>(required).expect("label capacity overflow");
+      // SAFETY: The heap arm owns a live block from this allocator with
+      // old_layout. Growth preserves the initialized prefix and alignment.
+      let new_ptr = unsafe {
+        let old_ptr = self.data.heap.0;
+        self.alloc.grow(old_ptr.cast(), old_layout, new_layout)
+      }
+      .unwrap_or_else(|_| handle_alloc_error(new_layout))
+      .cast::<C>();
+      self.data.heap = (new_ptr, len);
+      self.cap_or_len = required;
+    }
+  }
+
   /// Moves a complete label into previously reserved space.
   pub(crate) fn append_moved(&mut self, mut other: Self) {
     let len = self.len();
@@ -159,7 +210,7 @@ impl<C, A: Allocator> Label<C, A> {
     // initialized prefix into spare space, then transfer drop responsibility
     // without changing either heap capacity.
     unsafe {
-      let dst = if self.cap_or_len <= LABEL_INLINE {
+      let dst = if !self.is_spilled() {
         (&raw mut self.data.inline).cast::<C>()
       } else {
         self.data.heap.0.as_ptr()
@@ -172,7 +223,7 @@ impl<C, A: Allocator> Label<C, A> {
 
   // SAFETY: The caller must own exactly len initialized elements in the active arm.
   unsafe fn set_len(&mut self, len: usize) {
-    if self.cap_or_len <= LABEL_INLINE {
+    if !self.is_spilled() {
       self.cap_or_len = len;
     } else {
       // SAFETY: The capacity tag selects the heap arm.
@@ -181,22 +232,49 @@ impl<C, A: Allocator> Label<C, A> {
   }
 
   #[inline]
+  fn is_spilled(&self) -> bool {
+    self.cap_or_len > LABEL_INLINE
+  }
+
+  #[inline]
   pub(crate) fn as_slice(&self) -> &[C] {
     // SAFETY: The tag selects the active arm. Only the initialized prefix
     // is exposed, and the vector pointer retains its original provenance.
     unsafe {
-      if self.cap_or_len <= LABEL_INLINE {
-        slice::from_raw_parts((&raw const self.data.inline).cast::<C>(), self.cap_or_len)
-      } else {
+      let (ptr, len) = if self.is_spilled() {
         let (ptr, len) = self.data.heap;
-        slice::from_raw_parts(ptr.as_ptr(), len)
-      }
+        (ptr.as_ptr().cast_const(), len)
+      } else {
+        ((&raw const self.data.inline).cast::<C>(), self.cap_or_len)
+      };
+      slice::from_raw_parts(ptr, len)
     }
   }
 
   #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.as_slice().len()
+    if self.is_spilled() {
+      // SAFETY: The capacity tag selects the heap arm.
+      unsafe { self.data.heap.1 }
+    } else {
+      self.cap_or_len
+    }
+  }
+
+  /// Stored edges always have at least one initialized component.
+  #[inline]
+  pub(crate) fn first_component(&self) -> &C {
+    // SAFETY: Check the active arm's length before borrowing its first slot.
+    unsafe {
+      if self.is_spilled() {
+        let (ptr, len) = self.data.heap;
+        assert!(len != 0, "empty edge label");
+        ptr.as_ref()
+      } else {
+        assert!(self.cap_or_len != 0, "empty edge label");
+        &*(&raw const self.data.inline).cast::<C>()
+      }
+    }
   }
 
   #[inline]
@@ -235,8 +313,9 @@ impl<C, A: Allocator> Drop for Label<C, A> {
         ));
       }
     } else {
-      // SAFETY: These are the original vector parts and allocator, with
-      // length adjusted only by moves into or out of initialized storage.
+      // SAFETY: Both Vec and reserve use this allocator and Layout::array::<C>
+      // for the recorded capacity (dangling and usize::MAX for ZSTs). Only
+      // the first len elements are initialized and owned by this label.
       unsafe {
         let (ptr, len) = self.data.heap;
         let alloc = ManuallyDrop::take(&mut self.alloc);

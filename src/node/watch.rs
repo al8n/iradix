@@ -377,6 +377,15 @@ where
     self.root.is_none()
   }
 
+  #[inline]
+  pub(crate) fn root_ptr_eq(&self, other: &Self) -> bool {
+    match (self.root.as_ref(), other.root.as_ref()) {
+      (None, None) => true,
+      (Some(a), Some(b)) => P::ptr_eq::<Node<P, C, V, A>, A>(a, b),
+      _ => false,
+    }
+  }
+
   /// Canonicalizes a *logically* empty trie (`len == 0`) to the *physically* empty
   /// `None`-root state, so "empty ⟺ root is None" holds. A net-empty mutation (e.g.
   /// insert-then-remove the same key from an empty base) can leave `root = Some(empty
@@ -408,20 +417,12 @@ where
     self.root.as_ref().map(|root| root.watch_slot::<K, _>(key))
   }
 
-  /// Collects the change slot of every node a newly published version replaced or
-  /// removed (found by a pointer-identity diff) into `out`, WITHOUT firing — so the
-  /// caller can fire all-or-nothing after this (fallible) walk returns. `self` is the
-  /// newly published tree and `base` the version the producing transaction was opened
-  /// from. Returns `true` iff the trie went from empty to non-empty, signalling the
-  /// caller to fire its empty-position slot.
+  /// Collects the slots of nodes in `base` replaced or removed by `self`.
+  /// Returns `true` for an empty-to-nonempty transition, which also needs
+  /// the base version's empty-position slot.
   ///
-  /// The collected slots are BASE nodes, so they borrow `base` (alive for the call);
-  /// the caller fires them after the walk. Call only after `self` is the live version
-  /// (the public [`crate::sync::Radix::notify_changes_since`] enforces this);
-  /// committing alone must not fire, so a lost-CAS tree is discarded without ever
-  /// calling this. The walk runs user `C` comparisons (`child_index`/`common_len`),
-  /// so a panicking `Ord`/`PartialEq` aborts it with `out` dropped — firing nothing
-  /// for that transition, matching the crate's strong-exception-guarantee style.
+  /// The walk can run before publication. It borrows slots from `base` and
+  /// never fires them, so a failed comparison or a lost swap wakes nobody.
   pub(crate) fn collect_changes<'a>(
     &'a self,
     base: &'a Self,

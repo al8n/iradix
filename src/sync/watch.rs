@@ -269,26 +269,28 @@ where
   /// for the commit → publish → notify discipline.
   #[inline]
   pub fn notify_changes_since(&self, base: &Self) {
-    // Collect first (fallible: user comparisons), then fire (infallible). A panic in
-    // the collect walk drops `slots`, firing nothing — so a transition either fires
-    // every changed slot or none of them, never a partial set that strands watchers.
+    if base.inner.root_is_none() {
+      if !self.inner.root_is_none() {
+        base.empty.fire();
+      }
+      return;
+    }
+    if self.inner.root_ptr_eq(&base.inner) {
+      return;
+    }
     let mut slots = Vec::new_in(self.allocator().clone());
-    let fire_empty = self.inner.collect_changes(&base.inner, &mut slots);
+    self.inner.collect_changes(&base.inner, &mut slots);
     for slot in &slots {
       slot.fire();
     }
-    if fire_empty {
-      base.empty.fire();
-    }
   }
 
-  /// Publish-then-notify in one call.
+  /// Publishes a version and notifies watchers on success.
   ///
-  /// `swap` attempts to install `self` as the live version and returns `true` iff it
-  /// won (became visible). On a win, fires notifications relative to `base` (via
-  /// [`notify_changes_since`](Radix::notify_changes_since)); on a loss, fires
-  /// nothing. This is the [`watch`](Radix::watch)-safe shape of the commit → publish
-  /// → notify discipline: a tree that lost the race never notifies.
+  /// Collects changed slots from `base` before calling `swap`, so a panic
+  /// during collection leaves publication untouched. `swap` attempts to
+  /// install `self` as the live version. The slots fire only if it returns
+  /// `true` to indicate that publication succeeded.
   ///
   /// ```no_run
   /// # #[cfg(feature = "watch")] {
@@ -311,8 +313,25 @@ where
   /// ```
   #[inline]
   pub fn publish_to(&self, base: &Self, swap: impl FnOnce() -> bool) {
+    if base.inner.root_is_none() {
+      if swap() && !self.inner.root_is_none() {
+        base.empty.fire();
+      }
+      return;
+    }
+    if self.inner.root_ptr_eq(&base.inner) {
+      let _ = swap();
+      return;
+    }
+    let mut slots = Vec::new_in(self.allocator().clone());
+    let fire_empty = self.inner.collect_changes(&base.inner, &mut slots);
     if swap() {
-      self.notify_changes_since(base);
+      for slot in &slots {
+        slot.fire();
+      }
+      if fire_empty {
+        base.empty.fire();
+      }
     }
   }
 }
