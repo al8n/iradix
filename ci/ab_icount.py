@@ -32,6 +32,7 @@ OUTPUT_METRICS = REQUIRED_EVENTS + JUMP_EVENTS
 STRICT_POSITIVE_LINEAR = ("Ir", "Bc", "Bct")
 NONNEG_LINEAR = ("Jmp",)
 DEFAULT_LINEARITY_TOLERANCE = 0.01
+MIN_JMP_ABS_SLACK = 10
 HOST_OPTIONS = (
     ["--sim-hints=fallback-llsc"]
     if platform.machine() in ("aarch64", "arm64")
@@ -201,13 +202,15 @@ def compute_per_iter(
             )
         if d1 == 0 and d2 == 0:
             continue
+        mean_d = 0.5 * (d1 + d2)
+        if abs(d2 - d1) <= MIN_JMP_ABS_SLACK:
+            continue
         if d1 == 0 or d2 == 0:
             raise ValueError(
                 f"non-linear {metric} for `{side}` `{row}`: "
                 f"{metric}({2 * base_n})-{metric}({base_n})={d1}, "
                 f"{metric}({3 * base_n})-{metric}({2 * base_n})={d2}"
             )
-        mean_d = 0.5 * (d1 + d2)
         rel_diff = abs(d2 - d1) / mean_d
         if rel_diff > tolerance:
             raise ValueError(

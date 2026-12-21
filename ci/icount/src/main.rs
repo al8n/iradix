@@ -6,7 +6,7 @@
 //! `snapshot_insert`) over deterministic `random` and `paths` keysets using
 //! only `std` and `iradix`, so the crate overlays cleanly onto any base commit.
 
-use std::{collections::HashSet, hint::black_box, process};
+use std::{collections::BTreeSet, hint::black_box, process};
 
 use iradix::unsync::Radix;
 
@@ -41,7 +41,7 @@ impl SplitMix64 {
 fn random_keys(n: usize) -> Vec<Vec<u8>> {
   let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0);
   let mut keys = Vec::with_capacity(n);
-  let mut seen = HashSet::with_capacity(n);
+  let mut seen = BTreeSet::new();
   while keys.len() < n {
     let mut key = Vec::with_capacity(16);
     key.extend_from_slice(&rng.next_u64().to_le_bytes());
@@ -435,5 +435,5 @@ fn main() {
     checksum = checksum.wrapping_add(black_box((row.func)(black_box(&ctx))));
   }
   black_box(checksum);
-  println!("{row_name} {iters} {checksum}");
+  println!("{row_name} {iters:06} {checksum:016x}");
 }
