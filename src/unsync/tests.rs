@@ -2237,3 +2237,103 @@ fn upsert_with_snapshots_key_before_callback_mutation_on_unsync() {
   assert_eq!(t2.get([1u8, 2].as_slice()), None);
   assert_eq!(t2.values().copied().collect::<Vec<_>>(), vec![100, 200]);
 }
+
+#[derive(Debug)]
+struct AliasedCellComp(std::rc::Rc<Cell<u8>>);
+
+impl AliasedCellComp {
+  fn new(v: u8) -> Self {
+    Self(std::rc::Rc::new(Cell::new(v)))
+  }
+
+  fn get(&self) -> u8 {
+    self.0.get()
+  }
+
+  fn set(&self, v: u8) {
+    self.0.set(v);
+  }
+}
+
+impl Clone for AliasedCellComp {
+  fn clone(&self) -> Self {
+    Self(std::rc::Rc::clone(&self.0))
+  }
+}
+
+impl PartialEq for AliasedCellComp {
+  fn eq(&self, other: &Self) -> bool {
+    self.get() == other.get()
+  }
+}
+
+impl Eq for AliasedCellComp {}
+
+impl PartialOrd for AliasedCellComp {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for AliasedCellComp {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.get().cmp(&other.get())
+  }
+}
+
+#[test]
+fn upsert_with_rejects_aliased_owned_component_mutation_on_unsync() {
+  // Missing-edge insertion with Rc<Cell<u8>> mutated past neighbor inside f(None).
+  let mut t: Radix<AliasedCellComp, u32> = Radix::new();
+  t.insert([AliasedCellComp::new(10)].as_slice(), 1);
+  t.insert([AliasedCellComp::new(30)].as_slice(), 3);
+  let snap = t.clone();
+
+  for mutated in [40u8, 5, 10, 30] {
+    let fresh = AliasedCellComp::new(20);
+    let key = [fresh.clone()];
+    let res = catch_unwind(AssertUnwindSafe(|| {
+      t.upsert_with(key.as_slice(), |old| {
+        assert!(old.is_none());
+        fresh.set(mutated);
+        Some(2)
+      });
+    }));
+    assert!(res.is_err());
+    assert_eq!(t.len(), 2);
+    assert_eq!(t.count_values(), 2);
+    assert!(t.is_canonical());
+    assert_eq!(t.get([AliasedCellComp::new(10)].as_slice()), Some(&1));
+    assert_eq!(t.get([AliasedCellComp::new(30)].as_slice()), Some(&3));
+    assert_eq!(t.values().copied().collect::<Vec<_>>(), vec![1, 3]);
+  }
+  drop(snap);
+
+  // Divergent mid-edge split with Rc<Cell<u8>> mutated to match tail[0].
+  let mut t2: Radix<AliasedCellComp, u32> = Radix::new();
+  t2.insert(
+    [AliasedCellComp::new(1), AliasedCellComp::new(3)].as_slice(),
+    100,
+  );
+  let fresh_c2 = AliasedCellComp::new(2);
+  let split_key = [AliasedCellComp::new(1), fresh_c2.clone()];
+  let res = catch_unwind(AssertUnwindSafe(|| {
+    t2.upsert_with(split_key.as_slice(), |old| {
+      assert!(old.is_none());
+      fresh_c2.set(3);
+      Some(200)
+    });
+  }));
+  assert!(res.is_err());
+  assert_eq!(t2.len(), 1);
+  assert_eq!(t2.count_values(), 1);
+  assert!(t2.is_canonical());
+  assert_eq!(
+    t2.get([AliasedCellComp::new(1), AliasedCellComp::new(3)].as_slice()),
+    Some(&100)
+  );
+  assert_eq!(
+    t2.get([AliasedCellComp::new(1), AliasedCellComp::new(2)].as_slice()),
+    None
+  );
+}

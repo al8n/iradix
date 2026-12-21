@@ -2321,3 +2321,112 @@ fn upsert_with_snapshots_key_before_callback_mutation_and_empty_key_on_empty_tri
     vec![100, 200]
   );
 }
+
+#[derive(Debug)]
+struct AliasedAtomicComp(std::sync::Arc<core::sync::atomic::AtomicU8>);
+
+impl AliasedAtomicComp {
+  fn new(v: u8) -> Self {
+    Self(std::sync::Arc::new(core::sync::atomic::AtomicU8::new(v)))
+  }
+
+  fn get(&self) -> u8 {
+    self.0.load(core::sync::atomic::Ordering::Relaxed)
+  }
+
+  fn set(&self, v: u8) {
+    self.0.store(v, core::sync::atomic::Ordering::Relaxed);
+  }
+}
+
+impl Clone for AliasedAtomicComp {
+  fn clone(&self) -> Self {
+    Self(std::sync::Arc::clone(&self.0))
+  }
+}
+
+impl PartialEq for AliasedAtomicComp {
+  fn eq(&self, other: &Self) -> bool {
+    self.get() == other.get()
+  }
+}
+
+impl Eq for AliasedAtomicComp {}
+
+impl PartialOrd for AliasedAtomicComp {
+  fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for AliasedAtomicComp {
+  fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    self.get().cmp(&other.get())
+  }
+}
+
+#[test]
+fn upsert_with_rejects_aliased_owned_component_mutation_before_corrupting_trie() {
+  // Missing-edge insertion: [10] and [30] stored; callback mutates aliased owned [20]
+  // to [40] (past right neighbor), [5] (before left neighbor), [10], or [30].
+  let mut t: Txn<AliasedAtomicComp, u32> = Radix::new().txn();
+  t.insert([AliasedAtomicComp::new(10)].as_slice(), 1);
+  t.insert([AliasedAtomicComp::new(30)].as_slice(), 3);
+  let base = t.commit();
+
+  for mutated in [40u8, 5, 10, 30] {
+    let mut txn = base.txn();
+    let fresh = AliasedAtomicComp::new(20);
+    let key = [fresh.clone()];
+    let res = catch_unwind(AssertUnwindSafe(|| {
+      txn.upsert_with(key.as_slice(), |old| {
+        assert!(old.is_none());
+        fresh.set(mutated);
+        Some(2)
+      });
+    }));
+    assert!(
+      res.is_err(),
+      "mutating aliased owned component to {mutated} must be rejected before splice"
+    );
+    assert_eq!(txn.len(), 2);
+    assert_eq!(txn.count_values(), 2);
+    assert!(txn.is_canonical());
+    assert_eq!(txn.get([AliasedAtomicComp::new(10)].as_slice()), Some(&1));
+    assert_eq!(txn.get([AliasedAtomicComp::new(30)].as_slice()), Some(&3));
+    assert_eq!(txn.get([AliasedAtomicComp::new(20)].as_slice()), None);
+    assert_eq!(txn.values().copied().collect::<Vec<_>>(), vec![1, 3]);
+  }
+
+  // Divergent mid-edge split: [1, 3] stored; callback mutates aliased owned [1, 2]
+  // to [1, 3] so the divergent component now equals tail[0].
+  let mut t2: Txn<AliasedAtomicComp, u32> = Radix::new().txn();
+  t2.insert(
+    [AliasedAtomicComp::new(1), AliasedAtomicComp::new(3)].as_slice(),
+    100,
+  );
+  let fresh_c2 = AliasedAtomicComp::new(2);
+  let split_key = [AliasedAtomicComp::new(1), fresh_c2.clone()];
+  let res = catch_unwind(AssertUnwindSafe(|| {
+    t2.upsert_with(split_key.as_slice(), |old| {
+      assert!(old.is_none());
+      fresh_c2.set(3);
+      Some(200)
+    });
+  }));
+  assert!(
+    res.is_err(),
+    "mutating aliased split component to match tail[0] must be rejected"
+  );
+  assert_eq!(t2.len(), 1);
+  assert_eq!(t2.count_values(), 1);
+  assert!(t2.is_canonical());
+  assert_eq!(
+    t2.get([AliasedAtomicComp::new(1), AliasedAtomicComp::new(3)].as_slice()),
+    Some(&100)
+  );
+  assert_eq!(
+    t2.get([AliasedAtomicComp::new(1), AliasedAtomicComp::new(2)].as_slice()),
+    None
+  );
+}

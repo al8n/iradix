@@ -13,10 +13,16 @@
 //! irreversible structural change and adjusts `len` only at the infallible
 //! take/unlink point, so an unwind leaves the trie and `len` consistent and never
 //! drops a value being returned. Post-commit re-compression performs no user
-//! `Clone`/`Ord` (it MOVES labels), so it cannot unwind on user code. Two failure
-//! modes are out of scope (see the crate docs): panicking `Drop` (it aborts while
-//! unwinding) and allocation failure (it aborts via the alloc-error handler, not an
-//! unwind), so neither can corrupt the trie by returning mid-operation.
+//! `Clone`/`Ord` (it MOVES labels), so it cannot unwind on user code. For
+//! `upsert_with`, the same strong guarantee holds for `Clone`/`Ord`/`PartialEq`,
+//! `f(None)`, and shared-node `f(Some(old))`; on a uniquely owned target node
+//! (`rc == 1`), `old` is moved into `f(Some(old))` without cloning (preserving
+//! refcount 1 for in-place copy-on-write values), so if `f` panics after taking
+//! `old`, the entry is cleanly removed while unwind guards keep `len` exact and
+//! the trie canonical (basic exception guarantee). Two failure modes are out of
+//! scope (see the crate docs): panicking `Drop` (it aborts while unwinding) and
+//! allocation failure (it aborts via the alloc-error handler, not an unwind), so
+//! neither can corrupt the trie by returning mid-operation.
 
 use std::vec::Vec;
 
@@ -1156,13 +1162,24 @@ where
     let first = key.peek().expect("key has a next component").clone();
     let i = match node_ptr.child_index_cmp::<K>(first) {
       Err(insert_at) => {
-        // Capture the remaining key as owned components before invoking `f(None)` so a
-        // callback cannot mutate an interior-mutable borrowed key and invalidate
-        // `insert_at`. Copy-on-write (`make_mut`) remains deferred until `Some(value)`.
+        // Capture the remaining key as owned components before invoking `f(None)`,
+        // then re-verify strict neighbor order afterward in case `Owned` carries
+        // aliased interior mutability (e.g. `Rc<Cell<_>>`) that `f` mutated.
+        // Copy-on-write (`make_mut`) stays deferred until `Some(value)` validates.
         let label: Label<C> = key.map(K::to_owned).collect();
         let Some(value) = f(None) else {
           return UpsertOutcome::Unchanged;
         };
+        assert!(
+          insert_at
+            .checked_sub(1)
+            .is_none_or(|prev| node_ptr.children()[prev].label[0] < label[0])
+            && node_ptr
+              .children()
+              .get(insert_at)
+              .is_none_or(|next| label[0] < next.label[0]),
+          "key component ordering changed during upsert_with callback"
+        );
         let update = node_ptr.firsts_with_inserted(insert_at, label[0].clone());
         let edge = Edge {
           label,
@@ -1182,30 +1199,40 @@ where
     };
 
     if shared != label_len {
-      // Capture the unmatched suffix before invoking `f(None)` so a callback cannot
-      // mutate an interior-mutable borrowed key into matching `tail[0]` (which would
-      // create duplicate child first components). Copy-on-write stays deferred.
+      // Capture the unmatched suffix before invoking `f(None)`, then validate
+      // divergence via `cmp` afterward in case `Owned` carries aliased interior
+      // mutability that `f` mutated to match `tail[0]`. Copy-on-write stays deferred.
       let key_rest: Label<C> = key.map(K::to_owned).collect();
       let Some(value) = f(None) else {
         return UpsertOutcome::Unchanged;
       };
       let (head, tail) = node_ptr.children()[i].label.split_at(shared);
+      let ord = key_rest.first().map(|c| c.cmp(&tail[0]));
+      assert_ne!(
+        ord,
+        Some(Ordering::Equal),
+        "key component ordering changed during upsert_with callback"
+      );
       let head: Label<C> = head.iter().cloned().collect();
       let tail: Label<C> = tail.iter().cloned().collect();
       let old_child_edge = Edge {
         label: tail,
         child: node_ptr.children()[i].child.clone(),
       };
-      let mid_node = if key_rest.is_empty() {
-        Node::with_children(Some(value), std::vec![old_child_edge])
-      } else {
-        let new_leaf = Edge {
-          label: key_rest,
-          child: SharedPointer::new(Node::leaf(value)),
-        };
-        if new_leaf.label[0] < old_child_edge.label[0] {
+      let mid_node = match ord {
+        None => Node::with_children(Some(value), std::vec![old_child_edge]),
+        Some(Ordering::Less) => {
+          let new_leaf = Edge {
+            label: key_rest,
+            child: SharedPointer::new(Node::leaf(value)),
+          };
           Node::with_children(None, std::vec![new_leaf, old_child_edge])
-        } else {
+        }
+        Some(Ordering::Greater | Ordering::Equal) => {
+          let new_leaf = Edge {
+            label: key_rest,
+            child: SharedPointer::new(Node::leaf(value)),
+          };
           Node::with_children(None, std::vec![old_child_edge, new_leaf])
         }
       };

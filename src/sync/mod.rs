@@ -800,6 +800,17 @@ where
   ///   without cloning.
   /// - `f(Some(old)) -> None`: removes the entry and re-compresses the path (same semantics
   ///   as [`remove`](Self::remove)).
+  ///
+  /// # Panic safety
+  ///
+  /// Strong exception safety holds if `C`/`V` `Clone`/`Ord`, `f(None)`, or a
+  /// shared-node `f(Some(old))` panics (the working copy and `len` remain unchanged).
+  /// On a uniquely owned target node (refcount 1), `old` is moved into `f(Some(old))`
+  /// without cloning so in-place copy-on-write values preserve refcount 1; if `f` panics
+  /// after taking `old`, the entry is cleanly removed and the working copy remains
+  /// canonical with an accurate `len` (basic exception guarantee). Panics before
+  /// mutating the working copy if `f(None)` mutates an aliased interior-mutable key
+  /// component in a way that invalidates the insertion or split order.
   pub fn upsert_with<K, F>(&mut self, key: &K, f: F)
   where
     K: RadixKey<Owned = C> + ?Sized,
