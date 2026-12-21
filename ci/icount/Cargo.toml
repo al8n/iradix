@@ -1,0 +1,22 @@
+[package]
+name = "iradix-icount"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Callgrind instruction and branch counter for iradix A/B attribution. Never published."
+
+[workspace]
+
+[dependencies]
+iradix = { path = "../.." }
+
+[profile.release]
+opt-level = 3
+debug = false
+codegen-units = 1
+lto = "thin"
+incremental = false
+debug-assertions = false
+overflow-checks = false
+rpath = false
