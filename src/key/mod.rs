@@ -162,12 +162,12 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: &C) -> Self::Owned {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
     owned.cmp(walked)
   }
 }
@@ -269,12 +269,12 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: &C) -> Self::Owned {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
     owned.cmp(walked)
   }
 }
