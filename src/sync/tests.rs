@@ -1,5 +1,5 @@
 use super::*;
-use archery::SharedPointer;
+use crate::node::NodeArc;
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
@@ -24,7 +24,7 @@ where
   pub(crate) fn edge_child(
     &self,
     first: &C,
-  ) -> Option<archery::SharedPointer<crate::node::Node<ArcP, C, V>, ArcP>> {
+  ) -> Option<NodeArc<crate::node::Node<ArcKind, C, V, Global>, Global>> {
     self.inner.edge_child(first)
   }
 }
@@ -96,16 +96,11 @@ fn one_drain_prefix(t: &Trie, key: &[u8]) -> (Trie, Vec<u32>) {
   (txn.commit(), drained)
 }
 
-// ----- Send/Sync contract (auto-derived, none explicit) -------------------
-
 const fn assert_send<T: Send>() {}
 const fn assert_sync<T: Sync>() {}
 
 #[test]
 fn sync_radix_is_send_sync() {
-  // `sync::Radix` and `sync::Txn` (Arc-backed, or triomphe `Arc` under the `triomphe`
-  // feature) must be Send + Sync when their components
-  // and values are. These are AUTO-derived (no explicit `unsafe impl Send/Sync`).
   assert_send::<Trie>();
   assert_sync::<Trie>();
   assert_send::<Radix<char, std::string::String>>();
@@ -121,13 +116,12 @@ fn new_is_empty_and_const() {
   // `new()` is `const` without `watch`; with `watch` it allocates the shared
   // empty-position channel, so it is a runtime value there.
   #[cfg(not(feature = "watch"))]
-  const EMPTY: Trie = Radix::new();
+  let empty: Trie = const { Radix::new() };
   #[cfg(feature = "watch")]
-  #[allow(non_snake_case)]
-  let EMPTY: Trie = Radix::new();
-  assert!(EMPTY.is_empty());
+  let empty: Trie = Radix::new();
+  assert!(empty.is_empty());
 
-  let (t, prev) = one_insert(&EMPTY, b"abc", 1);
+  let (t, prev) = one_insert(&empty, b"abc", 1);
   assert_eq!(prev, None);
   let (t, prev) = one_insert(&t, b"abd", 2);
   assert_eq!(prev, None);
@@ -342,12 +336,12 @@ fn unchanged_subtree_is_shared() {
   let snap_b = snap.edge_child(&b'b').expect("b edge");
   let t_b = live.edge_child(&b'b').expect("b edge");
   assert!(
-    SharedPointer::ptr_eq(&snap_b, &t_b),
+    NodeArc::ptr_eq(&snap_b, &t_b),
     "the untouched b subtree must be shared"
   );
   let snap_a = snap.edge_child(&b'a').expect("a edge");
   let t_a = live.edge_child(&b'a').expect("a edge");
-  assert!(!SharedPointer::ptr_eq(&snap_a, &t_a));
+  assert!(!NodeArc::ptr_eq(&snap_a, &t_a));
 }
 
 #[test]
@@ -360,7 +354,7 @@ fn txn_unchanged_subtree_is_shared_after_commit() {
   let snap_b = snap.edge_child(&b'b').expect("b edge");
   let t_b = live.edge_child(&b'b').expect("b edge");
   assert!(
-    SharedPointer::ptr_eq(&snap_b, &t_b),
+    NodeArc::ptr_eq(&snap_b, &t_b),
     "an untouched subtree must stay shared across a txn commit"
   );
 }
@@ -905,15 +899,6 @@ proptest! {
     prop_assert!(trie.is_canonical());
   }
 }
-
-// ----- panic-safety: a Clone that panics must not corrupt the working copy --
-//
-// The node core is unchanged, so its strong-exception guarantee holds; here it is
-// exercised through `Txn` (where the mutators live). Every mutation builds its new
-// pieces (cloning `C` labels / `V` values) BEFORE detaching existing structure, so
-// an unwind out of a user `Clone` leaves the working copy structurally valid (every
-// pre-existing key still resolves) and `len` accurate. Panicking `Drop` is out of
-// scope (it aborts while unwinding), so these fuses target `Clone`, not `Drop`.
 
 use core::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1768,11 +1753,11 @@ fn upsert_with_all_transitions_sharing_and_unique_move() {
     None
   });
   let r1_same = t2.commit();
-  assert!(archery::SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &r1.edge_child(&b'a').unwrap(),
     &r1_same.edge_child(&b'a').unwrap()
   ));
-  assert!(archery::SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &r1.edge_child(&b'b').unwrap(),
     &r1_same.edge_child(&b'b').unwrap()
   ));
@@ -1809,7 +1794,7 @@ fn upsert_with_all_transitions_sharing_and_unique_move() {
   assert_eq!(r2.count_values(), 2);
   assert!(r2.is_canonical());
   // Untouched sibling subtree `b` remains physically shared.
-  assert!(archery::SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &r1.edge_child(&b'b').unwrap(),
     &r2.edge_child(&b'b').unwrap()
   ));
@@ -1966,7 +1951,7 @@ fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
   assert!(!t_miss.delete_exact(b"ax".as_slice()));
   assert!(!t_miss.delete_exact(b"ab/deep".as_slice()));
   let multi_same = t_miss.commit();
-  assert!(SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &multi.edge_child(&b'a').unwrap(),
     &multi_same.edge_child(&b'a').unwrap()
   ));
@@ -1982,7 +1967,7 @@ fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
   assert_eq!(after_multi.len(), 3);
   assert_eq!(after_multi.count_values(), 3);
   assert!(after_multi.is_canonical());
-  assert!(SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &multi.edge_child(&b'z').unwrap(),
     &after_multi.edge_child(&b'z').unwrap()
   ));
@@ -1993,7 +1978,7 @@ fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
   let mut t_valueless = after_multi.txn();
   assert!(!t_valueless.delete_exact(b"a".as_slice()));
   let after_valueless = t_valueless.commit();
-  assert!(SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &after_multi.edge_child(&b'a').unwrap(),
     &after_valueless.edge_child(&b'a').unwrap()
   ));
@@ -2107,7 +2092,7 @@ fn upsert_with_all_branches_single_clone_and_panic_safety() {
     None
   });
   let base_same = t_noop.commit();
-  assert!(SharedPointer::ptr_eq(
+  assert!(NodeArc::ptr_eq(
     &base.edge_child(&b'a').unwrap(),
     &base_same.edge_child(&b'a').unwrap()
   ));

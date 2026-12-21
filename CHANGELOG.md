@@ -6,6 +6,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0]
+
+### Added
+
+- Both tries support `core::alloc::Allocator` through `Radix::new_in`. Tries and
+  transactions expose `allocator()`. Traversal buffers, reconstructed keys and
+  drained values use the selected allocator.
+- `RadixKey` accepts `Vec<C, A>` and `Box<[C], A>` with any allocator.
+
+### Changed
+
+- The minimum supported Rust version is 1.100.
+- Nodes use strong-only reference counts. Links stay one word regardless of
+  allocator size. Edge labels keep up to 16 components inline.
+- Empty-position watch slots and notification buffers use the trie allocator.
+  Arming a watch still uses the global allocator for the event and listener.
+
+### Removed
+
+- Removed the `triomphe` feature and the `archery`, `triomphe` and `smallvec`
+  dependencies. The default and `alloc`-only builds have no external dependencies.
+
 ## [0.3.1]
 
 ### Added
@@ -222,7 +244,8 @@ an unwind leaves the trie and `len` consistent and never drops or loses a return
 value. Panicking `Drop` and allocation failure are out of scope — both abort while
 unwinding, matching the standard library.
 
-[Unreleased]: https://github.com/al8n/iradix/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/al8n/iradix/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/al8n/iradix/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/al8n/iradix/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/al8n/iradix/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/al8n/iradix/compare/v0.2.0...v0.2.2

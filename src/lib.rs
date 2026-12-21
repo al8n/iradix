@@ -14,8 +14,7 @@ extern crate std;
 
 mod key;
 
-// The whole copy-on-write radix algorithm, generic over the pointer kind. It is
-// internal: `archery` is confined here and never appears in any public signature.
+// Both public tries share the allocator-aware copy-on-write implementation.
 mod node;
 
 pub mod sync;

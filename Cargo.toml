@@ -1,12 +1,12 @@
 [package]
 name = "iradix"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 repository = "https://github.com/al8n/iradix"
 homepage = "https://github.com/al8n/iradix"
 documentation = "https://docs.rs/iradix"
-description = "A generic, persistent (copy-on-write) radix trie with structural sharing — bring-your-own-key, no_std + alloc, parameterized over Rc/Arc."
+description = "A generic, persistent (copy-on-write) radix trie with structural sharing — bring-your-own-key, no_std + alloc, custom allocator support."
 license = "MIT OR Apache-2.0"
 categories = ["data-structures", "no-std", "concurrency"]
 keywords = ["radix", "trie", "persistent", "immutable", "copy-on-write"]
@@ -19,20 +19,12 @@ watch = ["dep:event-listener"]
 future = ["dep:agnostic-lite", "watch"]
 tokio = ["future", "agnostic-lite/tokio"]
 smol = ["future", "agnostic-lite/smol"]
-triomphe = ["dep:triomphe", "archery/triomphe"]
 
 [dependencies]
-archery = { version = "1", default-features = false }
-smallvec = { version = "1", default-features = false, features = [
-  "const_new",
-  "union",
-] }
 event-listener = { version = "5", optional = true, default-features = false }
 agnostic-lite = { version = "0.7", optional = true, default-features = false, features = [
   "time",
 ] }
-
-triomphe = { version = "0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 arc-swap = "1"

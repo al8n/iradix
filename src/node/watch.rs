@@ -12,8 +12,12 @@ use super::*;
 const FIRED: usize = 1;
 
 /// A node's change channel for the `watch` feature: a single tagged
-/// [`AtomicPtr<Event>`] that stays `null` (zero heap allocation, 8 bytes inline)
+/// [`AtomicPtr<Event>`] that stays `null` (zero heap allocation, one word inline)
 /// until a reader actually arms a [`Watch`](crate::sync::Watch) on this node.
+///
+/// Arming allocates the underlying `event-listener` event through the global
+/// allocator. Unwatched nodes, the shared empty-position slot and all
+/// change-collection buffers use the trie's allocator exclusively.
 ///
 /// # State encoding
 ///
@@ -141,10 +145,11 @@ impl Drop for WatchSlot {
   }
 }
 
-impl<P, C, V> Node<P, C, V>
+impl<P, C, V, A> Node<P, C, V, A>
 where
   C: Ord,
-  P: SharedPointerKind,
+  P: NodePtr,
+  A: Allocator,
 {
   /// Returns the change slot of the deepest node reached by descending `key`: the
   /// node at `key`, or — when `key` is absent or ends mid-edge — the deepest
@@ -184,13 +189,15 @@ where
 /// Iterative (explicit `Vec` stack), so depth is heap-bounded, not call-stack-bounded
 /// — a deep removed chain cannot overflow the stack during notification, matching the
 /// crate's value/range iterators.
-fn collect_subtree<'a, P, C, V>(
-  node: &'a SharedPointer<Node<P, C, V>, P>,
-  out: &mut Vec<&'a WatchSlot>,
-) where
-  P: SharedPointerKind,
+fn collect_subtree<'a, P, C, V, A, S>(node: &'a Link<P, C, V, A>, out: &mut Vec<&'a WatchSlot, S>)
+where
+  P: NodePtr + 'a,
+  V: 'a,
+  C: 'a,
+  A: Allocator + 'a,
+  S: Allocator + Copy,
 {
-  let mut stack = std::vec![node];
+  let mut stack = collect_in([node], *out.allocator());
   while let Some(n) = stack.pop() {
     out.push(&n.watch);
     for edge in n.children() {
@@ -202,24 +209,18 @@ fn collect_subtree<'a, P, C, V>(
 /// A pending position in the changed-node diff, driven by an explicit work stack so
 /// the walk's depth is heap-bounded (no recursion on trie node-depth). Each variant
 /// borrows `'a` from the *base* tree, exactly as the collected `&'a WatchSlot`s do.
-enum Work<'a, P, C, V>
+enum Work<'a, P, C, V, A>
 where
-  P: SharedPointerKind,
+  P: NodePtr,
+  A: Allocator,
 {
   /// A base node and the work node at the *same* key position, to diff.
-  Pair(
-    &'a SharedPointer<Node<P, C, V>, P>,
-    &'a SharedPointer<Node<P, C, V>, P>,
-  ),
+  Pair(&'a Link<P, C, V, A>, &'a Link<P, C, V, A>),
   /// A base node that lands mid-edge in the work tree (merged away): `(base, suf, w)`
   /// where the work continues with `suf` to node `w`.
-  MidEdge(
-    &'a SharedPointer<Node<P, C, V>, P>,
-    &'a [C],
-    &'a SharedPointer<Node<P, C, V>, P>,
-  ),
+  MidEdge(&'a Link<P, C, V, A>, &'a [C], &'a Link<P, C, V, A>),
   /// A whole base subtree the published version removed.
-  Subtree(&'a SharedPointer<Node<P, C, V>, P>),
+  Subtree(&'a Link<P, C, V, A>),
 }
 
 /// Collects the change slot of every *base* node the published version replaced or
@@ -235,35 +236,43 @@ where
 /// Iterative (explicit `Work` stack): every position that would recurse instead
 /// pushes a `Work` item, so a deep changed path is heap-bounded and cannot overflow
 /// the call stack during notification.
-pub(crate) fn collect_changed<'a, P, C, V>(
-  base: &'a SharedPointer<Node<P, C, V>, P>,
-  work: &'a SharedPointer<Node<P, C, V>, P>,
-  out: &mut Vec<&'a WatchSlot>,
+pub(crate) fn collect_changed<'a, P, C, V, A, S>(
+  base: &'a Link<P, C, V, A>,
+  work: &'a Link<P, C, V, A>,
+  out: &mut Vec<&'a WatchSlot, S>,
 ) where
-  C: Ord,
-  P: SharedPointerKind,
+  C: Ord + 'a,
+  P: NodePtr + 'a,
+  V: 'a,
+  A: Allocator + 'a,
+  S: Allocator + Copy,
 {
-  let mut stack = std::vec![Work::Pair(base, work)];
-  drive(&mut stack, out);
+  let mut stack = collect_in([Work::<P, C, V, A>::Pair(base, work)], *out.allocator());
+  drive::<P, C, V, A, S>(&mut stack, out);
 }
 
 /// Drains a seeded `Work` stack, collecting every changed base node's slot into
 /// `out`. The single owner of the diff's control flow: each match arm pushes follow-up
 /// `Work` rather than recursing, so the only growth is the heap `stack`.
-fn drive<'a, P, C, V>(stack: &mut Vec<Work<'a, P, C, V>>, out: &mut Vec<&'a WatchSlot>)
-where
-  C: Ord,
-  P: SharedPointerKind,
+fn drive<'a, P, C, V, A, S>(
+  stack: &mut Vec<Work<'a, P, C, V, A>, S>,
+  out: &mut Vec<&'a WatchSlot, S>,
+) where
+  C: Ord + 'a,
+  P: NodePtr + 'a,
+  V: 'a,
+  A: Allocator + 'a,
+  S: Allocator,
 {
   while let Some(item) = stack.pop() {
     match item {
       Work::Pair(base, work) => {
-        if SharedPointer::ptr_eq(base, work) {
+        if P::ptr_eq::<Node<P, C, V, A>, A>(base, work) {
           continue;
         }
         out.push(&base.watch);
         for be in base.children() {
-          if let Some(next) = locate(work, &be.label, &be.child) {
+          if let Some(next) = locate::<P, C, V, A>(work, &be.label, &be.child) {
             stack.push(next);
           }
         }
@@ -271,7 +280,7 @@ where
       Work::MidEdge(base, suf, w) => {
         out.push(&base.watch);
         for be in base.children() {
-          if let Some(next) = locate_edge(suf, w, &be.label, &be.child) {
+          if let Some(next) = locate_edge::<P, C, V, A>(suf, w, &be.label, &be.child) {
             stack.push(next);
           }
         }
@@ -292,21 +301,23 @@ where
 /// shorter work edges) and *merges* (`label` ends mid-edge inside a longer work edge
 /// — the base node there was merged away but its subtree may live on past the split
 /// point). The internal `loop` walks work edges within the hop; it never recurses.
-fn locate<'a, P, C, V>(
-  w: &'a SharedPointer<Node<P, C, V>, P>,
+fn locate<'a, P, C, V, A>(
+  w: &'a Link<P, C, V, A>,
   label: &'a [C],
-  child: &'a SharedPointer<Node<P, C, V>, P>,
-) -> Option<Work<'a, P, C, V>>
+  child: &'a Link<P, C, V, A>,
+) -> Option<Work<'a, P, C, V, A>>
 where
-  C: Ord,
-  P: SharedPointerKind,
+  C: Ord + 'a,
+  P: NodePtr + 'a,
+  V: 'a,
+  A: Allocator + 'a,
 {
   let mut cur = w;
   let mut rest = label;
   loop {
     if rest.is_empty() {
       // `child` sits exactly at `cur`.
-      return (!SharedPointer::ptr_eq(child, cur)).then_some(Work::Pair(child, cur));
+      return (!P::ptr_eq::<Node<P, C, V, A>, A>(child, cur)).then_some(Work::Pair(child, cur));
     }
     let Ok(i) = cur.child_index(&rest[0]) else {
       return Some(Work::Subtree(child));
@@ -330,20 +341,22 @@ where
 /// Computes where base `child` (reached by `label`) sits against a virtual work edge
 /// `suf` -> `w` — a position partway down a merged work edge — returning the follow-up
 /// [`Work`]. Bounded by the edge-label lengths of a single hop; it never recurses.
-fn locate_edge<'a, P, C, V>(
+fn locate_edge<'a, P, C, V, A>(
   suf: &'a [C],
-  w: &'a SharedPointer<Node<P, C, V>, P>,
+  w: &'a Link<P, C, V, A>,
   label: &'a [C],
-  child: &'a SharedPointer<Node<P, C, V>, P>,
-) -> Option<Work<'a, P, C, V>>
+  child: &'a Link<P, C, V, A>,
+) -> Option<Work<'a, P, C, V, A>>
 where
-  C: Ord,
-  P: SharedPointerKind,
+  C: Ord + 'a,
+  P: NodePtr + 'a,
+  V: 'a,
+  A: Allocator + 'a,
 {
   let common = common_len(label, suf);
   if common == suf.len() {
     // `suf` consumed; the rest of `label` descends from `w`.
-    locate(w, &label[common..], child)
+    locate::<P, C, V, A>(w, &label[common..], child)
   } else if common == label.len() {
     // `label` is a prefix of `suf`: `child` lands still further mid-edge.
     Some(Work::MidEdge(child, &suf[common..], w))
@@ -352,9 +365,10 @@ where
   }
 }
 
-impl<P, C, V> Root<P, C, V>
+impl<P, C, V, A> Root<P, C, V, A>
 where
-  P: SharedPointerKind,
+  P: NodePtr,
+  A: Allocator,
 {
   /// Returns `true` if the physical root node is absent (the `None`-root state the
   /// `watch` empty-position slot keys off). Distinct from [`is_empty`](Root::is_empty):
@@ -363,6 +377,15 @@ where
   #[inline]
   pub(crate) const fn root_is_none(&self) -> bool {
     self.root.is_none()
+  }
+
+  #[inline]
+  pub(crate) fn root_ptr_eq(&self, other: &Self) -> bool {
+    match (self.root.as_ref(), other.root.as_ref()) {
+      (None, None) => true,
+      (Some(a), Some(b)) => P::ptr_eq::<Node<P, C, V, A>, A>(a, b),
+      _ => false,
+    }
   }
 
   /// Canonicalizes a *logically* empty trie (`len == 0`) to the *physically* empty
@@ -379,10 +402,11 @@ where
   }
 }
 
-impl<P, C, V> Root<P, C, V>
+impl<P, C, V, A> Root<P, C, V, A>
 where
   C: Ord,
-  P: SharedPointerKind,
+  P: NodePtr,
+  A: Allocator,
 {
   /// The change slot to listen on for `key`, or `None` only when the trie is empty
   /// (no root node exists; the caller supplies its own empty-position slot). See
@@ -395,35 +419,27 @@ where
     self.root.as_ref().map(|root| root.watch_slot::<K, _>(key))
   }
 
-  /// Collects the change slot of every node a newly published version replaced or
-  /// removed (found by a pointer-identity diff) into `out`, WITHOUT firing — so the
-  /// caller can fire all-or-nothing after this (fallible) walk returns. `self` is the
-  /// newly published tree and `base` the version the producing transaction was opened
-  /// from. Returns `true` iff the trie went from empty to non-empty, signalling the
-  /// caller to fire its empty-position slot.
+  /// Collects the slots of nodes in `base` replaced or removed by `self`.
+  /// Returns `true` for an empty-to-nonempty transition, which also needs
+  /// the base version's empty-position slot.
   ///
-  /// The collected slots are BASE nodes, so they borrow `base` (alive for the call);
-  /// the caller fires them after the walk. Call only after `self` is the live version
-  /// (the public [`crate::sync::Radix::notify_changes_since`] enforces this);
-  /// committing alone must not fire, so a lost-CAS tree is discarded without ever
-  /// calling this. The walk runs user `C` comparisons (`child_index`/`common_len`),
-  /// so a panicking `Ord`/`PartialEq` aborts it with `out` dropped — firing nothing
-  /// for that transition, matching the crate's strong-exception-guarantee style.
-  pub(crate) fn collect_changes<'a>(
+  /// The walk can run before publication. It borrows slots from `base` and
+  /// never fires them, so a failed comparison or a lost swap wakes nobody.
+  pub(crate) fn collect_changes<'a, S: Allocator + Copy>(
     &'a self,
     base: &'a Self,
-    out: &mut Vec<&'a WatchSlot>,
+    out: &mut Vec<&'a WatchSlot, S>,
   ) -> bool {
     match (base.root.as_ref(), self.root.as_ref()) {
       (None, None) => false,
       (None, Some(_)) => true,
       (Some(b), None) => {
-        collect_subtree(b, out);
+        collect_subtree::<P, C, V, A, S>(b, out);
         false
       }
       (Some(b), Some(w)) => {
-        if !SharedPointer::ptr_eq(b, w) {
-          collect_changed(b, w, out);
+        if !P::ptr_eq::<Node<P, C, V, A>, A>(b, w) {
+          collect_changed::<P, C, V, A, S>(b, w, out);
         }
         false
       }

@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-A generic, persistent (copy-on-write) radix trie with structural sharing — bring-your-own-key, `no_std + alloc`, parameterized over `Rc`/`Arc`.
+A persistent radix trie with structural sharing, custom keys and allocators, and `no_std + alloc` support.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/iradix-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Firadix" height="22">
@@ -26,8 +26,8 @@ arbitrary sequence of *components*. Each mutation returns a logically new trie;
 unchanged subtrees are physically shared between versions, so a [`clone`] and a
 snapshot are O(1) and a write copies only the path it touches.
 
-It is the data-structure half of a filesystem-watch stack, but it has no
-dependency on any of it: it is a plain, reusable container.
+Version 0.4 requires **Rust 1.100**. Both the default `std` build and the
+`alloc`-only build have **zero external dependencies**.
 
 ## Highlights
 
@@ -35,7 +35,7 @@ dependency on any of it: it is a plain, reusable container.
   **borrowed** `Component<'a>` and the trie stores an **owned** `Owned` (the trie's
   component type `C`); `to_owned` produces the owned form on `insert`, and `compare`
   orders a stored owned component against a walked borrowed one on descent. Each type
-  keys on its natural element: sequences `[C]` / `Vec<C>` / `Box<[C]>` / `[C; N]` walk
+  keys on its natural element: sequences `[C]` / `Vec<C, A>` / `Box<[C], A>` / `[C; N]` walk
   `&C` / store `C`; `str` / `String` → `char`; byte-addressed `OsStr` / `OsString` /
   `CStr` / `CString` and the integer types (`u8`…`u128`, `i8`…`i128`, big-endian and
   order-preserving within one integer type — a numeric trie must be homogeneous) → `u8`;
@@ -43,25 +43,21 @@ dependency on any of it: it is a plain, reusable container.
   **path components** (so `/a/b` is an ancestor of `/a/b/c` but not `/a/bc`). **A walk —
   what `components()` does on every lookup, ancestor/descendant query, and removal —
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
-  borrows `&C`, a `Path` yields borrowed components); only `insert` allocates, turning
-  each stored component into its owned form (for a `Path`, one `OsString` per stored
-  component — never on a read). An operation's other costs are separate: `insert`
-  allocates trie nodes, and the ordered/iterator reads (`range`, `values`, `walk_*`, …)
-  allocate traversal state and `Vec` keys where they return keys. The stored-component
-  bounds are just `C: Ord` (reads) and `C: Ord + Clone` (mutators); a method's key bound
-  is `RadixKey<Owned = C>`. A `str` key and a `Vec<char>` key over the same characters
-  address the same path.
+  borrows `&C` and a `Path` yields borrowed components). Storing components or
+  materializing a range bound can allocate inside the component itself, as for
+  an `OsString` in a path key. Exact and longest-prefix queries require `C: Ord`.
+  Mutations and reads that rebuild keys also require `C: Clone`. Each query accepts
+  a key implementing `RadixKey<Owned = C>`. A `str` key and a `Vec<char>` key over
+  the same characters address the same path.
 - **Persistent + structurally shared.** A shared internal `node` core mutates in
   place at refcount 1 and copies only when a node is shared, so old snapshots are
   never disturbed. The reference-counting pointer is an internal detail.
-- **Sync / unsync split.** [`unsync::Radix`] uses `Rc` (`!Send`, no atomics) and
-  mutates in place via a direct `&mut self` copy-on-write handle.
-  [`sync::Radix`] uses `Arc` (`Send + Sync`, auto-derived) and is an **immutable
-  persistent tree** (go-immutable-radix's `Tree`): mutate it through a `Txn` (an
-  owned working copy — open with `txn()`, edit, then `commit()` into the next tree;
-  a one-shot edit is just `txn()` → edit → `commit()`). Both faces share one
-  copy-on-write core, so a `.clone()` and a snapshot are `O(1)` and structurally
-  shared.
+- **Two ownership models.** [`unsync::Radix`] uses non-atomic reference counts
+  (`!Send + !Sync`) and supports direct mutation through `&mut self`.
+  [`sync::Radix`] uses atomic reference counts. Its immutable snapshots and
+  transactions are `Send + Sync` when the component, value and allocator are all
+  `Send + Sync`. Open a transaction with `txn()`, edit it and call `commit()`
+  to obtain the next snapshot.
 - **Path-compressed, ordered.** Edges live in the parent's `Vec`, sorted by their
   first component and located by binary search — no hashing.
 - **Prefix queries.** Inclusive [`get_ancestor`] (longest covered prefix),
@@ -105,15 +101,51 @@ dependency on any of it: it is a plain, reusable container.
 
 ```toml
 [dependencies]
-iradix = "0.3"
+iradix = "0.4"
 ```
 
 For `no_std` (heap required):
 
 ```toml
 [dependencies]
-iradix = { version = "0.3", default-features = false, features = ["alloc"] }
+iradix = { version = "0.4", default-features = false, features = ["alloc"] }
 ```
+
+## Allocators
+
+Both tries accept an optional third type parameter `A: core::alloc::Allocator`.
+`Radix::new()` and `Radix::default()` use `Global`. Use `new_in` to choose an
+allocator and `allocator()` to borrow it from a trie or transaction.
+
+```rust
+use iradix::unsync::Radix;
+use std::alloc::System;
+
+let mut routes = Radix::new_in(System);
+routes.insert(b"/api", 1);
+let (key, value): (Vec<u8, System>, _) = routes.minimum().unwrap();
+assert_eq!(routes.get(&key), Some(value));
+assert_eq!(routes.insert(&key, 2), Some(1));
+```
+
+Nodes, labels longer than 16 components, child indexes, traversal stacks,
+range bounds, reconstructed keys and drained values all use `A`. Returned
+vectors keep their allocator and can outlive the trie. A key's allocator
+can differ from the trie's. Allocations made by user keys, components,
+values or callbacks remain under their own control.
+
+`unsync::Radix::new_in` is a `const fn`, as is `sync::Radix::new_in` when
+`watch` is disabled. Both defer root allocation until the first insertion.
+Cloning a snapshot, opening a transaction, editing entries and creating
+iterators require `A: Clone`. Exact lookups, longest-prefix matches and
+`clear` work with a non-cloneable allocator.
+
+With `watch`, `sync::Radix::new_in` allocates a shared slot for the empty
+trie. Both construction and commit require `A: Clone`. Unwatched nodes,
+the empty slot and notification buffers use only `A`. Arming a watch uses
+the global allocator for the underlying `event-listener` event and listener.
+With `future`, the first poll of `Watch::changed_timeout` also uses the
+global allocator to box the runtime's timeout future.
 
 ## Examples
 
@@ -142,7 +174,6 @@ cargo run --example watch --features watch
 | `watch` | no | observe key/prefix changes on the `sync` face: `watch` / `watch_prefix` / `get_watch` → blocking `Watch::{block_wait, block_wait_timeout}` (need `std`) or async `Watch::changed()` (a named `Changed` future; `no_std + alloc`), with publish-time notification via `notify_changes_since` / `publish_to`. Pulls `event-listener`. |
 | `future` | no | runtime-agnostic async timeout: `Watch::changed_timeout::<R>(d)` (`R` = `TokioRuntime` / `SmolRuntime` / `WasmRuntime` / `EmbassyRuntime` / …) → `Result<(), Elapsed>`. Built on [`agnostic-lite`](https://docs.rs/agnostic-lite); re-exports the `RuntimeLite` trait as `iradix::RuntimeLite`. Implies `watch`; `no_std + alloc`. |
 | `tokio` / `smol` | no | convenience: enable agnostic-lite's tokio / smol backend **and** re-export its runtime as `iradix::TokioRuntime` / `iradix::SmolRuntime` (each implies `future`), so a runtime is nameable from iradix alone. Other backends (`async-io` / `wasm` / `embassy`) — add `agnostic-lite` directly. |
-| `triomphe` | no | back the `sync` face with [`triomphe`](https://docs.rs/triomphe)'s `Arc` (no weak count, more compact) instead of `std::sync::Arc`, via archery's `ArcTK`. Same public API; opt-in; `no_std + alloc`. |
 
 `std` and `alloc` are independent (`std` does **not** imply `alloc`). The crate
 always needs the heap, so the bare no-feature configuration does not compile —
@@ -158,18 +189,11 @@ stays accurate, every previously stored key still resolves, and no stored value 
 dropped or lost (a value-returning call either returns its value or leaves it in
 place).
 
-Two failure modes are **out of scope**, both matching the standard library, which
-makes no guarantee across either:
-
-- **Panicking `Drop`** — a destructor that panics while unwinding aborts the
-  process, so no container can stay sound across one. Removing an edge runs user
-  destructors; if one panics, the operation may be left partially committed. Keep
-  destructors panic-free.
-- **Allocation failure** — like `Vec`/`Box`, `iradix` reaches the global
-  allocator through infallible APIs, so out-of-memory invokes the allocation-error
-  handler (an abort by default), not an unwind. There is therefore no recoverable
-  allocation panic to be safe across; OOM does not corrupt the trie because it
-  does not return.
+These guarantees assume that destructors and allocator operations, including
+cloning the allocator, do not panic. A panicking destructor may leave a
+mutation partially committed. A second panic during unwinding aborts the
+process. Allocation requests use infallible collection APIs, so an allocation
+error invokes the allocation error handler.
 
 ## Benchmarks
 

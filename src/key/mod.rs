@@ -1,4 +1,4 @@
-use core::{cmp::Ordering, ffi::CStr};
+use core::{alloc::Allocator, cmp::Ordering, ffi::CStr};
 
 use std::{boxed::Box, string::String, vec::Vec};
 
@@ -11,9 +11,8 @@ use std::{boxed::Box, string::String, vec::Vec};
 /// A walk is **zero-copy**: [`components`](RadixKey::components) yields borrowed
 /// [`Component<'_>`](RadixKey::Component)s that borrow directly from the key, and the
 /// descent compares each against a stored [`Owned`](RadixKey::Owned) component with
-/// [`compare`](RadixKey::compare). Only [`insert`](crate::unsync::Radix::insert) turns a
-/// walked component into its owned form via [`to_owned`](RadixKey::to_owned) — the sole
-/// allocation on the whole key path. See [Allocation](#allocation).
+/// [`compare`](RadixKey::compare). The trie uses [`to_owned`](RadixKey::to_owned)
+/// when storing components or materializing cursor bounds. See [Allocation](#allocation).
 ///
 /// # Consistency
 ///
@@ -28,29 +27,21 @@ use std::{boxed::Box, string::String, vec::Vec};
 ///
 /// # Allocation
 ///
-/// This is about **walking a key's components** — the
-/// [`components`](RadixKey::components) call every lookup, insert, and removal makes to
-/// descend the trie — not about an operation's total cost. **The walk allocates nothing
-/// for every built-in key, `Path` / `PathBuf` included:** a slice key yields `&C`
-/// borrows, a `str` yields `char`s and an integer its big-endian bytes on the stack, and
-/// a `Path` yields borrowed [`std::path::Component`]s. Turning a walked component into the
-/// owned form the trie stores happens **only on [`insert`](crate::unsync::Radix::insert)**,
-/// via [`to_owned`](RadixKey::to_owned): for most keys that is a trivial `Copy`, and for a
-/// `Path` it is the one allocation — an `OsString` per *stored* component (never on a read).
+/// Walking a built-in key with [`components`](RadixKey::components) allocates
+/// nothing. Slices yield references, strings yield characters, integers yield
+/// bytes and paths yield borrowed `std::path::Component` values.
 ///
-/// Everything else a call does is separate and independent of the key type:
-/// [`insert`](crate::unsync::Radix::insert) allocates the trie nodes it stores, and
-/// the ordered / iterator reads ([`range`](crate::unsync::Radix::range), `values`,
-/// `walk_*`, `minimum`, …) allocate heap traversal state and, where they return keys,
-/// `Vec<`[`Owned`](RadixKey::Owned)`>` keys — see those methods.
+/// The trie allocator supplies node storage, iterator stacks and reconstructed
+/// `Vec<C, A>` keys. Allocations inside components are separate. For example,
+/// converting a path component to an owned `OsString` can allocate when
+/// inserting a key or constructing a range bound.
 ///
 /// # Determinism
 ///
 /// [`components`](RadixKey::components) **must yield the same sequence on every
 /// call** for a given key. A single mutating operation may walk the key more than
-/// once — for example, `remove` checks existence first so that removing an absent
-/// key copies nothing, then walks again to unlink. An implementation whose
-/// `components` varies between calls (e.g. via interior mutability) is a logic
+/// once. For example, `delete_prefix` checks for a match before unlinking.
+/// Varying `components` between calls via interior mutability is a logic
 /// error: it can read a different key than it writes, producing wrong results.
 /// This is not undefined behavior — it is the same class of contract as an
 /// inconsistent [`Ord`](core::cmp::Ord) or [`Hash`](core::hash::Hash) for the
@@ -59,7 +50,7 @@ use std::{boxed::Box, string::String, vec::Vec};
 ///
 /// # Built-in implementations
 ///
-/// Sequence keys yield `&C` and store `C`: `[C]`, `Vec<C>`, `Box<[C]>`, `[C; N]`
+/// Sequence keys `[C]`, `Vec<C, A>`, `Box<[C], A>` and `[C; N]` yield `&C` and store `C`
 /// (`C: Ord + Clone`). `str` and `String` yield and store `char` (and alias each
 /// other). These byte-addressed types yield `&u8` and store `u8`: `OsStr` / `OsString`
 /// / `CStr` / `CString`, and the integer types (`u8`…`u128`, `i8`…`i128`) yield `u8`
@@ -70,15 +61,10 @@ use std::{boxed::Box, string::String, vec::Vec};
 /// and `128u8` both encode `[0x80]`; `256u16` sorts before `255u8`), so a
 /// numeric-keyed trie must be **homogeneous** (one integer type).
 ///
-/// `Path` and `PathBuf` yield borrowed [`std::path::Component`]s and store `OsString`
-/// (following [`Path::components`](std::path::Path::components): a *leading* `.` and any
-/// `..` are preserved, so `./a` and `a` are different keys), so `a/b` is an ancestor of
-/// `a/b/c` but not of `a/bc`. Their **walk is allocation-free**; only
-/// [`insert`](crate::unsync::Radix::insert) allocates, one `OsString` per stored
-/// component (a `std::path::Component` cannot be reconstructed from owned storage — its
-/// prefix variant has no public constructor — so the trie stores and orders `OsString`,
-/// with `compare` bridging a stored `OsString` and a walked `Component` through
-/// [`OsStr`](std::ffi::OsStr)). The `OsStr` and `Path` families require the `std` feature.
+/// `Path` and `PathBuf` yield borrowed `std::path::Component` values and store `OsString`
+/// components. A leading `.` and any `..` are preserved by `Path::components`, so
+/// `./a` and `a` are different keys. The key `a/b` is an ancestor of `a/b/c` but
+/// not of `a/bc`. The `OsStr` and `Path` families require the `std` feature.
 ///
 /// # Examples
 ///
@@ -98,8 +84,7 @@ pub trait RadixKey {
   where
     Self: 'a;
 
-  /// The owned, `Sized` component the trie stores (produced only on
-  /// [`insert`](crate::unsync::Radix::insert)). Its [`Ord`](core::cmp::Ord) orders
+  /// The owned component stored in labels and range bounds. Its [`Ord`](core::cmp::Ord) orders
   /// stored components against each other; it must agree with
   /// [`compare`](Self::compare) (see the trait's *Consistency* section).
   type Owned: Ord + Clone;
@@ -118,9 +103,7 @@ pub trait RadixKey {
   fn components(&self) -> Self::Iter<'_>;
 
   /// Turns a walked [`Component`](Self::Component) into the [`Owned`](Self::Owned)
-  /// component the trie stores. Called only on the
-  /// [`insert`](crate::unsync::Radix::insert) path — the sole allocation of the key
-  /// walk (and, for most keys, a trivial `Copy`).
+  /// component used in stored labels and range bounds.
   fn to_owned(c: Self::Component<'_>) -> Self::Owned;
 
   /// Compares a **stored** [`Owned`](Self::Owned) component against a **walked**
@@ -159,7 +142,7 @@ where
   }
 }
 
-impl<C> RadixKey for Vec<C>
+impl<C, A: Allocator> RadixKey for Vec<C, A>
 where
   C: Ord + Clone,
 {
@@ -179,12 +162,12 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: &C) -> Self::Owned {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
     owned.cmp(walked)
   }
 }
@@ -266,7 +249,7 @@ where
   }
 }
 
-impl<C> RadixKey for Box<[C]>
+impl<C, A: Allocator> RadixKey for Box<[C], A>
 where
   C: Ord + Clone,
 {
@@ -286,12 +269,12 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: &C) -> Self::Owned {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
     owned.cmp(walked)
   }
 }
@@ -471,9 +454,8 @@ impl RadixKey for std::ffi::OsString {
 ///
 /// The **walk is allocation-free**. The trie stores each component as an
 /// [`OsString`](std::ffi::OsString) (a [`std::path::Component`] cannot be reconstructed
-/// from owned storage — its prefix variant has no public constructor), so only
-/// [`insert`](crate::unsync::Radix::insert) allocates: one `OsString` per stored
-/// component, via [`to_owned`](RadixKey::to_owned). Stored components are ordered by
+/// from owned storage). Converting a component via [`to_owned`](RadixKey::to_owned)
+/// creates an `OsString`. Stored components are ordered by
 /// `OsString`'s [`Ord`](core::cmp::Ord), and [`compare`](RadixKey::compare) bridges a
 /// stored `OsString` and a walked `Component` through their common
 /// [`OsStr`](std::ffi::OsStr) — the two agree.
@@ -501,8 +483,7 @@ impl RadixKey for std::path::Path {
 }
 
 /// Keys on its `OsString` path components, exactly like [`Path`](std::path::Path);
-/// its walk is allocation-free and only [`insert`](crate::unsync::Radix::insert)
-/// allocates the stored `OsString`s.
+/// its walk is allocation-free.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl RadixKey for std::path::PathBuf {

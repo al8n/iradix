@@ -15,7 +15,7 @@ use std::boxed::Box;
 #[cfg(feature = "future")]
 use agnostic_lite::{RuntimeLite, time::Elapsed};
 
-impl<C, V> Txn<C, V> {
+impl<C, V, A: Allocator + Clone> Txn<C, V, A> {
   /// Consumes the transaction and returns the next immutable [`Radix`] holding all
   /// committed edits.
   ///
@@ -28,32 +28,15 @@ impl<C, V> Txn<C, V> {
   #[cfg(feature = "watch")]
   #[inline]
   #[must_use = "returns the new tree holding the committed edits"]
-  pub fn commit(self) -> Radix<C, V> {
+  pub fn commit(self) -> Radix<C, V, A> {
     let mut working = self.working;
-    // Canonicalize a *logically* empty working copy to physical `None`-root FIRST, so
-    // "empty ⟺ root is None" holds: a net-empty txn (insert-then-remove from an empty
-    // base) commits `len == 0` but with a physical `root = Some(empty node)`, which
-    // the publish-time diff would otherwise misread as a None -> Some transition and
-    // use to spuriously wake empty-position watchers though nothing was published.
+    // A net-empty transaction must still belong to its base's empty epoch.
+    // Only a transition from a populated tree starts a new epoch.
     working.canonicalize_empty();
-    // Carry an empty-position slot *per empty-epoch* so the empty-then-insert no-op
-    // case still wakes watchers (see `Radix::notify_changes_since`): a run of
-    // consecutive empty versions shares one slot, and a fresh slot opens only when
-    // the trie newly becomes empty. The slot is dormant for non-empty versions.
-    let empty = if working.root_is_none() {
-      if self.base.root_is_none() {
-        // None -> None: same empty epoch, carry the base's slot so an arm on the
-        // base and an arm on this commit fire together when a later insert lands.
-        self.empty.clone()
-      } else {
-        // Some -> None: a new empty epoch begins; nothing armed on the prior
-        // (non-empty) version's empty slot, so start fresh.
-        Arc::new(WatchSlot::new())
-      }
+    let empty = if working.root_is_none() && !self.base.root_is_none() {
+      NodeArc::new_in(WatchSlot::new(), working.allocator().clone())
     } else {
-      // Non-empty: the empty slot is dormant; carry it so the epoch is preserved if
-      // a later commit empties the trie back out without changing it in between.
-      self.empty.clone()
+      self.empty
     };
     Radix {
       inner: working,
@@ -64,6 +47,10 @@ impl<C, V> Txn<C, V> {
 
 /// A pending observation of a key or prefix, returned by [`Radix::watch`] /
 /// [`Radix::watch_prefix`] / [`Radix::get_watch`].
+///
+/// Arming a watch uses the global allocator for the underlying `event-listener`
+/// event and listener. Unwatched nodes, the empty-position slot and the
+/// buffers used by [`Radix::notify_changes_since`] use only the trie allocator.
 ///
 /// A `Watch` is **edge-triggered against the exact snapshot it was armed on**: it
 /// resolves *once*, for the next change to the watched key (or anything in its
@@ -168,6 +155,7 @@ impl Watch {
   }
 
   /// Like `changed`, but gives up after `timeout` — a lazy [`ChangedTimeout`] future.
+  /// Its first poll boxes the runtime timer using the global allocator.
   ///
   /// Resolves to `Ok(())` if the watched key or prefix changed in time, or
   /// `Err(`[`Elapsed`](agnostic_lite::time::Elapsed)`)` on timeout — the async
@@ -249,12 +237,12 @@ impl<R: RuntimeLite> Future for ChangedTimeout<R> {
   }
 }
 
-impl<C, V> Radix<C, V>
-where
-  C: Ord,
-{
+impl<C: Ord, V, A: Allocator> Radix<C, V, A> {
   /// Wake every [`Watch`] armed on `base` whose key — or any key in its subtree —
   /// differs in `self`.
+  ///
+  /// The diff and slot buffers borrow the trie allocator without cloning `A`,
+  /// including when no watches have been armed.
   ///
   /// Call EXACTLY ONCE, and ONLY AFTER `self` has been published as the live version
   /// (e.g. a winning [`ArcSwap`](https://docs.rs/arc-swap) compare-and-swap).
@@ -278,26 +266,28 @@ where
   /// for the commit → publish → notify discipline.
   #[inline]
   pub fn notify_changes_since(&self, base: &Self) {
-    // Collect first (fallible: user comparisons), then fire (infallible). A panic in
-    // the collect walk drops `slots`, firing nothing — so a transition either fires
-    // every changed slot or none of them, never a partial set that strands watchers.
-    let mut slots = Vec::new();
-    let fire_empty = self.inner.collect_changes(&base.inner, &mut slots);
-    for slot in slots {
-      slot.fire();
+    if base.inner.root_is_none() {
+      if !self.inner.root_is_none() {
+        base.empty.fire();
+      }
+      return;
     }
-    if fire_empty {
-      base.empty.fire();
+    if self.inner.root_ptr_eq(&base.inner) {
+      return;
+    }
+    let mut slots = Vec::new_in(self.allocator());
+    self.inner.collect_changes(&base.inner, &mut slots);
+    for slot in &slots {
+      slot.fire();
     }
   }
 
-  /// Publish-then-notify in one call.
+  /// Publishes a version and notifies watchers on success.
   ///
-  /// `swap` attempts to install `self` as the live version and returns `true` iff it
-  /// won (became visible). On a win, fires notifications relative to `base` (via
-  /// [`notify_changes_since`](Radix::notify_changes_since)); on a loss, fires
-  /// nothing. This is the [`watch`](Radix::watch)-safe shape of the commit → publish
-  /// → notify discipline: a tree that lost the race never notifies.
+  /// Collects changed slots from `base` before calling `swap`, so a panic
+  /// during collection leaves publication untouched. `swap` attempts to
+  /// install `self` as the live version. The slots fire only if it returns
+  /// `true` to indicate that publication succeeded.
   ///
   /// ```no_run
   /// # #[cfg(feature = "watch")] {
@@ -320,11 +310,24 @@ where
   /// ```
   #[inline]
   pub fn publish_to(&self, base: &Self, swap: impl FnOnce() -> bool) {
+    if base.inner.root_is_none() {
+      if swap() && !self.inner.root_is_none() {
+        base.empty.fire();
+      }
+      return;
+    }
+    if self.inner.root_ptr_eq(&base.inner) {
+      let _ = swap();
+      return;
+    }
+    let mut slots = Vec::new_in(self.allocator());
+    self.inner.collect_changes(&base.inner, &mut slots);
     if swap() {
-      self.notify_changes_since(base);
+      for slot in &slots {
+        slot.fire();
+      }
     }
   }
-
   /// Returns a [`Watch`] that fires when the value at `key` next changes in a
   /// published version.
   ///
@@ -335,6 +338,9 @@ where
   /// committed tree fires nothing until its
   /// [`notify_changes_since`](Radix::notify_changes_since) runs after it wins
   /// publication. Prefer [`get_watch`](Radix::get_watch) to read and arm on one snapshot.
+  ///
+  /// Arming uses the global allocator for the `event-listener` event. Unwatched
+  /// nodes, the empty-position slot and change collection use only `A`.
   #[inline]
   pub fn watch<K>(&self, key: &K) -> Watch
   where
@@ -345,6 +351,9 @@ where
 
   /// Returns a [`Watch`] that fires when any key under `prefix` next changes in a
   /// published version (the whole subtree, inclusive of an exact match at `prefix`).
+  ///
+  /// Arming uses the global allocator for the `event-listener` event. Unwatched
+  /// nodes, the empty-position slot and change collection use only `A`.
   #[inline]
   pub fn watch_prefix<K>(&self, prefix: &K) -> Watch
   where
@@ -358,6 +367,9 @@ where
   /// published afterward is caught by the `Watch` — or, if it already replaced this
   /// node, the `Watch` is already-resolved. Prefer this over separate `get` + `watch`.
   /// See [`watch`](Radix::watch) for the reload-and-re-arm loop.
+  ///
+  /// Arming uses the global allocator for the `event-listener` event. Unwatched
+  /// nodes, the empty-position slot and change collection use only `A`.
   #[inline]
   pub fn get_watch<K>(&self, key: &K) -> (Option<&V>, Watch)
   where
