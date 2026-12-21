@@ -5,6 +5,7 @@ ignore:
   - tests/*
   - examples/*
   - benches/*
+  - "ci/**"
   - "**/*/tests.rs"
 
 coverage:
