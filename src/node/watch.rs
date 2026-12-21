@@ -189,14 +189,15 @@ where
 /// Iterative (explicit `Vec` stack), so depth is heap-bounded, not call-stack-bounded
 /// — a deep removed chain cannot overflow the stack during notification, matching the
 /// crate's value/range iterators.
-fn collect_subtree<'a, P, C, V, A>(node: &'a Link<P, C, V, A>, out: &mut Vec<&'a WatchSlot, A>)
+fn collect_subtree<'a, P, C, V, A, S>(node: &'a Link<P, C, V, A>, out: &mut Vec<&'a WatchSlot, S>)
 where
   P: NodePtr + 'a,
   V: 'a,
   C: 'a,
-  A: Allocator + Clone + 'a,
+  A: Allocator + 'a,
+  S: Allocator + Copy,
 {
-  let mut stack = collect_in([node], out.allocator().clone());
+  let mut stack = collect_in([node], *out.allocator());
   while let Some(n) = stack.pop() {
     out.push(&n.watch);
     for edge in n.children() {
@@ -235,32 +236,33 @@ where
 /// Iterative (explicit `Work` stack): every position that would recurse instead
 /// pushes a `Work` item, so a deep changed path is heap-bounded and cannot overflow
 /// the call stack during notification.
-pub(crate) fn collect_changed<'a, P, C, V, A>(
+pub(crate) fn collect_changed<'a, P, C, V, A, S>(
   base: &'a Link<P, C, V, A>,
   work: &'a Link<P, C, V, A>,
-  out: &mut Vec<&'a WatchSlot, A>,
+  out: &mut Vec<&'a WatchSlot, S>,
 ) where
   C: Ord + 'a,
   P: NodePtr + 'a,
   V: 'a,
-  A: Allocator + Clone + 'a,
+  A: Allocator + 'a,
+  S: Allocator + Copy,
 {
-  let mut stack = collect_in(
-    [Work::<P, C, V, A>::Pair(base, work)],
-    out.allocator().clone(),
-  );
-  drive::<P, C, V, A>(&mut stack, out);
+  let mut stack = collect_in([Work::<P, C, V, A>::Pair(base, work)], *out.allocator());
+  drive::<P, C, V, A, S>(&mut stack, out);
 }
 
 /// Drains a seeded `Work` stack, collecting every changed base node's slot into
 /// `out`. The single owner of the diff's control flow: each match arm pushes follow-up
 /// `Work` rather than recursing, so the only growth is the heap `stack`.
-fn drive<'a, P, C, V, A>(stack: &mut Vec<Work<'a, P, C, V, A>, A>, out: &mut Vec<&'a WatchSlot, A>)
-where
+fn drive<'a, P, C, V, A, S>(
+  stack: &mut Vec<Work<'a, P, C, V, A>, S>,
+  out: &mut Vec<&'a WatchSlot, S>,
+) where
   C: Ord + 'a,
   P: NodePtr + 'a,
   V: 'a,
   A: Allocator + 'a,
+  S: Allocator,
 {
   while let Some(item) = stack.pop() {
     match item {
@@ -423,24 +425,21 @@ where
   ///
   /// The walk can run before publication. It borrows slots from `base` and
   /// never fires them, so a failed comparison or a lost swap wakes nobody.
-  pub(crate) fn collect_changes<'a>(
+  pub(crate) fn collect_changes<'a, S: Allocator + Copy>(
     &'a self,
     base: &'a Self,
-    out: &mut Vec<&'a WatchSlot, A>,
-  ) -> bool
-  where
-    A: Clone,
-  {
+    out: &mut Vec<&'a WatchSlot, S>,
+  ) -> bool {
     match (base.root.as_ref(), self.root.as_ref()) {
       (None, None) => false,
       (None, Some(_)) => true,
       (Some(b), None) => {
-        collect_subtree::<P, C, V, A>(b, out);
+        collect_subtree::<P, C, V, A, S>(b, out);
         false
       }
       (Some(b), Some(w)) => {
         if !P::ptr_eq::<Node<P, C, V, A>, A>(b, w) {
-          collect_changed::<P, C, V, A>(b, w, out);
+          collect_changed::<P, C, V, A, S>(b, w, out);
         }
         false
       }

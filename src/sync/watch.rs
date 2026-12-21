@@ -237,15 +237,12 @@ impl<R: RuntimeLite> Future for ChangedTimeout<R> {
   }
 }
 
-impl<C, V, A: Allocator + Clone> Radix<C, V, A>
-where
-  C: Ord,
-{
+impl<C: Ord, V, A: Allocator> Radix<C, V, A> {
   /// Wake every [`Watch`] armed on `base` whose key — or any key in its subtree —
   /// differs in `self`.
   ///
-  /// The diff and slot buffers use only the trie allocator, including when
-  /// no watches have been armed.
+  /// The diff and slot buffers borrow the trie allocator without cloning `A`,
+  /// including when no watches have been armed.
   ///
   /// Call EXACTLY ONCE, and ONLY AFTER `self` has been published as the live version
   /// (e.g. a winning [`ArcSwap`](https://docs.rs/arc-swap) compare-and-swap).
@@ -278,7 +275,7 @@ where
     if self.inner.root_ptr_eq(&base.inner) {
       return;
     }
-    let mut slots = Vec::new_in(self.allocator().clone());
+    let mut slots = Vec::new_in(self.allocator());
     self.inner.collect_changes(&base.inner, &mut slots);
     for slot in &slots {
       slot.fire();
@@ -323,20 +320,14 @@ where
       let _ = swap();
       return;
     }
-    let mut slots = Vec::new_in(self.allocator().clone());
-    let fire_empty = self.inner.collect_changes(&base.inner, &mut slots);
+    let mut slots = Vec::new_in(self.allocator());
+    self.inner.collect_changes(&base.inner, &mut slots);
     if swap() {
       for slot in &slots {
         slot.fire();
       }
-      if fire_empty {
-        base.empty.fire();
-      }
     }
   }
-}
-
-impl<C: Ord, V, A: Allocator> Radix<C, V, A> {
   /// Returns a [`Watch`] that fires when the value at `key` next changes in a
   /// published version.
   ///

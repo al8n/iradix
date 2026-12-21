@@ -786,6 +786,8 @@ fn borrowed_reads_do_not_require_clone() {
       drop(tree.watch(b"key"));
       drop(tree.watch_prefix(b"key"));
       drop(tree.get_watch(b"key"));
+      tree.notify_changes_since(tree);
+      tree.publish_to(tree, || false);
     }
   }
 
@@ -902,46 +904,50 @@ mod publication {
   }
 
   #[test]
-  fn publication_prepares_changes_before_swap_and_fires_only_on_success() {
-    for clear in [false, true] {
-      let alloc = PanicCloneAlloc::default();
-      let mut txn = sync::Radix::new_in(alloc.clone()).txn();
-      txn.insert(b"k", 1);
-      let base = txn.commit();
-      let mut txn = base.txn();
-      if clear {
-        txn.clear();
-      } else {
-        txn.insert(b"k", 2);
-      }
-      let next = txn.commit();
-      let mut changed = base.watch(b"k").changed();
-      assert!(poll(&mut changed).is_pending());
+  fn direct_notification_and_publish_borrow_allocator_without_cloning() {
+    for publish in [false, true] {
+      for clear in [false, true] {
+        let alloc = PanicCloneAlloc::default();
+        let mut txn = sync::Radix::new_in(alloc.clone()).txn();
+        txn.insert(b"changed", 1);
+        txn.insert(b"kept", 2);
+        let base = txn.commit();
+        let mut txn = base.txn();
+        if clear {
+          txn.clear();
+        } else {
+          txn.insert(b"changed", 3);
+        }
+        let next = txn.commit();
+        let mut w_changed = base.watch(b"changed").changed();
+        let mut w_kept = base.watch(b"kept").changed();
+        assert!(poll(&mut w_changed).is_pending());
+        assert!(poll(&mut w_kept).is_pending());
 
-      let mut swap_called = false;
-      alloc.fail_clone.store(true, Relaxed);
-      expect_panic(|| {
-        next.publish_to(&base, || {
-          swap_called = true;
-          true
-        });
-      });
-      assert!(!swap_called);
-      assert!(poll(&mut changed).is_pending());
-
-      alloc.fail_clone.store(false, Relaxed);
-      next.publish_to(&base, || false);
-      assert!(poll(&mut changed).is_pending());
-      next.publish_to(&base, || {
-        // No allocator clone may intervene between publication and firing.
         alloc.fail_clone.store(true, Relaxed);
-        swap_called = true;
-        true
-      });
-      assert!(swap_called);
-      assert!(poll(&mut changed).is_ready());
-      drop((changed, next, base));
-      alloc.assert_empty();
+        if publish {
+          next.publish_to(&base, || false);
+          assert!(poll(&mut w_changed).is_pending());
+          assert!(poll(&mut w_kept).is_pending());
+          let mut swap_called = false;
+          next.publish_to(&base, || {
+            swap_called = true;
+            true
+          });
+          assert!(swap_called);
+        } else {
+          // Simulate external publication followed by direct notification.
+          next.notify_changes_since(&base);
+        }
+        assert!(poll(&mut w_changed).is_ready());
+        if clear {
+          assert!(poll(&mut w_kept).is_ready());
+        } else {
+          assert!(poll(&mut w_kept).is_pending());
+        }
+        drop((w_changed, w_kept, next, base));
+        alloc.assert_empty();
+      }
     }
   }
 }
