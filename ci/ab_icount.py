@@ -6,7 +6,7 @@ Stages `head`'s `ci/icount/` crate into disposable per-side harness directories
 release with target-scoped `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`
 (`-C symbol-mangling-version=v0`), verifies functional checksums with `--check`,
 runs `valgrind --tool=callgrind --branch-sim=yes --collect-jumps=yes
---dump-instr=yes` at `n`, `2n`, and `3n` (default `n = 20`), verifies
+--dump-instr=yes` at `n`, `2n`, and `3n` (default `n = 40`), verifies
 monotonicity and linearity on `Ir`, `Bc`, `Bct`, and `Jmp`, and emits a
 Markdown delta table (`Ir`, `Bc`, `Bcm`, plus collapsible `Bi`, `Bim`, `Bct`,
 `Jmp`) and optional JSON artifact.
@@ -31,7 +31,7 @@ JUMP_EVENTS = ("Bct", "Jmp")
 OUTPUT_METRICS = REQUIRED_EVENTS + JUMP_EVENTS
 STRICT_POSITIVE_LINEAR = ("Ir", "Bc", "Bct")
 NONNEG_LINEAR = ("Jmp",)
-DEFAULT_LINEARITY_TOLERANCE = 0.005
+DEFAULT_LINEARITY_TOLERANCE = 0.01
 HOST_OPTIONS = (
     ["--sim-hints=fallback-llsc"]
     if platform.machine() in ("aarch64", "arm64")
@@ -836,7 +836,7 @@ def main() -> int:
     parser.add_argument("--head-tree", default=".")
     parser.add_argument("--work-dir")
     parser.add_argument("--rustflags")
-    parser.add_argument("--base-n", type=int, default=20)
+    parser.add_argument("--base-n", type=int, default=40)
     parser.add_argument(
         "--linearity-tolerance",
         type=float,

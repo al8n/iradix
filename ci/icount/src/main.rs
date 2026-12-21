@@ -14,6 +14,7 @@ const KEY_COUNT: usize = 256;
 const PATHS_PER_MODULE: usize = 16;
 const MODULE_COUNT: usize = KEY_COUNT / PATHS_PER_MODULE;
 const SNAPSHOT_INNER: usize = 32;
+const WARMUP_ITERS: usize = 8;
 const SNAPSHOT_PROBE_KEY: &[u8] = b"/snapshot/insert/probe/key";
 
 /// Deterministic SplitMix64 PRNG matching `benches/comparison.rs`.
@@ -423,9 +424,11 @@ fn main() {
     process::exit(1);
   };
 
-  // Prime allocator caches once outside the counted loop so n, 2n, and 3n
-  // runs observe identical steady-state per-iteration instruction counts.
-  black_box((row.func)(black_box(&ctx)));
+  // Prime allocator caches and bins outside the counted loop so n, 2n, and 3n
+  // runs observe steady-state per-iteration instruction counts.
+  for _ in 0..WARMUP_ITERS {
+    black_box((row.func)(black_box(&ctx)));
+  }
 
   let mut checksum = 0u64;
   for _ in 0..iters {
