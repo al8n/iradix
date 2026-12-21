@@ -6,6 +6,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1]
+
+### Added
+
+- **Single-descent `upsert_with`** on `sync::Txn` and `unsync::Radix` — updates an existing value or inserts a new entry in one trie traversal without double lookup, validating key ordering after user callbacks.
+- **Zero-clone `delete_exact`** on `sync::Txn` and `unsync::Radix` — deletes an exact key without cloning or returning the removed value (enabling zero-clone bulk removal in downstream crates such as `radex`).
+- **Cross-OS benchmark, ABBA A/B, and Callgrind instruction-count CI workflow** (`.github/workflows/benchmark.yml`).
+
+### Changed
+
+- **Lazy tagged `WatchSlot`** (`watch` feature) — avoids eager `Arc` / `Event` allocation on unwatched nodes, reducing memory footprint and node copy overhead on the non-watched path.
+
 ## [0.3.0]
 
 ### Changed
@@ -210,5 +222,9 @@ an unwind leaves the trie and `len` consistent and never drops or loses a return
 value. Panicking `Drop` and allocation failure are out of scope — both abort while
 unwinding, matching the standard library.
 
-[Unreleased]: https://github.com/al8n/iradix/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/al8n/iradix/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/al8n/iradix/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/al8n/iradix/compare/v0.2.2...v0.3.0
+[0.2.2]: https://github.com/al8n/iradix/compare/v0.2.0...v0.2.2
+[0.2.0]: https://github.com/al8n/iradix/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/al8n/iradix/releases/tag/v0.1.0
