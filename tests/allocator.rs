@@ -469,19 +469,45 @@ macro_rules! insert_prefix_chain {
   }};
 }
 
+macro_rules! check_deep_seeks {
+  ($tree:ident, $deepest:ident) => {{
+    let prev = &$deepest[..$deepest.len() - 1];
+    let mut fwd = $tree.seek_lower_bound($deepest.as_slice());
+    assert_eq!(fwd.next().unwrap().0.as_slice(), $deepest.as_slice());
+    assert!(fwd.next().is_none());
+
+    let mut fwd_excl = $tree.range::<[u8], _>((Excluded(prev), Included($deepest.as_slice())));
+    assert_eq!(fwd_excl.next().unwrap().0.as_slice(), $deepest.as_slice());
+    assert!(fwd_excl.next().is_none());
+
+    let mut rev = $tree.seek_reverse_lower_bound($deepest.as_slice());
+    assert_eq!(rev.next().unwrap().0.as_slice(), $deepest.as_slice());
+    assert_eq!(rev.next().unwrap().0.as_slice(), prev);
+    drop(rev);
+
+    let mut rev_excl = $tree.range_rev::<[u8], _>((Included(prev), Excluded($deepest.as_slice())));
+    assert_eq!(rev_excl.next().unwrap().0.as_slice(), prev);
+    assert!(rev_excl.next().is_none());
+  }};
+}
+
 #[test]
 fn large_allocator_prefix_teardown_on_small_stack() {
   fn check(depth: usize) {
+    let deepest = vec![b'a'; depth];
     let alloc = LargeAlloc::default();
     let mut local = unsync::Radix::new_in(alloc.clone());
     insert_prefix_chain!(local, depth, None);
+    check_deep_seeks!(local, deepest);
     local.clear();
     drop(local);
     alloc.assert_empty();
 
     let mut txn = sync::Radix::new_in(alloc.clone()).txn();
     insert_prefix_chain!(txn, depth, None);
-    drop(txn.commit());
+    let shared = txn.commit();
+    check_deep_seeks!(shared, deepest);
+    drop(shared);
     alloc.assert_empty();
   }
 

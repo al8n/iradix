@@ -2406,69 +2406,77 @@ where
 /// greater right siblings.
 fn seed_lower<'a, P, C, V, A>(
   stack: &mut Vec<RangeFrame<'a, P, C, V, A>, A>,
-  node: &'a Node<P, C, V, A>,
-  key: Vec<C, A>,
-  suffix: &[C],
+  mut node: &'a Node<P, C, V, A>,
+  mut key: Vec<C, A>,
+  mut suffix: &[C],
   included: bool,
 ) where
   C: Ord + Clone,
   P: NodePtr,
   A: Allocator + Clone,
 {
-  let Some(first) = suffix.first() else {
-    // `lower` is exactly this node's key. Its descendants all outrank it, so they
-    // are included wholesale; the node's own value is included only when the bound
-    // is inclusive.
-    if included {
-      stack.push(RangeFrame::Node { node, key });
-    } else {
-      for edge in node.children().iter().rev() {
-        let child_key = key_with_label(&key, &edge.label);
-        stack.push(RangeFrame::Node {
-          node: &edge.child,
-          key: child_key,
-        });
+  loop {
+    let Some(first) = suffix.first() else {
+      // `lower` is exactly this node's key. Its descendants all outrank it, so they
+      // are included wholesale; the node's own value is included only when the bound
+      // is inclusive.
+      if included {
+        stack.push(RangeFrame::Node { node, key });
+      } else {
+        for edge in node.children().iter().rev() {
+          let child_key = key_with_label(&key, &edge.label);
+          stack.push(RangeFrame::Node {
+            node: &edge.child,
+            key: child_key,
+          });
+        }
       }
-    }
-    return;
-  };
+      return;
+    };
 
-  // `lower` extends strictly below this node, so the node's own value (a proper
-  // prefix of `lower`) is below the bound and excluded. Children fall into three
-  // groups by their first component relative to `first`. `first` is a stored owned
-  // component (from the materialized bound), so this is a stored-vs-stored search.
-  let idx = node.child_index(first);
-  let gt_start = match idx {
-    Ok(i) => i + 1,
-    Err(i) => i,
-  };
-  // Children whose first component exceeds `first` are wholly above the bound, and
-  // sort after the matching child's subtree — push them first (deepest), reversed
-  // so the smallest of them is popped first.
-  for edge in node.children()[gt_start..].iter().rev() {
-    let child_key = key_with_label(&key, &edge.label);
-    stack.push(RangeFrame::Node {
-      node: &edge.child,
-      key: child_key,
-    });
-  }
-  // Children whose first component is below `first` are wholly below the bound and
-  // excluded. The matching child (if any) is seeded last, so its frames sit on top.
-  if let Ok(i) = idx {
-    let edge = &node.children()[i];
-    let shared = common_len::<C>(&edge.label, suffix);
-    let child_key = key_with_label(&key, &edge.label);
-    if shared == edge.label.len() {
-      // Whole edge matched: continue the descent with the remaining suffix.
-      seed_lower(stack, &edge.child, child_key, &suffix[shared..], included);
-    } else if shared == suffix.len() || suffix[shared] < edge.label[shared] {
-      // The bound ends mid-edge or diverges below it. Include the entire subtree.
+    // `lower` extends strictly below this node, so the node's own value (a proper
+    // prefix of `lower`) is below the bound and excluded. Children fall into three
+    // groups by their first component relative to `first`. `first` is a stored owned
+    // component (from the materialized bound), so this is a stored-vs-stored search.
+    let idx = node.child_index(first);
+    let gt_start = match idx {
+      Ok(i) => i + 1,
+      Err(i) => i,
+    };
+    // Children whose first component exceeds `first` are wholly above the bound, and
+    // sort after the matching child's subtree — push them first (deepest), reversed
+    // so the smallest of them is popped first.
+    for edge in node.children()[gt_start..].iter().rev() {
+      let child_key = key_with_label(&key, &edge.label);
       stack.push(RangeFrame::Node {
         node: &edge.child,
         key: child_key,
       });
     }
+    // Children whose first component is below `first` are wholly below the bound and
+    // excluded. The matching child (if any) is seeded last, so its frames sit on top.
+    let Ok(i) = idx else {
+      return;
+    };
+    let edge = &node.children()[i];
+    let shared = common_len::<C>(&edge.label, suffix);
+    if shared == edge.label.len() {
+      // Whole edge matched: extend `key` in place and continue descending.
+      key.extend_from_slice(&edge.label);
+      node = &edge.child;
+      suffix = &suffix[shared..];
+      continue;
+    }
+    if shared == suffix.len() || suffix[shared] < edge.label[shared] {
+      // The bound ends mid-edge or diverges below it. Include the entire subtree.
+      key.extend_from_slice(&edge.label);
+      stack.push(RangeFrame::Node {
+        node: &edge.child,
+        key,
+      });
+    }
     // Otherwise the edge diverges below `lower`: the whole subtree is excluded.
+    return;
   }
 }
 
@@ -2480,64 +2488,72 @@ fn seed_lower<'a, P, C, V, A>(
 /// above the node's own value.
 fn seed_upper<'a, P, C, V, A>(
   stack: &mut Vec<RangeFrame<'a, P, C, V, A>, A>,
-  node: &'a Node<P, C, V, A>,
-  key: Vec<C, A>,
-  suffix: &[C],
+  mut node: &'a Node<P, C, V, A>,
+  mut key: Vec<C, A>,
+  mut suffix: &[C],
   included: bool,
 ) where
   C: Ord + Clone,
   P: NodePtr,
   A: Allocator + Clone,
 {
-  let Some(first) = suffix.first() else {
-    // `upper` is exactly this node's key. Its descendants all outrank it (exceed
-    // `upper`) and are excluded; the node's own value is included only when the
-    // bound is inclusive.
-    if included && let Some(value) = node.value.as_ref() {
-      stack.push(RangeFrame::Yield { key, value });
-    }
-    return;
-  };
+  loop {
+    let Some(first) = suffix.first() else {
+      // `upper` is exactly this node's key. Its descendants all outrank it (exceed
+      // `upper`) and are excluded; the node's own value is included only when the
+      // bound is inclusive.
+      if included && let Some(value) = node.value.as_ref() {
+        stack.push(RangeFrame::Yield { key, value });
+      }
+      return;
+    };
 
-  // `upper` extends strictly below this node, so the node's own value (a proper
-  // prefix of `upper`) is below the bound and INCLUDED. It is the smallest key in
-  // this local group, so push it first (deepest, yielded last).
-  if let Some(value) = node.value.as_ref() {
-    stack.push(RangeFrame::Yield {
-      key: key.clone(),
-      value,
-    });
-  }
-  let idx = node.child_index(first);
-  let (Ok(lt_end) | Err(lt_end)) = idx;
-  // Children whose first component is below `first` are wholly below the bound and
-  // sort before the matching child's subtree; push them next (ascending, so the
-  // largest lands higher and is popped first).
-  for edge in node.children()[..lt_end].iter() {
-    let child_key = key_with_label(&key, &edge.label);
-    stack.push(RangeFrame::Node {
-      node: &edge.child,
-      key: child_key,
-    });
-  }
-  // The matching child (if any) holds the keys nearest `upper`; seed it last so its
-  // frames sit on top and are popped first. Children whose first component exceeds
-  // `first` are wholly above the bound and excluded.
-  if let Ok(i) = idx {
-    let edge = &node.children()[i];
-    let shared = common_len::<C>(&edge.label, suffix);
-    let child_key = key_with_label(&key, &edge.label);
-    if shared == edge.label.len() {
-      // Whole edge matched: continue the descent with the remaining suffix.
-      seed_upper(stack, &edge.child, child_key, &suffix[shared..], included);
-    } else if shared < suffix.len() && suffix[shared] > edge.label[shared] {
-      // The edge diverges below `upper`: the whole subtree is below it — include it.
+    // `upper` extends strictly below this node, so the node's own value (a proper
+    // prefix of `upper`) is below the bound and INCLUDED. It is the smallest key in
+    // this local group, so push it first (deepest, yielded last).
+    if let Some(value) = node.value.as_ref() {
+      stack.push(RangeFrame::Yield {
+        key: key.clone(),
+        value,
+      });
+    }
+    let idx = node.child_index(first);
+    let (Ok(lt_end) | Err(lt_end)) = idx;
+    // Children whose first component is below `first` are wholly below the bound and
+    // sort before the matching child's subtree; push them next (ascending, so the
+    // largest lands higher and is popped first).
+    for edge in node.children()[..lt_end].iter() {
+      let child_key = key_with_label(&key, &edge.label);
       stack.push(RangeFrame::Node {
         node: &edge.child,
         key: child_key,
       });
     }
+    // The matching child (if any) holds the keys nearest `upper`; seed it last so its
+    // frames sit on top and are popped first. Children whose first component exceeds
+    // `first` are wholly above the bound and excluded.
+    let Ok(i) = idx else {
+      return;
+    };
+    let edge = &node.children()[i];
+    let shared = common_len::<C>(&edge.label, suffix);
+    if shared == edge.label.len() {
+      // Whole edge matched: extend `key` in place and continue descending.
+      key.extend_from_slice(&edge.label);
+      node = &edge.child;
+      suffix = &suffix[shared..];
+      continue;
+    }
+    if shared < suffix.len() && suffix[shared] > edge.label[shared] {
+      // The edge diverges below `upper`: the whole subtree is below it — include it.
+      key.extend_from_slice(&edge.label);
+      stack.push(RangeFrame::Node {
+        node: &edge.child,
+        key,
+      });
+    }
     // Otherwise the edge diverges above `upper`: the whole subtree is excluded.
+    return;
   }
 }
 
