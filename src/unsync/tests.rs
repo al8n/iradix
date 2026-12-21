@@ -1,5 +1,5 @@
 use super::*;
-use archery::SharedPointer;
+use crate::node::NodeRc;
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
@@ -8,20 +8,6 @@ type Trie = Radix<u8, u32>;
 fn bytes(s: &[u8]) -> Vec<u8> {
   s.to_vec()
 }
-
-// ----- !Send contract -----------------------------------------------------
-
-#[test]
-fn unsync_radix_is_not_send() {
-  // `unsync::Radix` uses `Rc` internally, so it must be `!Send` / `!Sync`. There
-  // is nothing to assert positively without a negative-trait dependency; the
-  // contract is that the type is single-thread-confined (enforced by `Rc`). The
-  // `Send + Sync` face lives in `crate::sync`.
-  fn _confined<T>() {}
-  _confined::<Trie>();
-}
-
-// ----- unit tests: basic round-trip ---------------------------------------
 
 #[test]
 fn new_is_empty() {
@@ -359,7 +345,7 @@ fn clone_is_snapshot_isolated() {
 #[test]
 fn unchanged_subtree_is_shared() {
   // Insert two disjoint subtrees, snapshot, then mutate only one. The untouched
-  // subtree must remain physically shared (same SharedPointer) with the snapshot.
+  // subtree must remain physically shared (same child pointer) with the snapshot.
   let mut t: Trie = Radix::new();
   t.insert(&bytes(b"a/x"), 1);
   t.insert(&bytes(b"b/y"), 2);
@@ -369,13 +355,13 @@ fn unchanged_subtree_is_shared() {
   let snap_b = snap.edge_child(&b'b').expect("b edge");
   let t_b = t.edge_child(&b'b').expect("b edge");
   assert!(
-    SharedPointer::ptr_eq(&snap_b, &t_b),
+    NodeRc::ptr_eq(&snap_b, &t_b),
     "the untouched b subtree must be shared"
   );
   // the mutated "a" subtree must have diverged
   let snap_a = snap.edge_child(&b'a').expect("a edge");
   let t_a = t.edge_child(&b'a').expect("a edge");
-  assert!(!SharedPointer::ptr_eq(&snap_a, &t_a));
+  assert!(!NodeRc::ptr_eq(&snap_a, &t_a));
 }
 
 #[test]
@@ -395,7 +381,7 @@ fn noop_remove_preserves_sharing() {
     let s = snap.edge_child(&first).expect("edge");
     let l = t.edge_child(&first).expect("edge");
     assert!(
-      SharedPointer::ptr_eq(&s, &l),
+      NodeRc::ptr_eq(&s, &l),
       "no-op remove must not break sharing"
     );
   }
@@ -414,10 +400,7 @@ fn noop_drain_preserves_sharing() {
   for first in *b"ab" {
     let s = snap.edge_child(&first).expect("edge");
     let l = t.edge_child(&first).expect("edge");
-    assert!(
-      SharedPointer::ptr_eq(&s, &l),
-      "no-op drain must not break sharing"
-    );
+    assert!(NodeRc::ptr_eq(&s, &l), "no-op drain must not break sharing");
   }
 }
 
@@ -606,18 +589,6 @@ proptest! {
     prop_assert_eq!(before, after);
   }
 }
-
-// ----- panic-safety: a Clone that panics must not corrupt the trie ---------
-//
-// Every mutation builds its new pieces (cloning `C` labels / `V` values)
-// BEFORE detaching existing structure, so an unwind out of a user `Clone` leaves
-// the trie structurally valid (every pre-existing key still resolves) and `len`
-// accurate. These tests arm a `Clone` to panic on a chosen invocation, run the
-// mutation under `catch_unwind`, and assert both invariants afterward.
-//
-// Panicking `Drop` is out of scope for the guarantee (see the crate docs): a
-// destructor that panics while unwinding aborts, so there is no safe `DropBomb`
-// regression to add — these fuses target `Clone` / `Ord`, not `Drop`.
 
 use core::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1206,7 +1177,7 @@ fn delete_prefix_noop_preserves_sharing() {
     let s = snap.edge_child(&first).expect("edge");
     let l = t.edge_child(&first).expect("edge");
     assert!(
-      SharedPointer::ptr_eq(&s, &l),
+      NodeRc::ptr_eq(&s, &l),
       "a no-op delete_prefix must not break sharing"
     );
   }
@@ -1986,7 +1957,7 @@ fn delete_exact_empty_missing_root_and_zero_clones_on_shared() {
   assert!(!t.delete_exact(b"".as_slice()));
   assert!(!t.delete_exact(b"z".as_slice()));
   assert!(!t.delete_exact(b"ax".as_slice()));
-  assert!(SharedPointer::ptr_eq(
+  assert!(NodeRc::ptr_eq(
     &snap.edge_child(&b'a').unwrap(),
     &t.edge_child(&b'a').unwrap()
   ));
@@ -2005,7 +1976,7 @@ fn delete_exact_empty_missing_root_and_zero_clones_on_shared() {
   // Deleting an already-valueless split node returns false and keeps sharing.
   let snap2 = t.clone();
   assert!(!t.delete_exact(b"a".as_slice()));
-  assert!(SharedPointer::ptr_eq(
+  assert!(NodeRc::ptr_eq(
     &snap2.edge_child(&b'a').unwrap(),
     &t.edge_child(&b'a').unwrap()
   ));

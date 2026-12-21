@@ -202,3 +202,35 @@ fn path_walk_yields_borrowed_components_and_compare_bridges_osstr() {
   );
   assert_eq!(<Path as RadixKey>::compare(&a, b_component), Ordering::Less);
 }
+
+#[test]
+fn allocator_backed_sequences_are_keys() {
+  use core::{
+    alloc::{AllocError, Layout},
+    ptr::NonNull,
+  };
+  use std::alloc::System;
+
+  struct Local;
+
+  // SAFETY: Local forwards all allocation requests to System unchanged.
+  unsafe impl Allocator for Local {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+      System.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+      // SAFETY: The caller returns the original System block and layout.
+      unsafe { System.deallocate(ptr, layout) }
+    }
+  }
+
+  let mut key = Vec::new_in(Local);
+  key.extend_from_slice(b"key");
+  let boxed: Box<[u8], Local> = Box::new_in(*b"key", Local);
+  assert_eq!(collect(&key), b"key");
+  assert_eq!(collect(&boxed), b"key");
+  let mut trie = crate::unsync::Radix::new();
+  trie.insert(&key, 42);
+  assert_eq!(trie.get(&boxed), Some(&42));
+}
