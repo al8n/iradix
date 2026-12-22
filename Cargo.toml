@@ -58,6 +58,10 @@ rpath = false
 name = "comparison"
 harness = false
 
+[[bench]]
+name = "icount"
+harness = false
+
 [[example]]
 name = "watch"
 required-features = ["watch", "std"]

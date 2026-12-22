@@ -1,0 +1,721 @@
+//! Deterministic instruction-count and zero-noise allocation benchmark driver for `iradix`.
+//!
+//! Exercises core `iradix::unsync::Radix<u8, u64>` operations (`insert`, `get_hit`, `get_miss`,
+//! `remove`, `prefix_walk`, `prefix_descendants`, and `snapshot_insert`) over deterministic
+//! `random` and `paths` keysets for `ci/bench/icount_run.py` under Valgrind Callgrind (two-point
+//! `k1`/`k2` iteration differencing) and for exact zero-noise allocation counting.
+
+#[cfg(not(miri))]
+mod driver {
+  use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    collections::BTreeSet,
+    env,
+    hint::black_box,
+    process,
+    sync::atomic::{AtomicBool, Ordering},
+  };
+
+  use iradix::unsync::Radix;
+
+  const KEY_COUNT: usize = 256;
+  const PATHS_PER_MODULE: usize = 16;
+  const MODULE_COUNT: usize = KEY_COUNT / PATHS_PER_MODULE;
+  const SNAPSHOT_INNER: usize = 32;
+  const WARMUP_ITERS: usize = 8;
+  const SNAPSHOT_PROBE_KEY: &[u8] = b"/snapshot/insert/probe/key";
+
+  /// Disables thread-local bookkeeping outside `--alloc` measurement windows so Callgrind runs pay
+  /// only a single relaxed atomic load on allocations and never touch TLS.
+  static COUNTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+  thread_local! {
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+    static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+    static PEAK_BYTES: Cell<usize> = const { Cell::new(0) };
+  }
+
+  struct CountingAllocator;
+
+  // SAFETY: Every method forwards directly to `std::alloc::System` with identical arguments,
+  // upholding `GlobalAlloc`'s contract exactly as `System` does. Bookkeeping runs only while
+  // `COUNTING_ACTIVE` is true and accesses `const`-initialized `Cell` thread-locals via `try_with`,
+  // never allocating or re-entering the global allocator.
+  unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+      // SAFETY: Caller upholds `GlobalAlloc::alloc`'s contract, forwarded verbatim to `System`.
+      let ptr = unsafe { System.alloc(layout) };
+      if !ptr.is_null() && COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_alloc(layout.size());
+      }
+      ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+      // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s contract, forwarded verbatim to
+      // `System`.
+      let ptr = unsafe { System.alloc_zeroed(layout) };
+      if !ptr.is_null() && COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_alloc(layout.size());
+      }
+      ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+      // SAFETY: Caller upholds `GlobalAlloc::realloc`'s contract (`ptr` originated from `System`
+      // with `layout`), forwarded verbatim to `System`.
+      let out = unsafe { System.realloc(ptr, layout, new_size) };
+      if !out.is_null() && COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_realloc(layout.size(), new_size);
+      }
+      out
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+      if COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_dealloc(layout.size());
+      }
+      // SAFETY: Caller upholds `GlobalAlloc::dealloc`'s contract (`ptr` originated from `System`
+      // with `layout`), forwarded verbatim to `System`.
+      unsafe { System.dealloc(ptr, layout) }
+    }
+  }
+
+  #[global_allocator]
+  static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+  fn record_alloc(size: usize) {
+    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+    let _ = ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(size)));
+    let _ = LIVE_BYTES.try_with(|live| {
+      let now = live.get().saturating_add(size);
+      live.set(now);
+      let _ = PEAK_BYTES.try_with(|peak| {
+        if now > peak.get() {
+          peak.set(now);
+        }
+      });
+    });
+  }
+
+  fn record_realloc(old_size: usize, new_size: usize) {
+    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+    let _ = ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(new_size)));
+    let _ = LIVE_BYTES.try_with(|live| {
+      let now = if new_size >= old_size {
+        live.get().saturating_add(new_size - old_size)
+      } else {
+        live.get().saturating_sub(old_size - new_size)
+      };
+      live.set(now);
+      let _ = PEAK_BYTES.try_with(|peak| {
+        if now > peak.get() {
+          peak.set(now);
+        }
+      });
+    });
+  }
+
+  fn record_dealloc(size: usize) {
+    let _ = LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(size)));
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct AllocStats {
+    alloc_count: usize,
+    alloc_bytes: usize,
+    peak_bytes: usize,
+  }
+
+  struct CountingGuard;
+
+  impl Drop for CountingGuard {
+    fn drop(&mut self) {
+      COUNTING_ACTIVE.store(false, Ordering::Relaxed);
+    }
+  }
+
+  fn measure_alloc(body: impl FnOnce() -> u64) -> (u64, AllocStats) {
+    ALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    LIVE_BYTES.with(|l| l.set(0));
+    PEAK_BYTES.with(|p| p.set(0));
+
+    COUNTING_ACTIVE.store(true, Ordering::Relaxed);
+    let guard = CountingGuard;
+    let checksum = black_box(body());
+    drop(guard);
+
+    let stats = AllocStats {
+      alloc_count: ALLOC_COUNT.with(Cell::get),
+      alloc_bytes: ALLOC_BYTES.with(Cell::get),
+      peak_bytes: PEAK_BYTES.with(Cell::get),
+    };
+    (checksum, stats)
+  }
+
+  /// Deterministic SplitMix64 PRNG matching `benches/comparison.rs`.
+  struct SplitMix64 {
+    state: u64,
+  }
+
+  impl SplitMix64 {
+    #[inline]
+    const fn new(seed: u64) -> Self {
+      Self { state: seed }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+      self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = self.state;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    }
+  }
+
+  fn random_keys(n: usize) -> Vec<Vec<u8>> {
+    let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0);
+    let mut keys = Vec::with_capacity(n);
+    let mut seen = BTreeSet::new();
+    while keys.len() < n {
+      let mut key = Vec::with_capacity(16);
+      key.extend_from_slice(&rng.next_u64().to_le_bytes());
+      key.extend_from_slice(&rng.next_u64().to_le_bytes());
+      if seen.insert(key.clone()) {
+        keys.push(key);
+      }
+    }
+    keys
+  }
+
+  fn path_keys(n: usize) -> Vec<Vec<u8>> {
+    (0..n)
+      .map(|i| {
+        format!(
+          "/usr/local/share/app/module_{}/file_{}.rs",
+          i / PATHS_PER_MODULE,
+          i
+        )
+        .into_bytes()
+      })
+      .collect()
+  }
+
+  fn path_prefixes() -> Vec<Vec<u8>> {
+    (0..MODULE_COUNT)
+      .map(|m| format!("/usr/local/share/app/module_{m}/").into_bytes())
+      .collect()
+  }
+
+  fn miss_random_keys(n: usize) -> Vec<Vec<u8>> {
+    let mut rng = SplitMix64::new(0xDEAD_BEEF_CAFE_F00D);
+    (0..n)
+      .map(|_| {
+        let mut key = Vec::with_capacity(17);
+        key.push(0xFF);
+        key.extend_from_slice(&rng.next_u64().to_le_bytes());
+        key.extend_from_slice(&rng.next_u64().to_le_bytes());
+        key
+      })
+      .collect()
+  }
+
+  fn miss_path_keys(n: usize) -> Vec<Vec<u8>> {
+    (0..n)
+      .map(|i| {
+        format!(
+          "/usr/local/share/app/module_{}/file_{}_miss.rs",
+          i / PATHS_PER_MODULE,
+          i + n
+        )
+        .into_bytes()
+      })
+      .collect()
+  }
+
+  fn build_radix(keys: &[Vec<u8>]) -> Radix<u8, u64> {
+    let mut map = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(k.as_slice(), i as u64);
+    }
+    map
+  }
+
+  struct Context {
+    random_keys: Vec<Vec<u8>>,
+    random_misses: Vec<Vec<u8>>,
+    random_map: Radix<u8, u64>,
+    path_keys: Vec<Vec<u8>>,
+    path_misses: Vec<Vec<u8>>,
+    path_prefixes: Vec<Vec<u8>>,
+    path_map: Radix<u8, u64>,
+  }
+
+  impl Context {
+    fn new() -> Self {
+      let random_keys = random_keys(KEY_COUNT);
+      let random_misses = miss_random_keys(KEY_COUNT);
+      let random_map = build_radix(&random_keys);
+
+      let path_keys = path_keys(KEY_COUNT);
+      let path_misses = miss_path_keys(KEY_COUNT);
+      let path_prefixes = path_prefixes();
+      let path_map = build_radix(&path_keys);
+
+      Self {
+        random_keys,
+        random_misses,
+        random_map,
+        path_keys,
+        path_misses,
+        path_prefixes,
+        path_map,
+      }
+    }
+  }
+
+  #[inline(never)]
+  fn row_insert_random(ctx: &Context) -> u64 {
+    let map = build_radix(black_box(ctx.random_keys.as_slice()));
+    let len = map.len() as u64;
+    black_box(map);
+    len
+  }
+
+  #[inline(never)]
+  fn row_insert_paths(ctx: &Context) -> u64 {
+    let map = build_radix(black_box(ctx.path_keys.as_slice()));
+    let len = map.len() as u64;
+    black_box(map);
+    len
+  }
+
+  #[inline(never)]
+  fn row_get_hit_random(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.random_keys.as_slice()) {
+      sum = sum.wrapping_add(*black_box(ctx.random_map.get(k.as_slice())).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_get_hit_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.path_keys.as_slice()) {
+      sum = sum.wrapping_add(*black_box(ctx.path_map.get(k.as_slice())).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_get_miss_random(ctx: &Context) -> u64 {
+    let mut hits = 0u64;
+    for k in black_box(ctx.random_misses.as_slice()) {
+      if black_box(ctx.random_map.get(k.as_slice())).is_some() {
+        hits += 1;
+      }
+    }
+    black_box(hits)
+  }
+
+  #[inline(never)]
+  fn row_get_miss_paths(ctx: &Context) -> u64 {
+    let mut hits = 0u64;
+    for k in black_box(ctx.path_misses.as_slice()) {
+      if black_box(ctx.path_map.get(k.as_slice())).is_some() {
+        hits += 1;
+      }
+    }
+    black_box(hits)
+  }
+
+  #[inline(never)]
+  fn row_remove_random(ctx: &Context) -> u64 {
+    let mut map = black_box(&ctx.random_map).clone();
+    let mut sum = 0u64;
+    for k in black_box(ctx.random_keys.as_slice()) {
+      sum = sum.wrapping_add(black_box(map.remove(k.as_slice())).unwrap());
+    }
+    black_box(map);
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_remove_paths(ctx: &Context) -> u64 {
+    let mut map = black_box(&ctx.path_map).clone();
+    let mut sum = 0u64;
+    for k in black_box(ctx.path_keys.as_slice()) {
+      sum = sum.wrapping_add(black_box(map.remove(k.as_slice())).unwrap());
+    }
+    black_box(map);
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_prefix_walk_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.path_prefixes.as_slice()) {
+      for (k, v) in ctx.path_map.walk_prefix(prefix.as_slice()) {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_prefix_descendants_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.path_prefixes.as_slice()) {
+      for v in ctx.path_map.descendants_inclusive(prefix.as_slice()) {
+        sum = sum.wrapping_add(*black_box(v));
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_snapshot_insert_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for _ in 0..SNAPSHOT_INNER {
+      let mut snap = black_box(&ctx.path_map).clone();
+      let _ = black_box(snap.insert(black_box(SNAPSHOT_PROBE_KEY), black_box(42u64)));
+      sum = sum.wrapping_add(snap.len() as u64);
+      black_box(snap);
+    }
+    black_box(sum)
+  }
+
+  struct Case {
+    name: &'static str,
+    expect_zero_alloc: bool,
+    func: fn(&Context) -> u64,
+  }
+
+  const CASES: &[Case] = &[
+    Case {
+      name: "insert/random",
+      expect_zero_alloc: false,
+      func: row_insert_random,
+    },
+    Case {
+      name: "insert/paths",
+      expect_zero_alloc: false,
+      func: row_insert_paths,
+    },
+    Case {
+      name: "get_hit/random",
+      expect_zero_alloc: true,
+      func: row_get_hit_random,
+    },
+    Case {
+      name: "get_hit/paths",
+      expect_zero_alloc: true,
+      func: row_get_hit_paths,
+    },
+    Case {
+      name: "get_miss/random",
+      expect_zero_alloc: true,
+      func: row_get_miss_random,
+    },
+    Case {
+      name: "get_miss/paths",
+      expect_zero_alloc: true,
+      func: row_get_miss_paths,
+    },
+    Case {
+      name: "remove/random",
+      expect_zero_alloc: false,
+      func: row_remove_random,
+    },
+    Case {
+      name: "remove/paths",
+      expect_zero_alloc: false,
+      func: row_remove_paths,
+    },
+    Case {
+      name: "prefix_walk/paths",
+      expect_zero_alloc: false,
+      func: row_prefix_walk_paths,
+    },
+    Case {
+      name: "prefix_descendants/paths",
+      expect_zero_alloc: false,
+      func: row_prefix_descendants_paths,
+    },
+    Case {
+      name: "snapshot_insert/paths",
+      expect_zero_alloc: false,
+      func: row_snapshot_insert_paths,
+    },
+  ];
+
+  fn find_case(name: &str) -> &'static Case {
+    CASES.iter().find(|c| c.name == name).unwrap_or_else(|| {
+      eprintln!("unknown icount case: `{name}`");
+      process::exit(2);
+    })
+  }
+
+  fn expected_checksum(ctx: &Context, name: &str) -> u64 {
+    let value_sum = ((KEY_COUNT - 1) * KEY_COUNT / 2) as u64;
+    let path_len_sum: u64 = ctx.path_keys.iter().map(|k| k.len() as u64).sum();
+    match name {
+      "insert/random" | "insert/paths" => KEY_COUNT as u64,
+      "get_hit/random" | "get_hit/paths" | "remove/random" | "remove/paths" => value_sum,
+      "get_miss/random" | "get_miss/paths" => 0,
+      "prefix_walk/paths" => value_sum.wrapping_add(path_len_sum),
+      "prefix_descendants/paths" => value_sum,
+      "snapshot_insert/paths" => (SNAPSHOT_INNER * (KEY_COUNT + 1)) as u64,
+      other => panic!("missing expected checksum for case `{other}`"),
+    }
+  }
+
+  fn check_cases(ctx: &Context) {
+    for case in CASES {
+      let got = (case.func)(ctx);
+      let want = expected_checksum(ctx, case.name);
+      if got != want {
+        eprintln!(
+          "icount check failed for `{}`: got {got}, expected {want}",
+          case.name
+        );
+        process::exit(1);
+      }
+    }
+    println!("icount check ok ({} cases)", CASES.len());
+  }
+
+  fn check_alloc_cases(ctx: &Context) {
+    // Prime thread-local storage once before opening any measurement window.
+    let _ = measure_alloc(|| 0);
+    let mut observed_alloc = false;
+
+    for case in CASES {
+      for _ in 0..WARMUP_ITERS {
+        black_box((case.func)(black_box(ctx)));
+      }
+      let want = expected_checksum(ctx, case.name);
+      let (sum1, stats1) = measure_alloc(|| (case.func)(black_box(ctx)));
+      let (sum2, stats2) = measure_alloc(|| (case.func)(black_box(ctx)));
+      if sum1 != want || sum2 != want {
+        eprintln!(
+          "icount alloc check failed for `{}`: checksum ({sum1}, {sum2}) != {want}",
+          case.name
+        );
+        process::exit(1);
+      }
+      if stats1 != stats2 {
+        eprintln!(
+          "icount alloc check failed for `{}`: non-deterministic allocations ({stats1:?} vs {stats2:?})",
+          case.name
+        );
+        process::exit(1);
+      }
+      if stats1.peak_bytes > stats1.alloc_bytes {
+        eprintln!(
+          "icount alloc check failed for `{}`: peak_bytes ({}) > alloc_bytes ({})",
+          case.name, stats1.peak_bytes, stats1.alloc_bytes
+        );
+        process::exit(1);
+      }
+      if case.expect_zero_alloc
+        && (stats1.alloc_count != 0 || stats1.alloc_bytes != 0 || stats1.peak_bytes != 0)
+      {
+        eprintln!(
+          "icount alloc check failed for `{}`: expected 0 allocations, got {stats1:?}",
+          case.name
+        );
+        process::exit(1);
+      }
+      if stats1.alloc_count > 0 {
+        observed_alloc = true;
+      }
+    }
+    if !observed_alloc {
+      eprintln!("icount alloc check failed: no benchmark case recorded any heap allocation");
+      process::exit(1);
+    }
+    println!("icount alloc check ok ({} cases)", CASES.len());
+  }
+
+  fn emit_alloc_json(ctx: &Context, selected: Option<&str>) {
+    let _ = measure_alloc(|| 0);
+
+    let targets: Vec<&'static Case> = match selected {
+      Some(name) => vec![find_case(name)],
+      None => CASES.iter().collect(),
+    };
+
+    println!("{{");
+    println!("  \"cases\": {{");
+    for (idx, case) in targets.iter().enumerate() {
+      for _ in 0..WARMUP_ITERS {
+        black_box((case.func)(black_box(ctx)));
+      }
+      let (_, stats) = measure_alloc(|| (case.func)(black_box(ctx)));
+      let comma = if idx + 1 < targets.len() { "," } else { "" };
+      println!(
+        "    \"{}\": {{\"alloc_count\": {}, \"alloc_bytes\": {}, \"peak_bytes\": {}}}{comma}",
+        case.name, stats.alloc_count, stats.alloc_bytes, stats.peak_bytes
+      );
+    }
+    println!("  }}");
+    println!("}}");
+  }
+
+  fn run_counted(ctx: &Context, name: &str, iters: usize) {
+    let case = find_case(name);
+    for _ in 0..WARMUP_ITERS {
+      black_box((case.func)(black_box(ctx)));
+    }
+    let mut checksum = 0u64;
+    for _ in 0..iters {
+      checksum = checksum.wrapping_add(black_box((case.func)(black_box(ctx))));
+    }
+    black_box(checksum);
+    // Fixed-width formatting keeps stdout length identical across k1 and k2 runs.
+    println!("{name} {iters:08} {checksum:016x}");
+  }
+
+  fn usage() -> ! {
+    eprintln!(
+      "usage: icount --list | --check | --alloc [--check | <case>] | <case> <iters> | --only <case> --iterations <iters>"
+    );
+    process::exit(2);
+  }
+
+  pub(super) fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+      let ctx = Context::new();
+      check_cases(&ctx);
+      return;
+    }
+
+    let mut list = false;
+    let mut check = false;
+    let mut alloc = false;
+    let mut only: Option<String> = None;
+    let mut iterations: Option<usize> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut idx = 0;
+    while idx < args.len() {
+      match args[idx].as_str() {
+        "--list" => {
+          list = true;
+          idx += 1;
+        }
+        "--check" | "--test" => {
+          check = true;
+          idx += 1;
+        }
+        "--alloc" => {
+          alloc = true;
+          idx += 1;
+        }
+        "--only" => {
+          idx += 1;
+          if idx >= args.len() {
+            usage();
+          }
+          only = Some(args[idx].clone());
+          idx += 1;
+        }
+        "--iterations" => {
+          idx += 1;
+          if idx >= args.len() {
+            usage();
+          }
+          iterations = Some(args[idx].parse::<usize>().unwrap_or_else(|_| usage()));
+          idx += 1;
+        }
+        "--bench" => {
+          idx += 1;
+        }
+        flag if flag.starts_with('-') => usage(),
+        value => {
+          positional.push(value.to_owned());
+          idx += 1;
+        }
+      }
+    }
+
+    if list {
+      if check || alloc || only.is_some() || iterations.is_some() || !positional.is_empty() {
+        usage();
+      }
+      for case in CASES {
+        println!("{}", case.name);
+      }
+      return;
+    }
+
+    let ctx = Context::new();
+
+    if alloc {
+      if iterations.is_some() {
+        usage();
+      }
+      if check {
+        if only.is_some() || !positional.is_empty() {
+          usage();
+        }
+        check_alloc_cases(&ctx);
+        return;
+      }
+      let selected = match (only.as_deref(), positional.as_slice()) {
+        (Some(name), []) => Some(name),
+        (None, [name]) => Some(name.as_str()),
+        (None, []) => None,
+        _ => usage(),
+      };
+      emit_alloc_json(&ctx, selected);
+      return;
+    }
+
+    if check {
+      if only.is_some() || iterations.is_some() || !positional.is_empty() {
+        usage();
+      }
+      check_cases(&ctx);
+      return;
+    }
+
+    if only.is_none() && iterations.is_none() && positional.is_empty() {
+      check_cases(&ctx);
+      return;
+    }
+
+    let (case_name, iters) = match (only, iterations, positional.as_slice()) {
+      (Some(name), Some(n), []) => (name, n),
+      (None, None, [name, n_str]) => {
+        let n = n_str.parse::<usize>().unwrap_or_else(|_| usage());
+        (name.clone(), n)
+      }
+      _ => usage(),
+    };
+
+    if iters == 0 {
+      eprintln!("iterations must be positive");
+      process::exit(2);
+    }
+
+    run_counted(&ctx, &case_name, iters);
+  }
+}
+
+#[cfg(not(miri))]
+fn main() {
+  driver::main();
+}
+
+#[cfg(miri)]
+fn main() {}
