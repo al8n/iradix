@@ -1093,8 +1093,9 @@ impl<V, A: Allocator> FusedIterator for Ancestors<'_, V, A> {}
 /// Iterator over references to the values of `key`'s descendants — strict, or
 /// node-inclusive.
 ///
-/// Created by [`Radix::descendants`] (strict) and
-/// [`Radix::descendants_inclusive`] (node-inclusive).
+/// Created by [`Radix::descendants`] and [`Txn::descendants`] (strict), and
+/// [`Radix::descendants_inclusive`] and [`Txn::descendants_inclusive`]
+/// (node-inclusive).
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Descendants<'a, C, V, A: Allocator = Global> {
   inner: ValueIter<'a, ArcKind, C, V, A>,
@@ -1254,7 +1255,8 @@ impl<C, V, A: Allocator> FusedIterator for RevDescendants<'_, C, V, A> {}
 ///
 /// Each item's key is reconstructed as a `Vec` of its components. Created by
 /// [`Radix::iter`], [`Radix::range`], [`Radix::seek_lower_bound`],
-/// [`Radix::walk_prefix`], and [`Radix::walk_prefix_strict`].
+/// [`Radix::walk_prefix`], [`Radix::walk_prefix_strict`], [`Txn::walk_prefix`],
+/// and [`Txn::walk_prefix_strict`].
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Range<'a, C, V, A: Allocator = Global> {
   inner: RangeIter<'a, ArcKind, C, V, A>,
@@ -1461,8 +1463,8 @@ type PathEntry<'a, C, V, A> = (Vec<C, A>, &'a V);
 /// Iterator over `(key, value)` entries along a root-to-`key` path — the stored keys
 /// that are prefixes of the query key.
 ///
-/// Created by [`Radix::walk_path`] (ascending) and [`Radix::walk_path_rev`]
-/// (descending).
+/// Created by [`Radix::walk_path`] and [`Txn::walk_path`] (ascending), and
+/// [`Radix::walk_path_rev`] (descending).
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct PathEntries<'a, C, V, A: Allocator = Global> {
   inner: <Vec<PathEntry<'a, C, V, A>, A> as IntoIterator>::IntoIter,

@@ -788,12 +788,10 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.prefix_node::<K, _>(key) {
-      Some(node) => {
-        ValueIter::from_stack(collect_in([node], self.allocator().clone()), max_remaining)
-      }
-      None => ValueIter::empty(self.allocator().clone()),
-    }
+    let Some(node) = self.prefix_node::<K, _>(key) else {
+      return ValueIter::empty(self.allocator().clone());
+    };
+    ValueIter::from_stack(collect_in([node], self.allocator().clone()), max_remaining)
   }
 
   /// Descends to the subtree root covering entries with `key` as a prefix.
@@ -855,26 +853,24 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    let Some(PrefixAnchor {
-      node,
-      key: acc,
-      include_self,
-    }) = self.prefix_anchor::<K, _>(key, inclusive)
-    else {
+    let Some(anchor) = self.prefix_anchor::<K, _>(key, inclusive) else {
       return RangeIter::empty(self.allocator().clone());
     };
-    let front = if include_self {
+    let front = if anchor.include_self {
       collect_in(
-        [RangeFrame::Node { node, key: acc }],
+        [RangeFrame::Node {
+          node: anchor.node,
+          key: anchor.key,
+        }],
         self.allocator().clone(),
       )
     } else {
       // `RangeIter` pops from the top, so push children largest-first for ascending output.
-      let mut stack = Vec::with_capacity_in(node.children().len(), self.allocator().clone());
-      for edge in node.children().iter().rev() {
+      let mut stack = Vec::with_capacity_in(anchor.node.children().len(), self.allocator().clone());
+      for edge in anchor.node.children().iter().rev() {
         stack.push(RangeFrame::Node {
           node: &edge.child,
-          key: key_with_label(&acc, &edge.label),
+          key: key_with_label(&anchor.key, &edge.label),
         });
       }
       stack
@@ -901,26 +897,24 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    let Some(PrefixAnchor {
-      node,
-      key: acc,
-      include_self,
-    }) = self.prefix_anchor::<K, _>(key, inclusive)
-    else {
+    let Some(anchor) = self.prefix_anchor::<K, _>(key, inclusive) else {
       return RevRangeIter::empty(self.allocator().clone());
     };
-    let stack = if include_self {
+    let stack = if anchor.include_self {
       collect_in(
-        [RangeFrame::Node { node, key: acc }],
+        [RangeFrame::Node {
+          node: anchor.node,
+          key: anchor.key,
+        }],
         self.allocator().clone(),
       )
     } else {
       // `RevRangeIter` pops from the top, so push children smallest-first for descending output.
-      let mut stack = Vec::with_capacity_in(node.children().len(), self.allocator().clone());
-      for edge in node.children().iter() {
+      let mut stack = Vec::with_capacity_in(anchor.node.children().len(), self.allocator().clone());
+      for edge in anchor.node.children().iter() {
         stack.push(RangeFrame::Node {
           node: &edge.child,
-          key: key_with_label(&acc, &edge.label),
+          key: key_with_label(&anchor.key, &edge.label),
         });
       }
       stack
@@ -2831,9 +2825,7 @@ where
             self.stack.push(RevFrame::Node(&edge.child));
           }
         }
-        RevFrame::Value(v) => {
-          accum = f(accum, v);
-        }
+        RevFrame::Value(v) => accum = f(accum, v),
       }
     }
     accum
@@ -3386,9 +3378,7 @@ where
               });
             }
           }
-          RangeFrame::Yield { key, value } => {
-            accum = f(accum, (key, value));
-          }
+          RangeFrame::Yield { key, value } => accum = f(accum, (key, value)),
         }
       }
       if self.front.is_empty() {

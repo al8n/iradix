@@ -724,7 +724,8 @@ impl<V, A: Allocator> ExactSizeIterator for Ancestors<'_, V, A> {
 
 impl<V, A: Allocator> FusedIterator for Ancestors<'_, V, A> {}
 
-/// Iterator over references to the values of `key`'s strict descendants.
+/// Iterator over references to the values of `key`'s descendants — strict, or
+/// node-inclusive.
 ///
 /// Created by [`Radix::descendants`] (strict) and
 /// [`Radix::descendants_inclusive`] (node-inclusive).

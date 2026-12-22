@@ -2759,6 +2759,8 @@ fn iter_keys_into_iterator_and_range_double_ended() {
     assert_eq!(it.next(), None);
     assert_eq!(it.next_back(), None);
     assert_eq!(it.size_hint(), (0, Some(0)));
+    assert_eq!(it.clone().fold(99usize, |a, _| a + 1), 99);
+    assert_eq!(it.clone().rfold(99usize, |a, _| a + 1), 99);
   }
 
   check_range(trie.iter(), expected.clone());
@@ -2811,6 +2813,34 @@ fn iter_keys_into_iterator_and_range_double_ended() {
     Bound::Included(b"a".as_slice()),
   ));
   assert_eq!(inv_rev.size_hint(), (0, Some(0)));
+  assert_eq!(inv_rev.clone().size_hint(), (0, Some(0)));
+  assert_eq!(inv_rev.clone().next(), None);
+  assert_eq!(inv_rev.clone().fold(42usize, |a, _| a + 1), 42);
+
+  // Unbounded & prefix `RevRange::fold` exhaust the stack naturally without hitting `lower`.
+  assert_eq!(
+    trie
+      .range_rev::<[u8], _>(..)
+      .fold(Vec::new(), |mut a, (k, &v)| {
+        a.push((k, v));
+        a
+      }),
+    expected.iter().cloned().rev().collect::<Vec<_>>()
+  );
+  assert_eq!(
+    trie
+      .walk_prefix_rev(b"a".as_slice())
+      .fold(Vec::new(), |mut a, (k, &v)| {
+        a.push((k, v));
+        a
+      }),
+    expected
+      .iter()
+      .filter(|(k, _)| k.starts_with(b"a"))
+      .rev()
+      .cloned()
+      .collect::<Vec<_>>()
+  );
 
   let mut rrange = trie.range_rev::<[u8], _>((
     Bound::Excluded(b"a".as_slice()),
@@ -2837,6 +2867,8 @@ fn iter_keys_into_iterator_and_range_double_ended() {
   assert_eq!(rrange.size_hint(), (0, Some(0)));
   assert_eq!(rrange.next(), None);
   assert_eq!(rrange.next(), None);
+  assert_eq!(rrange.clone().next(), None);
+  assert_eq!(rrange.clone().fold(42usize, |a, _| a + 1), 42);
 
   let mut desc = trie.descendants(b"a".as_slice());
   let want_desc: Vec<u32> = expected
