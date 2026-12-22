@@ -166,7 +166,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates `(key, value)` for every entry in the trie, in ascending key order,
   /// reconstructing each key as a `Vec` of its components.
   #[inline]
-  #[must_use]
   pub fn iter(&self) -> Range<'_, C, V, A>
   where
     C: Clone,
@@ -179,7 +178,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates every key in the trie, in ascending key order, reconstructing each
   /// key as a `Vec` of its components.
   #[inline]
-  #[must_use]
   pub fn keys(&self) -> Keys<'_, C, V, A>
   where
     C: Clone,
@@ -242,7 +240,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates references to every value in the trie, in **reverse** key order
   /// (the mirror of [`values`](Radix::values)).
   #[inline]
-  #[must_use]
   pub fn values_rev(&self) -> RevValues<'_, C, V, A> {
     RevValues {
       inner: self.inner.values_rev(),
@@ -252,7 +249,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates references to the values of every *strict* descendant of `key`, in
   /// **reverse** key order (the mirror of [`descendants`](Radix::descendants)).
   #[inline]
-  #[must_use]
   pub fn descendants_rev<K>(&self, key: &K) -> RevDescendants<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -268,7 +264,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Every [`Bound`] combination is honored on both ends:
   /// `Included`/`Excluded`/`Unbounded`.
   #[inline]
-  #[must_use]
   pub fn range<K, R>(&self, range: R) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -287,7 +282,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// then ascending (go-immutable-radix's `SeekLowerBound`). Equivalent to
   /// [`range(key..)`](Radix::range), exposed under its own name for parity.
   #[inline]
-  #[must_use]
   pub fn seek_lower_bound<K>(&self, key: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -303,7 +297,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// the value at `key` itself** — the node-inclusive form of
   /// [`descendants`](Radix::descendants) (go-immutable-radix's `WalkPrefix`).
   #[inline]
-  #[must_use]
   pub fn descendants_inclusive<K>(&self, key: &K) -> Descendants<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -316,7 +309,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates `(key, value)` for every entry whose key lies within `range`, in
   /// **descending** key order — the reverse of [`range`](Radix::range).
   #[inline]
-  #[must_use]
   pub fn range_rev<K, R>(&self, range: R) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -336,7 +328,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Equivalent to [`range_rev(..=key)`](Radix::range_rev), exposed under its own
   /// name for parity with [`seek_lower_bound`](Radix::seek_lower_bound).
   #[inline]
-  #[must_use]
   pub fn seek_reverse_lower_bound<K>(&self, key: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -354,7 +345,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// the value at `prefix` itself**, ascending — go-immutable-radix's `WalkPrefix`;
   /// the key-carrying form of [`descendants_inclusive`](Radix::descendants_inclusive).
   #[inline]
-  #[must_use]
   pub fn walk_prefix<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -367,7 +357,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
 
   /// The descending form of [`walk_prefix`](Radix::walk_prefix).
   #[inline]
-  #[must_use]
   pub fn walk_prefix_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -383,7 +372,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates `(key, value)` for every *strict* descendant of `prefix`, ascending —
   /// the key-carrying form of [`descendants`](Radix::descendants).
   #[inline]
-  #[must_use]
   pub fn walk_prefix_strict<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -398,7 +386,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
 
   /// The descending form of [`walk_prefix_strict`](Radix::walk_prefix_strict).
   #[inline]
-  #[must_use]
   pub fn walk_prefix_strict_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -415,7 +402,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// (inclusive), in root-to-`key` order — go-immutable-radix's `WalkPath`; the
   /// key-carrying form of [`ancestors`](Radix::ancestors).
   #[inline]
-  #[must_use]
   pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -426,7 +412,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
 
   /// The reverse (`key`-to-root) form of [`walk_path`](Radix::walk_path).
   #[inline]
-  #[must_use]
   pub fn walk_path_rev<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,

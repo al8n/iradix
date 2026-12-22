@@ -60,6 +60,13 @@ pub(crate) fn materialize_bound<K: RadixKey + ?Sized, A: Allocator + Clone>(
 /// index allocation.
 const FIRSTS_THRESHOLD: usize = 8;
 
+/// Subtree root and reconstructed prefix key returned by [`Node::prefix_anchor`].
+struct PrefixAnchor<'a, P: NodePtr, C, V, A: Allocator> {
+  node: &'a Node<P, C, V, A>,
+  key: Vec<C, A>,
+  include_self: bool,
+}
+
 /// Only wide nodes allocate a second buffer for the packed search index.
 type Children<P, C, V, A> = Vec<Edge<P, C, V, A>, A>;
 type PathEntries<'a, C, V, A> = Vec<(Vec<C, A>, &'a V), A>;
@@ -790,13 +797,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
   }
 
   /// Descends to the subtree root covering entries with `key` as a prefix.
-  /// Returns `(node, key, include_self)` where `include_self` is `true` iff
-  /// `node.value` belongs in the walk (`inclusive`, or `key` ended mid-edge).
-  fn prefix_anchor<'k, K, I>(
-    &self,
-    key: I,
-    inclusive: bool,
-  ) -> Option<(&Node<P, C, V, A>, Vec<C, A>, bool)>
+  /// Returns `None` if no stored key has `key` as a prefix.
+  fn prefix_anchor<'k, K, I>(&self, key: I, inclusive: bool) -> Option<PrefixAnchor<'_, P, C, V, A>>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
@@ -810,7 +812,11 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
         if !inclusive && node.children().is_empty() {
           return None;
         }
-        return Some((node, acc, inclusive));
+        return Some(PrefixAnchor {
+          node,
+          key: acc,
+          include_self: inclusive,
+        });
       };
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
         return None;
@@ -825,7 +831,11 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
         // `key` ends mid-edge: the whole child subtree carries the prefix, and its
         // key strictly extends `key`, so inclusive and strict agree here.
         acc.extend_from_slice(label);
-        return Some((&*edge.child, acc, true));
+        return Some(PrefixAnchor {
+          node: &edge.child,
+          key: acc,
+          include_self: true,
+        });
       } else {
         return None;
       }
@@ -845,7 +855,12 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    let Some((node, acc, include_self)) = self.prefix_anchor::<K, _>(key, inclusive) else {
+    let Some(PrefixAnchor {
+      node,
+      key: acc,
+      include_self,
+    }) = self.prefix_anchor::<K, _>(key, inclusive)
+    else {
       return RangeIter::empty(self.allocator().clone());
     };
     let front = if include_self {
@@ -886,7 +901,12 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    let Some((node, acc, include_self)) = self.prefix_anchor::<K, _>(key, inclusive) else {
+    let Some(PrefixAnchor {
+      node,
+      key: acc,
+      include_self,
+    }) = self.prefix_anchor::<K, _>(key, inclusive)
+    else {
       return RevRangeIter::empty(self.allocator().clone());
     };
     let stack = if include_self {
@@ -1695,7 +1715,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.descendant_iter::<K, _>(key, self.len),
       None => ValueIter::empty(self.alloc.clone()),
     }
@@ -1736,7 +1756,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.descendant_rev_iter::<K, _>(key, self.len),
       None => RevValueIter::empty(self.alloc.clone()),
     }
@@ -1753,7 +1773,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   where
     C: Clone,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.range_iter(lower, upper, self.len),
       None => RangeIter::empty(self.alloc.clone()),
     }
@@ -1770,7 +1790,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   where
     C: Clone,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.rev_range_iter(lower, upper, self.len),
       None => RevRangeIter::empty(self.alloc.clone()),
     }
@@ -1785,7 +1805,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.descendant_iter_inclusive::<K, _>(key, self.len),
       None => ValueIter::empty(self.alloc.clone()),
     }
@@ -1804,7 +1824,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.prefix_range_iter::<K, _>(key, inclusive, self.len),
       None => RangeIter::empty(self.alloc.clone()),
     }
@@ -1823,7 +1843,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    match self.root.as_ref().filter(|_| self.len > 0) {
+    match self.root.as_ref() {
       Some(root) => root.prefix_rev_range_iter::<K, _>(key, inclusive, self.len),
       None => RevRangeIter::empty(self.alloc.clone()),
     }
@@ -2197,7 +2217,6 @@ where
 {
   type Item = &'a V;
 
-  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     while let Some(node) = self.stack.pop() {
       // push children in reverse so the smallest is visited first (key order)
@@ -2205,11 +2224,9 @@ where
         self.stack.push(&edge.child);
       }
       if let Some(v) = node.value.as_ref() {
-        self.max_remaining = self.max_remaining.saturating_sub(1);
         return Some(v);
       }
     }
-    self.max_remaining = 0;
     None
   }
 
@@ -2217,8 +2234,8 @@ where
     if self.stack.is_empty() {
       return (0, Some(0));
     }
-    // Every node on the stack belongs to a non-empty canonical trie, so each
-    // child edge leads to at least one disjoint value.
+    // Every non-empty node on the stack has disjoint child subtrees, each
+    // holding at least one value; an empty root contributes (0, exact=true).
     let mut lower = 0usize;
     let mut exact = true;
     for &node in &self.stack {
@@ -2236,6 +2253,7 @@ where
     }
   }
 
+  #[inline]
   fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
   where
     F: FnMut(B, Self::Item) -> B,
@@ -2351,12 +2369,12 @@ where
     self.next_back()
   }
 
-  fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  #[inline]
+  fn fold<B, F>(self, accum: B, f: F) -> B
   where
     F: FnMut(B, Self::Item) -> B,
   {
-    let mut rem = self.remaining;
-    if rem == 0 {
+    if self.remaining == 0 {
       return accum;
     }
     // Forward-only fast path: `next_back` was never called, so every remaining
@@ -2364,6 +2382,22 @@ where
     if self.back_root.is_some() {
       return self.front.fold(accum, f);
     }
+    self.fold_bounded(accum, f)
+  }
+}
+
+impl<'a, P, C, V, A> ExactValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  #[cold]
+  #[inline(never)]
+  fn fold_bounded<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, &'a V) -> B,
+  {
+    let mut rem = self.remaining;
     while rem > 0 {
       let Some(node) = self.front.stack.pop() else {
         break;
@@ -2737,7 +2771,6 @@ where
 {
   type Item = &'a V;
 
-  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     while let Some(frame) = self.stack.pop() {
       match frame {
@@ -2752,13 +2785,9 @@ where
             self.stack.push(RevFrame::Node(&edge.child));
           }
         }
-        RevFrame::Value(v) => {
-          self.max_remaining = self.max_remaining.saturating_sub(1);
-          return Some(v);
-        }
+        RevFrame::Value(v) => return Some(v),
       }
     }
-    self.max_remaining = 0;
     None
   }
 
@@ -3113,7 +3142,6 @@ where
             // Entries arrive in ascending order, so the first key past the upper
             // bound ends iteration: nothing remaining can be within range.
             if within_upper(&key, &self.upper) {
-              self.max_remaining = self.max_remaining.saturating_sub(1);
               return Some((key, value));
             }
             self.done = true;
@@ -3121,21 +3149,14 @@ where
             if let Some(back) = self.back.as_mut() {
               back.clear();
             }
-            self.max_remaining = 0;
             return None;
           }
         }
       }
-      let Some(back) = self.back.as_mut() else {
+      let Some(back) = self.back.as_mut().filter(|b| !b.is_empty()) else {
         self.done = true;
-        self.max_remaining = 0;
         return None;
       };
-      if back.is_empty() {
-        self.done = true;
-        self.max_remaining = 0;
-        return None;
-      }
       // Split the smallest half of `back` into `front` in reverse order for
       // amortized O(1) rebalancing under alternating front/back calls.
       let mid = back.len().div_ceil(2);
@@ -3316,15 +3337,11 @@ where
               });
             }
           }
-          RangeFrame::Yield { key, value } => {
-            self.max_remaining = self.max_remaining.saturating_sub(1);
-            return Some((key, value));
-          }
+          RangeFrame::Yield { key, value } => return Some((key, value)),
         }
       }
       if self.front.is_empty() {
         self.done = true;
-        self.max_remaining = 0;
         return None;
       }
       // Split the largest half of `front` into `back` in ascending order,
@@ -3640,18 +3657,15 @@ where
           // Entries arrive in descending order, so the first key below the lower
           // bound ends iteration: nothing remaining can be within range.
           if within_lower(&key, &self.lower) {
-            self.max_remaining = self.max_remaining.saturating_sub(1);
             return Some((key, value));
           }
           self.done = true;
           self.stack.clear();
-          self.max_remaining = 0;
           return None;
         }
       }
     }
     self.done = true;
-    self.max_remaining = 0;
     None
   }
 

@@ -2567,6 +2567,19 @@ fn values_and_rev_values_exact_size_double_ended_and_exhaustive_interleaving() {
     assert_eq!(rvals.next(), None);
     assert_eq!(rvals.next(), None);
     assert_eq!(rvals.fold(1u32, |a, &v| a * 10 + v), 1);
+
+    // Empty-after-remove also keeps exact `(0, Some(0))` hints for subtree/range iterators.
+    assert_eq!(
+      t.descendants_inclusive(b"".as_slice()).size_hint(),
+      (0, Some(0))
+    );
+    assert_eq!(t.descendants_inclusive(b"".as_slice()).next(), None);
+    assert_eq!(t.iter().size_hint(), (0, Some(0)));
+    assert_eq!(t.iter().next(), None);
+    assert_eq!(t.iter().next_back(), None);
+    assert_eq!(t.range_rev::<[u8], _>(..).size_hint(), (0, Some(0)));
+    assert_eq!(t.walk_prefix(b"".as_slice()).size_hint(), (0, Some(0)));
+    assert_eq!(t.walk_prefix(b"".as_slice()).next_back(), None);
   }
 
   // Exhaustively test all 2^n front/back interleavings for n = 1..=5.
@@ -2987,9 +3000,8 @@ proptest! {
 
     // RevRange size_hint soundness.
     let mut rrange = trie.range_rev::<[u8], _>((lo, hi));
-    let mut mrev = expected.iter().rev().cloned();
-    while let Some(want) = mrev.next() {
-      let rem = mrev.len() + 1;
+    for (idx, want) in expected.iter().rev().cloned().enumerate() {
+      let rem = expected.len() - idx;
       let (hint_lo, hint_hi) = rrange.size_hint();
       prop_assert!(hint_lo <= rem);
       prop_assert!(rem <= hint_hi.unwrap());
