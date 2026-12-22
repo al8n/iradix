@@ -234,3 +234,491 @@ fn allocator_backed_sequences_are_keys() {
   trie.insert(&key, 42);
   assert_eq!(trie.get(&boxed), Some(&42));
 }
+
+/// Walks a sized key without auto-deref coercion so wrapper impls (`&K`, `&mut K`,
+/// `Cow`, `Box`, `Rc`, `Arc`) are exercised directly.
+fn collect_sized<K: RadixKey>(key: &K) -> Vec<K::Owned> {
+  key.components().map(K::to_owned).collect()
+}
+
+#[test]
+fn reference_and_smart_pointer_keys_forward_transparently() {
+  use std::{borrow::Cow, ffi::CString, rc::Rc};
+
+  let mut str_trie = crate::unsync::Radix::new();
+  let s: &str = "héllo";
+  let sr: &&str = &s;
+  let mut owned = String::from("héllo");
+  let mr: &mut String = &mut owned;
+  let cow_borrowed: Cow<'_, str> = Cow::Borrowed("héllo");
+  let cow_owned: Cow<'_, str> = Cow::Owned(String::from("héllo"));
+  let boxed_str: Box<str> = Box::from("héllo");
+  let rc_str: Rc<str> = Rc::from("héllo");
+
+  let expected: Vec<char> = "héllo".chars().collect();
+  assert_eq!(collect_sized::<&str>(&s), expected);
+  assert_eq!(collect_sized::<&&str>(&sr), expected);
+  assert_eq!(collect_sized::<&mut String>(&mr), expected);
+  assert_eq!(collect_sized(&cow_borrowed), expected);
+  assert_eq!(collect_sized(&cow_owned), expected);
+  assert_eq!(collect_sized(&boxed_str), expected);
+  assert_eq!(collect_sized(&rc_str), expected);
+
+  str_trie.insert(&boxed_str, 1u32);
+  assert_eq!(str_trie.get(sr), Some(&1));
+  let srr: &&&str = &sr;
+  assert_eq!(str_trie.get(srr), Some(&1));
+  let rmr: &&mut String = &mr;
+  assert_eq!(str_trie.get(rmr), Some(&1));
+  assert_eq!(str_trie.get(&cow_borrowed), Some(&1));
+  assert_eq!(str_trie.get(&cow_owned), Some(&1));
+  assert_eq!(str_trie.get(&rc_str), Some(&1));
+
+  #[cfg(target_has_atomic = "ptr")]
+  {
+    let arc_str: std::sync::Arc<str> = std::sync::Arc::from("héllo");
+    assert_eq!(collect_sized(&arc_str), expected);
+    assert_eq!(str_trie.get(&arc_str), Some(&1));
+  }
+
+  let mut byte_trie = crate::unsync::Radix::new();
+  let mut arr = *b"bytes";
+  let mut_slice: &mut [u8] = &mut arr;
+  let cow_bytes_b: Cow<'_, [u8]> = Cow::Borrowed(b"bytes".as_slice());
+  let cow_bytes_o: Cow<'_, [u8]> = Cow::Owned(b"bytes".to_vec());
+  let boxed_bytes: Box<[u8]> = b"bytes".to_vec().into_boxed_slice();
+  let rc_bytes: Rc<[u8]> = Rc::from(b"bytes".as_slice());
+  let cow_cstr_b: Cow<'_, CStr> = Cow::Borrowed(c"bytes");
+  let cow_cstr_o: Cow<'_, CStr> = Cow::Owned(CString::new("bytes").unwrap());
+  let boxed_cstr: Box<CStr> = Box::from(c"bytes");
+  let rc_cstr: Rc<CStr> = Rc::from(c"bytes");
+
+  assert_eq!(collect_sized::<&mut [u8]>(&mut_slice), b"bytes");
+  assert_eq!(collect_sized(&cow_bytes_b), b"bytes");
+  assert_eq!(collect_sized(&cow_bytes_o), b"bytes");
+  assert_eq!(collect_sized(&boxed_bytes), b"bytes");
+  assert_eq!(collect_sized(&rc_bytes), b"bytes");
+  assert_eq!(collect_sized(&cow_cstr_b), b"bytes");
+  assert_eq!(collect_sized(&cow_cstr_o), b"bytes");
+  assert_eq!(collect_sized(&boxed_cstr), b"bytes");
+  assert_eq!(collect_sized(&rc_cstr), b"bytes");
+
+  byte_trie.insert(&rc_bytes, 2u32);
+  let rmut: &&mut [u8] = &mut_slice;
+  assert_eq!(byte_trie.get(rmut), Some(&2));
+  assert_eq!(byte_trie.get(&cow_bytes_b), Some(&2));
+  assert_eq!(byte_trie.get(&cow_bytes_o), Some(&2));
+  assert_eq!(byte_trie.get(&boxed_bytes), Some(&2));
+  assert_eq!(byte_trie.get(&cow_cstr_b), Some(&2));
+  assert_eq!(byte_trie.get(&cow_cstr_o), Some(&2));
+  assert_eq!(byte_trie.get(&boxed_cstr), Some(&2));
+  assert_eq!(byte_trie.get(&rc_cstr), Some(&2));
+
+  #[cfg(target_has_atomic = "ptr")]
+  {
+    let arc_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(b"bytes".as_slice());
+    let arc_cstr: std::sync::Arc<CStr> = std::sync::Arc::from(c"bytes");
+    assert_eq!(collect_sized(&arc_bytes), b"bytes");
+    assert_eq!(collect_sized(&arc_cstr), b"bytes");
+    assert_eq!(byte_trie.get(&arc_bytes), Some(&2));
+    assert_eq!(byte_trie.get(&arc_cstr), Some(&2));
+  }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn std_smart_pointer_keys_forward_transparently() {
+  use std::{
+    borrow::Cow,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    rc::Rc,
+  };
+
+  let mut path_trie = crate::unsync::Radix::new();
+  let bx_path: Box<Path> = Box::from(Path::new("a/b/c"));
+  let rc_path: Rc<Path> = Rc::from(Path::new("a/b/c"));
+  let cow_path_b: Cow<'_, Path> = Cow::Borrowed(Path::new("a/b/c"));
+  let cow_path_o: Cow<'_, Path> = Cow::Owned(PathBuf::from("a/b/c"));
+  path_trie.insert(&bx_path, 10u32);
+  assert_eq!(path_trie.get(&rc_path), Some(&10));
+  assert_eq!(path_trie.get(&cow_path_b), Some(&10));
+  assert_eq!(path_trie.get(&cow_path_o), Some(&10));
+  assert_eq!(path_trie.get(Path::new("a/b/c")), Some(&10));
+
+  let mut os_trie = crate::unsync::Radix::new();
+  let bx_os: Box<OsStr> = Box::from(OsStr::new("seg"));
+  let rc_os: Rc<OsStr> = Rc::from(OsStr::new("seg"));
+  let cow_os_b: Cow<'_, OsStr> = Cow::Borrowed(OsStr::new("seg"));
+  let cow_os_o: Cow<'_, OsStr> = Cow::Owned(OsString::from("seg"));
+  os_trie.insert(&bx_os, 20u32);
+  assert_eq!(os_trie.get(&rc_os), Some(&20));
+  assert_eq!(os_trie.get(&cow_os_b), Some(&20));
+  assert_eq!(os_trie.get(&cow_os_o), Some(&20));
+  assert_eq!(os_trie.get(OsStr::new("seg")), Some(&20));
+
+  #[cfg(target_has_atomic = "ptr")]
+  {
+    let arc_path: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("a/b/c"));
+    let arc_os: std::sync::Arc<OsStr> = std::sync::Arc::from(OsStr::new("seg"));
+    assert_eq!(path_trie.get(&arc_path), Some(&10));
+    assert_eq!(os_trie.get(&arc_os), Some(&20));
+  }
+}
+
+#[test]
+fn borrowed_key_zero_turbofish_across_owned_component_types() {
+  use std::{borrow::Cow, ffi::CString, rc::Rc};
+
+  // String components + all operations + &BorrowedKey composition + Cow/Box/Arc/String slices.
+  let mut str_trie: crate::unsync::Radix<String, u32> = crate::unsync::Radix::new();
+  let empty_slice: &[&str] = &[];
+  assert_eq!(str_trie.insert(BorrowedKey::new(empty_slice), 0), None);
+  assert_eq!(str_trie.insert(BorrowedKey::new(&["api"]), 1), None);
+  assert_eq!(str_trie.insert(BorrowedKey::new(&["api", "v1"]), 2), None);
+  assert_eq!(
+    str_trie.insert(BorrowedKey::new(&["api", "v1", "users"]), 3),
+    None
+  );
+  assert_eq!(
+    str_trie.insert(BorrowedKey::new(&["api", "v1", "posts"]), 4),
+    None
+  );
+  assert_eq!(str_trie.insert(BorrowedKey::new(&["api", "v2"]), 5), None);
+
+  assert_eq!(str_trie.get(BorrowedKey::new(empty_slice)), Some(&0));
+  assert_eq!(str_trie.get(BorrowedKey::new(&["api", "v1"])), Some(&2));
+  assert!(str_trie.contains(BorrowedKey::new(&["api", "v1", "users"])));
+  assert!(!str_trie.contains(BorrowedKey::new(&["api", "v3"])));
+
+  // Composition with `impl RadixKey for &K`.
+  let bk = BorrowedKey::new(&["api", "v1", "users"]);
+  let rbk = &bk;
+  assert_eq!(str_trie.get(rbk), Some(&3));
+
+  // Deref element slices: Cow, Box<str>, String, Arc<str>.
+  let cow_key = [Cow::Borrowed("api"), Cow::Owned(String::from("v1"))];
+  assert_eq!(str_trie.get(BorrowedKey::new(&cow_key)), Some(&2));
+  let box_key = [Box::<str>::from("api"), Box::<str>::from("v1")];
+  assert_eq!(str_trie.get(BorrowedKey::new(&box_key)), Some(&2));
+  let owned_key = [String::from("api"), String::from("v1")];
+  assert_eq!(str_trie.get(BorrowedKey::new(&owned_key)), Some(&2));
+  #[cfg(target_has_atomic = "ptr")]
+  {
+    let arc_key = [
+      std::sync::Arc::<str>::from("api"),
+      std::sync::Arc::<str>::from("v1"),
+    ];
+    assert_eq!(str_trie.get(BorrowedKey::new(&arc_key)), Some(&2));
+  }
+
+  // Ancestors, prefix walks, range queries, removal, delete_prefix.
+  assert_eq!(
+    str_trie.get_ancestor(BorrowedKey::new(&["api", "v1", "missing"])),
+    Some(&2)
+  );
+  assert_eq!(
+    str_trie.strict_ancestor(BorrowedKey::new(&["api", "v1"])),
+    Some(&1)
+  );
+  assert!(str_trie.has_ancestor(BorrowedKey::new(&["api", "v9"])));
+  assert!(
+    str_trie
+      .descendants_inclusive(BorrowedKey::new(&["api", "v1"]))
+      .copied()
+      .eq([2, 4, 3])
+  );
+  assert!(
+    str_trie
+      .walk_prefix(BorrowedKey::new(&["api", "v1"]))
+      .map(|(_, v)| *v)
+      .eq([2, 4, 3])
+  );
+  let lo = BorrowedKey::new(&["api", "v1"]);
+  let hi = BorrowedKey::new(&["api", "v2"]);
+  assert!(
+    str_trie
+      .range::<BorrowedKey<_, _>, _>(lo..hi)
+      .map(|(_, v)| *v)
+      .eq([2, 4, 3])
+  );
+  assert!(
+    str_trie
+      .range_rev::<BorrowedKey<_, _>, _>(lo..=hi)
+      .map(|(_, v)| *v)
+      .eq([5, 3, 4, 2])
+  );
+  assert_eq!(
+    str_trie.remove(BorrowedKey::new(&["api", "v1", "posts"])),
+    Some(4)
+  );
+  assert_eq!(str_trie.delete_prefix(BorrowedKey::new(&["api", "v1"])), 2);
+  assert!(!str_trie.contains(BorrowedKey::new(&["api", "v1"])));
+  assert_eq!(str_trie.get(BorrowedKey::new(&["api", "v2"])), Some(&5));
+
+  // Box<str> and Rc<str> components.
+  let mut box_trie: crate::unsync::Radix<Box<str>, u32> = crate::unsync::Radix::new();
+  box_trie.insert(BorrowedKey::new(&["api", "v1"]), 11);
+  assert_eq!(box_trie.get(BorrowedKey::new(&["api", "v1"])), Some(&11));
+  assert_eq!(box_trie.get(BorrowedKey::new(&cow_key)), Some(&11));
+
+  let mut rc_trie: crate::unsync::Radix<Rc<str>, u32> = crate::unsync::Radix::new();
+  rc_trie.insert(BorrowedKey::new(&["api", "v1"]), 12);
+  assert_eq!(rc_trie.get(BorrowedKey::new(&["api", "v1"])), Some(&12));
+
+  // Arc<str> and Arc<[u8]> components.
+  #[cfg(target_has_atomic = "ptr")]
+  {
+    let mut arc_trie: crate::unsync::Radix<std::sync::Arc<str>, u32> = crate::unsync::Radix::new();
+    arc_trie.insert(BorrowedKey::new(&["api", "v1"]), 13);
+    assert_eq!(arc_trie.get(BorrowedKey::new(&["api", "v1"])), Some(&13));
+
+    let mut arc_bytes: crate::unsync::Radix<std::sync::Arc<[u8]>, u32> =
+      crate::unsync::Radix::new();
+    arc_bytes.insert(BorrowedKey::new(&[b"api".as_slice(), b"v1".as_slice()]), 14);
+    assert_eq!(
+      arc_bytes.get(BorrowedKey::new(&[b"api".as_slice(), b"v1".as_slice()])),
+      Some(&14)
+    );
+  }
+
+  // Vec<u8>, Box<[u8]>, Rc<[u8]>, CString, Box<CStr>.
+  let byte_parts = [b"api".as_slice(), b"v1".as_slice()];
+  let mut vec_u8: crate::unsync::Radix<Vec<u8>, u32> = crate::unsync::Radix::new();
+  vec_u8.insert(BorrowedKey::new(&byte_parts), 15);
+  assert_eq!(vec_u8.get(BorrowedKey::new(&byte_parts)), Some(&15));
+
+  let mut box_u8: crate::unsync::Radix<Box<[u8]>, u32> = crate::unsync::Radix::new();
+  box_u8.insert(BorrowedKey::new(&byte_parts), 16);
+  assert_eq!(box_u8.get(BorrowedKey::new(&byte_parts)), Some(&16));
+
+  let mut rc_u8: crate::unsync::Radix<Rc<[u8]>, u32> = crate::unsync::Radix::new();
+  rc_u8.insert(BorrowedKey::new(&byte_parts), 17);
+  assert_eq!(rc_u8.get(BorrowedKey::new(&byte_parts)), Some(&17));
+
+  let mut cstr_trie: crate::unsync::Radix<CString, u32> = crate::unsync::Radix::new();
+  cstr_trie.insert(BorrowedKey::new(&[c"api", c"v1"]), 18);
+  assert_eq!(cstr_trie.get(BorrowedKey::new(&[c"api", c"v1"])), Some(&18));
+
+  let mut box_cstr_trie: crate::unsync::Radix<Box<CStr>, u32> = crate::unsync::Radix::new();
+  box_cstr_trie.insert(BorrowedKey::new(&[c"api", c"v1"]), 19);
+  assert_eq!(
+    box_cstr_trie.get(BorrowedKey::new(&[c"api", c"v1"])),
+    Some(&19)
+  );
+
+  // Custom owned component type with an inherent `borrow` method to verify UFCS dispatch.
+  #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+  struct Segment(String);
+
+  impl Segment {
+    fn borrow(&self) -> usize {
+      self.0.len()
+    }
+  }
+
+  impl Borrow<str> for Segment {
+    fn borrow(&self) -> &str {
+      self.0.as_str()
+    }
+  }
+
+  impl From<&str> for Segment {
+    fn from(s: &str) -> Self {
+      Self(String::from(s))
+    }
+  }
+
+  assert_eq!(Segment::from("svc").borrow(), 3);
+  let mut custom_trie: crate::unsync::Radix<Segment, u32> = crate::unsync::Radix::new();
+  custom_trie.insert(BorrowedKey::new(&["svc", "auth"]), 20);
+  assert_eq!(
+    custom_trie.get(BorrowedKey::new(&["svc", "auth"])),
+    Some(&20)
+  );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn borrowed_key_zero_turbofish_std_owned_components() {
+  use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+  };
+
+  let paths = [Path::new("api"), Path::new("v1")];
+  let mut path_trie: crate::unsync::Radix<PathBuf, u32> = crate::unsync::Radix::new();
+  path_trie.insert(BorrowedKey::new(&paths), 1);
+  assert_eq!(path_trie.get(BorrowedKey::new(&paths)), Some(&1));
+
+  let mut box_path_trie: crate::unsync::Radix<Box<Path>, u32> = crate::unsync::Radix::new();
+  box_path_trie.insert(BorrowedKey::new(&paths), 2);
+  assert_eq!(box_path_trie.get(BorrowedKey::new(&paths)), Some(&2));
+
+  let os_parts = [OsStr::new("api"), OsStr::new("v1")];
+  let mut os_trie: crate::unsync::Radix<OsString, u32> = crate::unsync::Radix::new();
+  os_trie.insert(BorrowedKey::new(&os_parts), 3);
+  assert_eq!(os_trie.get(BorrowedKey::new(&os_parts)), Some(&3));
+
+  let mut box_os_trie: crate::unsync::Radix<Box<OsStr>, u32> = crate::unsync::Radix::new();
+  box_os_trie.insert(BorrowedKey::new(&os_parts), 4);
+  assert_eq!(box_os_trie.get(BorrowedKey::new(&os_parts)), Some(&4));
+}
+
+#[cfg(feature = "watch")]
+#[test]
+fn borrowed_key_works_with_sync_watch() {
+  use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Waker},
+  };
+
+  let mut txn = crate::sync::Radix::<String, u32>::new().txn();
+  txn.insert(BorrowedKey::new(&["api", "v1"]), 1);
+  txn.insert(BorrowedKey::new(&["other"]), 99);
+  let base = txn.commit();
+
+  let (val, watch) = base.get_watch(BorrowedKey::new(&["api", "v1"]));
+  assert_eq!(val, Some(&1));
+  let mut key_changed = watch.changed();
+  let mut prefix_changed = base.watch_prefix(BorrowedKey::new(&["api"])).changed();
+  let mut unrelated_changed = base.watch(BorrowedKey::new(&["other"])).changed();
+
+  let poll = |fut: &mut crate::sync::Changed| {
+    Future::poll(Pin::new(fut), &mut Context::from_waker(Waker::noop()))
+  };
+  assert!(poll(&mut key_changed).is_pending());
+  assert!(poll(&mut prefix_changed).is_pending());
+  assert!(poll(&mut unrelated_changed).is_pending());
+
+  let mut txn = base.txn();
+  txn.insert(BorrowedKey::new(&["api", "v1", "users"]), 2);
+  let next = txn.commit();
+  next.notify_changes_since(&base);
+
+  assert!(poll(&mut key_changed).is_ready());
+  assert!(poll(&mut prefix_changed).is_ready());
+  assert!(poll(&mut unrelated_changed).is_pending());
+}
+
+#[test]
+fn borrowed_key_and_iter_traits_and_auto_traits() {
+  use core::cell::Cell;
+  use std::hash::{DefaultHasher, Hash, Hasher};
+
+  // Implements none of Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Default, Send, Sync.
+  struct Opaque(PhantomData<*const ()>);
+
+  const STATIC_EMPTY: &BorrowedKey<&str, Opaque> = BorrowedKey::new(&[]);
+  const STATIC_KEY: &BorrowedKey<&str, Opaque> = BorrowedKey::new(&["api", "v1"]);
+  const _: () = {
+    let empty_len = STATIC_EMPTY.len();
+    assert!(STATIC_EMPTY.is_empty());
+    assert!(empty_len == 0);
+    assert!(STATIC_EMPTY.as_slice().is_empty());
+    assert!(!STATIC_KEY.is_empty());
+    assert!(STATIC_KEY.len() == 2);
+    assert!(STATIC_KEY.as_slice().len() == 2);
+  };
+
+  // Auto-trait probe: `Send` and `Sync` depend only on `B`, never on `C`.
+  struct Traits<T: ?Sized>(PhantomData<T>);
+  trait Fallback {
+    const SEND: bool = false;
+    const SYNC: bool = false;
+  }
+  impl<T: ?Sized> Fallback for Traits<T> {}
+  impl<T: ?Sized + Send> Traits<T> {
+    const SEND: bool = true;
+  }
+  impl<T: ?Sized + Sync> Traits<T> {
+    const SYNC: bool = true;
+  }
+
+  const _: () = {
+    assert!(Traits::<BorrowedKey<&str, Rc<str>>>::SEND);
+    assert!(Traits::<BorrowedKey<&str, Rc<str>>>::SYNC);
+    assert!(Traits::<&BorrowedKey<&str, Rc<str>>>::SEND);
+    assert!(Traits::<&BorrowedKey<&str, Rc<str>>>::SYNC);
+    assert!(Traits::<BorrowedKey<&str, Opaque>>::SEND);
+    assert!(Traits::<BorrowedKey<&str, Opaque>>::SYNC);
+    assert!(Traits::<&BorrowedKey<&str, Opaque>>::SEND);
+    assert!(Traits::<&BorrowedKey<&str, Opaque>>::SYNC);
+    assert!(!Traits::<BorrowedKey<&Cell<u8>, String>>::SEND);
+    assert!(!Traits::<BorrowedKey<&Cell<u8>, String>>::SYNC);
+  };
+
+  fn assert_copy<T: Copy>(v: T) -> (T, T) {
+    (v, v)
+  }
+  fn assert_clone<T: Clone>(v: &T) -> T {
+    v.clone()
+  }
+
+  let a: &BorrowedKey<&str, Opaque> = BorrowedKey::new(&["api", "v1"]);
+  let b: &BorrowedKey<&str, Opaque> = ["api", "v1"].as_slice().into();
+  let c: &BorrowedKey<&str, Opaque> = BorrowedKey::new(&["api", "v2"]);
+  let empty: &BorrowedKey<&str, Opaque> = Default::default();
+
+  let (copied1, copied2) = assert_copy(a);
+  let cloned = assert_clone(&a);
+  assert_eq!(copied1, copied2);
+  assert_eq!(cloned, b);
+  let slice_ref: &[&str] = a.as_ref();
+  assert_eq!(slice_ref, &["api", "v1"]);
+  assert!(empty.is_empty());
+  assert_eq!(std::format!("{a:?}"), r#"BorrowedKey(["api", "v1"])"#);
+
+  assert_eq!(a, b);
+  assert_ne!(a, c);
+  assert!(empty < a);
+  assert!(a < c);
+  assert_eq!(a.partial_cmp(c), Some(Ordering::Less));
+  assert_eq!(a.cmp(c), Ordering::Less);
+
+  let hash_of = |key: &BorrowedKey<&str, Opaque>| {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+  };
+  assert_eq!(hash_of(a), hash_of(b));
+
+  // BorrowedKeyIter: Clone works even when `B` is `!Clone`; test full iterator protocol.
+  #[derive(Debug)]
+  struct NonCloneDeref(String);
+  impl Deref for NonCloneDeref {
+    type Target = str;
+    fn deref(&self) -> &str {
+      self.0.as_str()
+    }
+  }
+
+  let elems = [
+    NonCloneDeref(String::from("a")),
+    NonCloneDeref(String::from("b")),
+    NonCloneDeref(String::from("c")),
+    NonCloneDeref(String::from("d")),
+    NonCloneDeref(String::from("e")),
+    NonCloneDeref(String::from("f")),
+  ];
+  let key: &BorrowedKey<NonCloneDeref, String> = BorrowedKey::new(&elems);
+  let mut iter = key.components();
+  let cloned_iter = iter.clone();
+  assert!(std::format!("{iter:?}").contains("BorrowedKeyIter"));
+  assert_eq!(iter.len(), 6);
+  assert_eq!(iter.size_hint(), (6, Some(6)));
+  assert_eq!(iter.next(), Some("a"));
+  assert_eq!(iter.next_back(), Some("f"));
+  assert_eq!(iter.len(), 4);
+  assert_eq!(iter.nth(1), Some("c"));
+  assert_eq!(iter.nth_back(1), Some("d"));
+  assert_eq!(iter.next(), None);
+  assert_eq!(iter.next(), None); // FusedIterator
+  assert_eq!(iter.next_back(), None);
+
+  assert_eq!(cloned_iter.clone().count(), 6);
+  assert_eq!(cloned_iter.clone().last(), Some("f"));
+  assert_eq!(cloned_iter.clone().nth(2), Some("c"));
+  assert_eq!(cloned_iter.nth_back(2), Some("d"));
+}
