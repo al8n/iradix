@@ -26,7 +26,7 @@ arbitrary sequence of *components*. Each mutation returns a logically new trie;
 unchanged subtrees are physically shared between versions, so a [`clone`] and a
 snapshot are O(1) and a write copies only the path it touches.
 
-Version 0.4 requires **Rust 1.100**. Both the default `std` build and the
+Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
 `alloc`-only build have **zero external dependencies**.
 
 ## Highlights
@@ -106,14 +106,14 @@ Version 0.4 requires **Rust 1.100**. Both the default `std` build and the
 
 ```toml
 [dependencies]
-iradix = "0.4"
+iradix = "0.5"
 ```
 
 For `no_std` (heap required):
 
 ```toml
 [dependencies]
-iradix = { version = "0.4", default-features = false, features = ["alloc"] }
+iradix = { version = "0.5", default-features = false, features = ["alloc"] }
 ```
 
 ## Borrowed component keys

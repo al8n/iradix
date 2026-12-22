@@ -6,7 +6,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.4.1]
+## [0.5.0]
 
 ### Added
 
@@ -21,6 +21,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Radix<Box<str>, V>`, `Radix<Arc<str>, V>`, `Radix<Vec<u8>, V>`, `Radix<PathBuf, V>`,
   or custom types) from borrowed slices like `BorrowedKey::new(&["api", "v1"])` or
   `&[Cow<'_, str>]` without turbofish.
+
+### Changed
+
+- **BREAKING (semver / method resolution):** The blanket forwarding `RadixKey`
+  implementations on `&K`, `&mut K`, `Box<K, A>`, `Cow<'_, K>`, `Rc<K>`, and `Arc<K>`
+  carry three compatibility notes (hence the `0.5.0` minor bump):
+  - `&K`, `&mut K`, and `Box<K, A>` are `#[fundamental]` types (RFC 1105); downstream
+    crates that previously implemented `RadixKey` for both a local key `Local` and
+    `&Local`, `&mut Local`, or `Box<Local>` will hit `E0119` and should delete the
+    now-redundant wrapper impls.
+  - Calling `s.components()` on a nested reference `s: &&'a K` resolves to
+    `<&K as RadixKey>::components(&s)` and ties the returned iterator's lifetime to the
+    outer borrow rather than `'a`; write `(*s).components()` to retain `'a`.
+  - When `RadixKey` is in scope, calling `.components()` on `Box<K, A>`, `Rc<K>`,
+    `Arc<K>`, or `Cow<'_, K>` dispatches to the wrapper's `RadixKey::components`
+    before autodereferencing to an inherent `K::components()` method; dereference
+    explicitly (`(**wrapper).components()`) to select an inherent method on `K`.
 
 ## [0.4.0]
 
@@ -260,8 +277,8 @@ an unwind leaves the trie and `len` consistent and never drops or loses a return
 value. Panicking `Drop` and allocation failure are out of scope — both abort while
 unwinding, matching the standard library.
 
-[Unreleased]: https://github.com/al8n/iradix/compare/v0.4.1...HEAD
-[0.4.1]: https://github.com/al8n/iradix/compare/v0.4.0...v0.4.1
+[Unreleased]: https://github.com/al8n/iradix/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/al8n/iradix/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/al8n/iradix/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/al8n/iradix/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/al8n/iradix/compare/v0.2.2...v0.3.0
