@@ -709,7 +709,7 @@ fn borrowed_key_and_iter_traits_and_auto_traits() {
   ];
   let key: &BorrowedKey<NonCloneDeref, String> = BorrowedKey::new(&elems);
   let mut iter = key.components();
-  let cloned_iter = iter.clone();
+  let mut cloned_iter = iter.clone();
   assert!(std::format!("{iter:?}").contains("BorrowedKeyIter"));
   assert_eq!(iter.len(), 6);
   assert_eq!(iter.size_hint(), (6, Some(6)));
