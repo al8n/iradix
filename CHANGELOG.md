@@ -6,6 +6,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1]
+
+### Added
+
+- Forwarding `RadixKey` implementations for references and smart pointers: `&K`,
+  `&mut K`, `Cow<'_, K>`, `Rc<K>`, and `Arc<K>` (when `target_has_atomic = "ptr"`),
+  plus generalization of `Box<[C], A>` to `Box<K, A>` for any `K: RadixKey + ?Sized`
+  (automatically supporting `Box<str, A>`, `Box<CStr, A>`, `Box<OsStr, A>`, and
+  `Box<Path, A>`).
+- `BorrowedKey<B, C>` (`#[repr(transparent)]` unsized key adapter over `[B]`) and
+  `BorrowedKeyIter<'a, B>`, allowing zero-allocation lookups, prefix walks, and
+  mutations on tries storing owned components (such as `Radix<String, V>`,
+  `Radix<Box<str>, V>`, `Radix<Arc<str>, V>`, `Radix<Vec<u8>, V>`, `Radix<PathBuf, V>`,
+  or custom types) from borrowed slices like `BorrowedKey::new(&["api", "v1"])` or
+  `&[Cow<'_, str>]` without turbofish.
+
 ## [0.4.0]
 
 ### Added
@@ -244,7 +260,8 @@ an unwind leaves the trie and `len` consistent and never drops or loses a return
 value. Panicking `Drop` and allocation failure are out of scope — both abort while
 unwinding, matching the standard library.
 
-[Unreleased]: https://github.com/al8n/iradix/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/al8n/iradix/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/al8n/iradix/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/al8n/iradix/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/al8n/iradix/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/al8n/iradix/compare/v0.2.2...v0.3.0
