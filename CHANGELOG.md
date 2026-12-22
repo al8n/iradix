@@ -21,6 +21,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Radix<Box<str>, V>`, `Radix<Arc<str>, V>`, `Radix<Vec<u8>, V>`, `Radix<PathBuf, V>`,
   or custom types) from borrowed slices like `BorrowedKey::new(&["api", "v1"])` or
   `&[Cow<'_, str>]` without turbofish.
+- Ergonomic collection entry points on both `sync::Radix` and `unsync::Radix`:
+  `iter()` (ascending `(Vec<C, A>, &V)` over the full trie), `keys()` returning
+  `Keys<'_, C, V, A>`, and `IntoIterator for &Radix<C, V, A>`.
+- Standard iterator traits and helpers across all public iterators (`Values`,
+  `RevValues`, `Descendants`, `RevDescendants`, `Ancestors`, `PathEntries`, `Range`,
+  `RevRange`, `Keys`, and `BorrowedKeyIter`):
+  - `#[must_use]`, `FusedIterator`, `Clone` (with minimal bounds), `Debug`, custom
+    `fold`/`rfold`, and tight `size_hint()` bounds everywhere.
+  - `DoubleEndedIterator`, `ExactSizeIterator`, O(1) `count`, `last`, `nth`/`nth_back`,
+    and `as_slice()` on `Ancestors` and `PathEntries`.
+  - `ExactSizeIterator`, exact `size_hint()`, and O(1) `count` on `Values` and
+    `RevValues`, plus lazy-back `DoubleEndedIterator` and O(depth) `last` on `Values`.
+  - Lazy-back `DoubleEndedIterator` and O(depth) `last` on `Range` (covering `iter`,
+    `range`, `seek_lower_bound`, `walk_prefix`, and `walk_prefix_strict`) and `Keys`.
+  - `pub const fn as_slice(&self) -> &'a [B]` and forwarded `fold`/`rfold` on
+    `BorrowedKeyIter<'a, B>`.
 
 ### Changed
 
@@ -32,12 +48,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `&Local`, `&mut Local`, or `Box<Local>` will hit `E0119` and should delete the
     now-redundant wrapper impls.
   - Calling `s.components()` on a nested reference `s: &&'a K` resolves to
-    `<&K as RadixKey>::components(&s)` and ties the returned iterator's lifetime to the
+    `<&K as RadixKey>::components(s)` and ties the returned iterator's lifetime to the
     outer borrow rather than `'a`; write `(*s).components()` to retain `'a`.
   - When `RadixKey` is in scope, calling `.components()` on `Box<K, A>`, `Rc<K>`,
     `Arc<K>`, or `Cow<'_, K>` dispatches to the wrapper's `RadixKey::components`
     before autodereferencing to an inherent `K::components()` method; dereference
-    explicitly (`(**wrapper).components()`) to select an inherent method on `K`.
+    explicitly (`(*wrapper).components()` on a by-value smart pointer, or
+    `(**wrapper).components()` on a reference to one) to select an inherent method on
+    `K`.
 
 ## [0.4.0]
 

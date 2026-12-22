@@ -16,7 +16,7 @@
 //! so a panic leaves the entry intact. These guarantees assume non-panicking
 //! destructors and non-panicking allocation, growth and deallocation.
 
-use core::{alloc::Allocator, cmp::Ordering, ops::Bound};
+use core::{alloc::Allocator, cmp::Ordering, fmt, iter::FusedIterator, ops::Bound};
 use std::vec::Vec;
 
 use crate::RadixKey;
@@ -64,9 +64,18 @@ const FIRSTS_THRESHOLD: usize = 8;
 type Children<P, C, V, A> = Vec<Edge<P, C, V, A>, A>;
 type PathEntries<'a, C, V, A> = Vec<(Vec<C, A>, &'a V), A>;
 
-/// A subtree root paired with its reconstructed key, as returned by
-/// [`Node::prefix_seed`].
-type PrefixRoot<'a, P, C, V, A> = (&'a Node<P, C, V, A>, Vec<C, A>);
+/// Formats the remaining items of a cloneable iterator as a debug list.
+pub(crate) struct DebugIter<'a, I>(pub(crate) &'a I);
+
+impl<I> fmt::Debug for DebugIter<'_, I>
+where
+  I: Iterator + Clone,
+  I::Item: fmt::Debug,
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.0.clone()).finish()
+  }
+}
 
 /// How a node's `firsts` index must change for a child insertion, as computed by
 /// [`Node::firsts_with_inserted`] ahead of the children splice: unchanged (fanout
@@ -226,6 +235,21 @@ where
       firsts: self.firsts.clone(),
       #[cfg(feature = "watch")]
       watch: WatchSlot::new(),
+    }
+  }
+
+  /// Iterates references to every value in this subtree, in key order.
+  #[inline]
+  fn value_iter(&self, max_remaining: usize) -> ValueIter<'_, P, C, V, A> {
+    ValueIter::from_stack(collect_in([self], self.allocator().clone()), max_remaining)
+  }
+
+  /// Iterates references to every value in this subtree, in reverse key order.
+  #[inline]
+  fn rev_value_iter(&self, max_remaining: usize) -> RevValueIter<'_, P, C, V, A> {
+    RevValueIter {
+      stack: collect_in([RevFrame::Node(self)], self.allocator().clone()),
+      max_remaining,
     }
   }
 }
@@ -559,16 +583,14 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     found
   }
 
-  /// Iterates references to every value in this subtree, in key order.
-  #[inline]
-  pub(crate) fn value_iter(&self) -> ValueIter<'_, P, C, V, A> {
-    ValueIter::from_stack(collect_in([self], self.allocator().clone()))
-  }
-
   /// Iterates references to the values of every *strict* descendant of `key`, in
   /// key order.
   #[inline]
-  pub(crate) fn descendant_iter<'k, K, I>(&self, key: I) -> ValueIter<'_, P, C, V, A>
+  pub(crate) fn descendant_iter<'k, K, I>(
+    &self,
+    key: I,
+    max_remaining: usize,
+  ) -> ValueIter<'_, P, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
@@ -576,8 +598,11 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     // `ValueIter` pops from the back, so the seed roots (collected in ascending
     // first-component order) are reversed to make the smallest subtree pop first.
     let mut roots = self.descendant_roots::<K, _>(key);
+    if roots.is_empty() {
+      return ValueIter::from_stack(roots, 0);
+    }
     roots.reverse();
-    ValueIter::from_stack(roots)
+    ValueIter::from_stack(roots, max_remaining)
   }
 
   /// Returns the subtree roots whose union is exactly the *strict* descendants of
@@ -635,23 +660,21 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     }
   }
 
-  /// Iterates references to every value in this subtree, in reverse key order.
-  #[inline]
-  fn rev_value_iter(&self) -> RevValueIter<'_, P, C, V, A> {
-    RevValueIter {
-      stack: collect_in([RevFrame::Node(self)], self.allocator().clone()),
-    }
-  }
-
   /// Iterates references to the values of every *strict* descendant of `key`, in
   /// reverse key order.
   #[inline]
-  fn descendant_rev_iter<'k, K, I>(&self, key: I) -> RevValueIter<'_, P, C, V, A>
+  fn descendant_rev_iter<'k, K, I>(
+    &self,
+    key: I,
+    max_remaining: usize,
+  ) -> RevValueIter<'_, P, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    RevValueIter::from_nodes(self.descendant_roots::<K, _>(key))
+    let roots = self.descendant_roots::<K, _>(key);
+    let max_remaining = if roots.is_empty() { 0 } else { max_remaining };
+    RevValueIter::from_nodes(roots, max_remaining)
   }
 
   /// Builds an ascending cursor over the entries whose key lies within
@@ -662,21 +685,25 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     &self,
     lower: Bound<Vec<C, A>>,
     upper: Bound<Vec<C, A>>,
+    max_remaining: usize,
   ) -> RangeIter<'_, P, C, V, A>
   where
     C: Clone,
   {
-    let mut stack = Vec::new_in(self.allocator().clone());
+    let mut front = Vec::new_in(self.allocator().clone());
     let key = Vec::new_in(self.allocator().clone());
     match &lower {
-      Bound::Unbounded => stack.push(RangeFrame::Node { node: self, key }),
-      Bound::Included(lb) => seed_lower(&mut stack, self, key, lb, true),
-      Bound::Excluded(lb) => seed_lower(&mut stack, self, key, lb, false),
+      Bound::Unbounded => front.push(RangeFrame::Node { node: self, key }),
+      Bound::Included(lb) => seed_lower(&mut front, self, key, lb, true),
+      Bound::Excluded(lb) => seed_lower(&mut front, self, key, lb, false),
     }
+    let done = front.is_empty();
     RangeIter {
-      stack,
+      front,
       upper,
-      done: false,
+      done,
+      back: None,
+      max_remaining: if done { 0 } else { max_remaining },
     }
   }
 
@@ -688,6 +715,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     &self,
     lower: Bound<Vec<C, A>>,
     upper: Bound<Vec<C, A>>,
+    max_remaining: usize,
   ) -> RevRangeIter<'_, P, C, V, A>
   where
     C: Clone,
@@ -699,10 +727,12 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
       Bound::Included(ub) => seed_upper(&mut stack, self, key, ub, true),
       Bound::Excluded(ub) => seed_upper(&mut stack, self, key, ub, false),
     }
+    let done = stack.is_empty();
     RevRangeIter {
       stack,
       lower,
-      done: false,
+      done,
+      max_remaining: if done { 0 } else { max_remaining },
     }
   }
 
@@ -742,23 +772,31 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
   /// value at `key` itself**, in key order (the node-inclusive mirror of
   /// [`descendant_iter`](Self::descendant_iter)).
   #[inline]
-  fn descendant_iter_inclusive<'k, K, I>(&self, key: I) -> ValueIter<'_, P, C, V, A>
+  fn descendant_iter_inclusive<'k, K, I>(
+    &self,
+    key: I,
+    max_remaining: usize,
+  ) -> ValueIter<'_, P, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
     match self.prefix_node::<K, _>(key) {
-      Some(node) => ValueIter::from_stack(collect_in([node], self.allocator().clone())),
+      Some(node) => {
+        ValueIter::from_stack(collect_in([node], self.allocator().clone()), max_remaining)
+      }
       None => ValueIter::empty(self.allocator().clone()),
     }
   }
 
-  /// Returns the subtree roots (with their reconstructed keys, in ascending key
-  /// order) whose union is the entries having `key` as a prefix: node-`inclusive`
-  /// yields the single prefix node; strict yields its children (the value at the
-  /// prefix key is excluded). Empty if no stored key has `key` as a prefix. The
-  /// key-carrying, inclusive-capable form of [`descendant_roots`](Self::descendant_roots).
-  fn prefix_seed<'k, K, I>(&self, key: I, inclusive: bool) -> Vec<PrefixRoot<'_, P, C, V, A>, A>
+  /// Descends to the subtree root covering entries with `key` as a prefix.
+  /// Returns `(node, key, include_self)` where `include_self` is `true` iff
+  /// `node.value` belongs in the walk (`inclusive`, or `key` ended mid-edge).
+  fn prefix_anchor<'k, K, I>(
+    &self,
+    key: I,
+    inclusive: bool,
+  ) -> Option<(&Node<P, C, V, A>, Vec<C, A>, bool)>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
@@ -769,20 +807,13 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
     let mut key = key.peekable();
     loop {
       let Some(first) = key.peek() else {
-        // `key` ends exactly at `node`.
-        if inclusive {
-          return collect_in([(node, acc)], self.allocator().clone());
+        if !inclusive && node.children().is_empty() {
+          return None;
         }
-        return collect_in(
-          node
-            .children()
-            .iter()
-            .map(|edge| (&*edge.child, key_with_label(&acc, &edge.label))),
-          self.allocator().clone(),
-        );
+        return Some((node, acc, inclusive));
       };
       let Ok(i) = node.child_index_cmp::<K>(first.clone()) else {
-        return Vec::new_in(self.allocator().clone());
+        return None;
       };
       let edge = &node.children()[i];
       let label = edge.label.as_slice();
@@ -794,55 +825,91 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
         // `key` ends mid-edge: the whole child subtree carries the prefix, and its
         // key strictly extends `key`, so inclusive and strict agree here.
         acc.extend_from_slice(label);
-        return collect_in([(&*edge.child, acc)], self.allocator().clone());
+        return Some((&*edge.child, acc, true));
       } else {
-        return Vec::new_in(self.allocator().clone());
+        return None;
       }
     }
   }
 
   /// Forward `(key, value)` cursor over the entries having `key` as a prefix
   /// (node-`inclusive`, or strict), in ascending key order.
-  fn prefix_range_iter<'k, K, I>(&self, key: I, inclusive: bool) -> RangeIter<'_, P, C, V, A>
+  fn prefix_range_iter<'k, K, I>(
+    &self,
+    key: I,
+    inclusive: bool,
+    max_remaining: usize,
+  ) -> RangeIter<'_, P, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    // `RangeIter` pops from the top, so push the ascending roots largest-first —
-    // the smallest is expanded first, giving ascending output.
-    let mut roots = self.prefix_seed::<K, _>(key, inclusive);
-    let mut stack = Vec::with_capacity_in(roots.len(), self.allocator().clone());
-    while let Some((node, key)) = roots.pop() {
-      stack.push(RangeFrame::Node { node, key });
-    }
+    let Some((node, acc, include_self)) = self.prefix_anchor::<K, _>(key, inclusive) else {
+      return RangeIter::empty(self.allocator().clone());
+    };
+    let front = if include_self {
+      collect_in(
+        [RangeFrame::Node { node, key: acc }],
+        self.allocator().clone(),
+      )
+    } else {
+      // `RangeIter` pops from the top, so push children largest-first for ascending output.
+      let mut stack = Vec::with_capacity_in(node.children().len(), self.allocator().clone());
+      for edge in node.children().iter().rev() {
+        stack.push(RangeFrame::Node {
+          node: &edge.child,
+          key: key_with_label(&acc, &edge.label),
+        });
+      }
+      stack
+    };
     RangeIter {
-      stack,
+      front,
       upper: Bound::Unbounded,
       done: false,
+      back: None,
+      max_remaining,
     }
   }
 
   /// Reverse `(key, value)` cursor over the entries having `key` as a prefix
   /// (node-`inclusive`, or strict), in descending key order.
-  fn prefix_rev_range_iter<'k, K, I>(&self, key: I, inclusive: bool) -> RevRangeIter<'_, P, C, V, A>
+  fn prefix_rev_range_iter<'k, K, I>(
+    &self,
+    key: I,
+    inclusive: bool,
+    max_remaining: usize,
+  ) -> RevRangeIter<'_, P, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    // `RevRangeIter` pops from the top, so push the ascending roots smallest-first —
-    // the largest is expanded first, giving descending output.
-    let mut roots = self.prefix_seed::<K, _>(key, inclusive);
-    roots.reverse();
-    let mut stack = Vec::with_capacity_in(roots.len(), self.allocator().clone());
-    while let Some((node, key)) = roots.pop() {
-      stack.push(RangeFrame::Node { node, key });
-    }
+    let Some((node, acc, include_self)) = self.prefix_anchor::<K, _>(key, inclusive) else {
+      return RevRangeIter::empty(self.allocator().clone());
+    };
+    let stack = if include_self {
+      collect_in(
+        [RangeFrame::Node { node, key: acc }],
+        self.allocator().clone(),
+      )
+    } else {
+      // `RevRangeIter` pops from the top, so push children smallest-first for descending output.
+      let mut stack = Vec::with_capacity_in(node.children().len(), self.allocator().clone());
+      for edge in node.children().iter() {
+        stack.push(RangeFrame::Node {
+          node: &edge.child,
+          key: key_with_label(&acc, &edge.label),
+        });
+      }
+      stack
+    };
     RevRangeIter {
       stack,
       lower: Bound::Unbounded,
       done: false,
+      max_remaining,
     }
   }
 }
@@ -1601,10 +1668,10 @@ where
 impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// Iterates references to every value in the trie, in key order.
   #[inline]
-  pub(crate) fn values(&self) -> ValueIter<'_, P, C, V, A> {
-    match self.root.as_ref() {
-      Some(root) => root.value_iter(),
-      None => ValueIter::empty(self.alloc.clone()),
+  pub(crate) fn values(&self) -> ExactValueIter<'_, P, C, V, A> {
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => ExactValueIter::new(root, self.len),
+      None => ExactValueIter::empty(self.alloc.clone()),
     }
   }
 
@@ -1615,7 +1682,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref() {
+    match self.root.as_ref().filter(|_| self.len > 0) {
       Some(root) => SliceIter::new(root.ancestors::<K, _>(key)),
       None => SliceIter::new(Vec::new_in(self.alloc.clone())),
     }
@@ -1628,8 +1695,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref() {
-      Some(root) => root.descendant_iter::<K, _>(key),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.descendant_iter::<K, _>(key, self.len),
       None => ValueIter::empty(self.alloc.clone()),
     }
   }
@@ -1654,10 +1721,10 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
 
   /// Iterates references to every value in the trie, in reverse key order.
   #[inline]
-  pub(crate) fn values_rev(&self) -> RevValueIter<'_, P, C, V, A> {
-    match self.root.as_ref() {
-      Some(root) => root.rev_value_iter(),
-      None => RevValueIter::empty(self.alloc.clone()),
+  pub(crate) fn values_rev(&self) -> ExactRevValueIter<'_, P, C, V, A> {
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => ExactRevValueIter::new(root, self.len),
+      None => ExactRevValueIter::empty(self.alloc.clone()),
     }
   }
 
@@ -1669,8 +1736,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref() {
-      Some(root) => root.descendant_rev_iter::<K, _>(key),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.descendant_rev_iter::<K, _>(key, self.len),
       None => RevValueIter::empty(self.alloc.clone()),
     }
   }
@@ -1686,8 +1753,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   where
     C: Clone,
   {
-    match self.root.as_ref() {
-      Some(root) => root.range_iter(lower, upper),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.range_iter(lower, upper, self.len),
       None => RangeIter::empty(self.alloc.clone()),
     }
   }
@@ -1703,8 +1770,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   where
     C: Clone,
   {
-    match self.root.as_ref() {
-      Some(root) => root.rev_range_iter(lower, upper),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.rev_range_iter(lower, upper, self.len),
       None => RevRangeIter::empty(self.alloc.clone()),
     }
   }
@@ -1718,8 +1785,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    match self.root.as_ref() {
-      Some(root) => root.descendant_iter_inclusive::<K, _>(key),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.descendant_iter_inclusive::<K, _>(key, self.len),
       None => ValueIter::empty(self.alloc.clone()),
     }
   }
@@ -1737,8 +1804,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    match self.root.as_ref() {
-      Some(root) => root.prefix_range_iter::<K, _>(key, inclusive),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.prefix_range_iter::<K, _>(key, inclusive, self.len),
       None => RangeIter::empty(self.alloc.clone()),
     }
   }
@@ -1756,8 +1823,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    match self.root.as_ref() {
-      Some(root) => root.prefix_rev_range_iter::<K, _>(key, inclusive),
+    match self.root.as_ref().filter(|_| self.len > 0) {
+      Some(root) => root.prefix_rev_range_iter::<K, _>(key, inclusive, self.len),
       None => RevRangeIter::empty(self.alloc.clone()),
     }
   }
@@ -1771,7 +1838,7 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     I: Iterator<Item = K::Component<'k>>,
     C: Clone,
   {
-    match self.root.as_ref() {
+    match self.root.as_ref().filter(|_| self.len > 0) {
       Some(root) => root.ancestor_entries::<K, _>(key),
       None => Vec::new_in(self.alloc.clone()),
     }
@@ -2074,13 +2141,28 @@ where
 }
 
 /// Depth-first iterator over references to every value in a forest of subtrees,
-/// in key order. Shared by the public `values` / `descendants` iterators.
+/// in key order. Shared by the public `descendants` iterators and [`ExactValueIter`].
 pub(crate) struct ValueIter<'a, P, C, V, A>
 where
   P: NodePtr,
   A: Allocator,
 {
   stack: Vec<&'a Node<P, C, V, A>, A>,
+  max_remaining: usize,
+}
+
+impl<P, C, V, A> Clone for ValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      stack: self.stack.clone(),
+      max_remaining: self.max_remaining,
+    }
+  }
 }
 
 impl<'a, P, C, V, A> ValueIter<'a, P, C, V, A>
@@ -2092,12 +2174,19 @@ where
   pub(crate) fn empty(alloc: A) -> Self {
     Self {
       stack: Vec::new_in(alloc),
+      max_remaining: 0,
     }
   }
 
   #[inline]
-  pub(crate) const fn from_stack(stack: Vec<&'a Node<P, C, V, A>, A>) -> Self {
-    Self { stack }
+  pub(crate) const fn from_stack(
+    stack: Vec<&'a Node<P, C, V, A>, A>,
+    max_remaining: usize,
+  ) -> Self {
+    Self {
+      stack,
+      max_remaining,
+    }
   }
 }
 
@@ -2108,6 +2197,7 @@ where
 {
   type Item = &'a V;
 
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     while let Some(node) = self.stack.pop() {
       // push children in reverse so the smallest is visited first (key order)
@@ -2115,23 +2205,282 @@ where
         self.stack.push(&edge.child);
       }
       if let Some(v) = node.value.as_ref() {
+        self.max_remaining = self.max_remaining.saturating_sub(1);
         return Some(v);
       }
     }
+    self.max_remaining = 0;
     None
   }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    if self.stack.is_empty() {
+      return (0, Some(0));
+    }
+    // Every node on the stack belongs to a non-empty canonical trie, so each
+    // child edge leads to at least one disjoint value.
+    let mut lower = 0usize;
+    let mut exact = true;
+    for &node in &self.stack {
+      let own = usize::from(node.value.is_some());
+      let children = node.children().len();
+      lower += own + children;
+      if children > 0 {
+        exact = false;
+      }
+    }
+    if exact {
+      (lower, Some(lower))
+    } else {
+      (lower, Some(self.max_remaining.max(lower)))
+    }
+  }
+
+  fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    while let Some(node) = self.stack.pop() {
+      for edge in node.children().iter().rev() {
+        self.stack.push(&edge.child);
+      }
+      if let Some(v) = node.value.as_ref() {
+        accum = f(accum, v);
+      }
+    }
+    accum
+  }
+}
+
+impl<P, C, V, A> FusedIterator for ValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+}
+
+/// Exact-size, double-ended iterator over references to every value in a trie.
+///
+/// The reverse stack is seeded lazily on the first `next_back()` or `rfold()`
+/// call; `remaining` stops front and back from ever crossing or overlapping.
+pub(crate) struct ExactValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  front: ValueIter<'a, P, C, V, A>,
+  back: RevValueIter<'a, P, C, V, A>,
+  back_root: Option<&'a Node<P, C, V, A>>,
+  remaining: usize,
+}
+
+impl<P, C, V, A> Clone for ExactValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    if self.remaining == 0 {
+      return Self::empty(self.front.stack.allocator().clone());
+    }
+    Self {
+      front: self.front.clone(),
+      back: self.back.clone(),
+      back_root: self.back_root,
+      remaining: self.remaining,
+    }
+  }
+}
+
+impl<'a, P, C, V, A> ExactValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  pub(crate) fn empty(alloc: A) -> Self {
+    Self {
+      front: ValueIter::empty(alloc.clone()),
+      back: RevValueIter::empty(alloc),
+      back_root: None,
+      remaining: 0,
+    }
+  }
+
+  #[inline]
+  fn new(root: &'a Node<P, C, V, A>, len: usize) -> Self {
+    Self {
+      front: root.value_iter(len),
+      back: RevValueIter::empty(root.allocator().clone()),
+      back_root: Some(root),
+      remaining: len,
+    }
+  }
+}
+
+impl<'a, P, C, V, A> Iterator for ExactValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  type Item = &'a V;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.remaining == 0 {
+      return None;
+    }
+    let v = self.front.next()?;
+    self.remaining -= 1;
+    Some(v)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.remaining, Some(self.remaining))
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.remaining
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    let mut rem = self.remaining;
+    if rem == 0 {
+      return accum;
+    }
+    // Forward-only fast path: `next_back` was never called, so every remaining
+    // item in `front` is unyielded and needs no counter decrement in the loop.
+    if self.back_root.is_some() {
+      return self.front.fold(accum, f);
+    }
+    while rem > 0 {
+      let Some(node) = self.front.stack.pop() else {
+        break;
+      };
+      for edge in node.children().iter().rev() {
+        self.front.stack.push(&edge.child);
+      }
+      if let Some(v) = node.value.as_ref() {
+        rem -= 1;
+        accum = f(accum, v);
+      }
+    }
+    accum
+  }
+}
+
+impl<P, C, V, A> DoubleEndedIterator for ExactValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    if self.remaining == 0 {
+      return None;
+    }
+    if let Some(root) = self.back_root.take() {
+      self.back.stack.push(RevFrame::Node(root));
+    }
+    let v = self.back.next()?;
+    self.remaining -= 1;
+    Some(v)
+  }
+
+  fn rfold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    let mut rem = self.remaining;
+    if rem == 0 {
+      return accum;
+    }
+    if let Some(root) = self.back_root.take() {
+      self.back.stack.push(RevFrame::Node(root));
+    }
+    while rem > 0 {
+      let Some(frame) = self.back.stack.pop() else {
+        break;
+      };
+      match frame {
+        RevFrame::Node(node) => {
+          if let Some(v) = node.value.as_ref() {
+            self.back.stack.push(RevFrame::Value(v));
+          }
+          for edge in node.children() {
+            self.back.stack.push(RevFrame::Node(&edge.child));
+          }
+        }
+        RevFrame::Value(v) => {
+          rem -= 1;
+          accum = f(accum, v);
+        }
+      }
+    }
+    accum
+  }
+}
+
+impl<P, C, V, A> ExactSizeIterator for ExactValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  #[inline]
+  fn len(&self) -> usize {
+    self.remaining
+  }
+}
+
+impl<P, C, V, A> FusedIterator for ExactValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
 }
 
 /// Iterator over a pre-collected list of value references (the ancestor chain).
 pub(crate) struct SliceIter<'a, V, A: Allocator> {
   values: Vec<&'a V, A>,
-  pos: usize,
+  front: usize,
+  back: usize,
+}
+
+impl<V, A: Allocator + Clone> Clone for SliceIter<'_, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    let slice = self.as_slice();
+    let mut values = Vec::with_capacity_in(slice.len(), self.values.allocator().clone());
+    values.extend_from_slice(slice);
+    Self::new(values)
+  }
 }
 
 impl<'a, V, A: Allocator> SliceIter<'a, V, A> {
   #[inline]
-  pub(crate) const fn new(values: Vec<&'a V, A>) -> Self {
-    Self { values, pos: 0 }
+  pub(crate) fn new(values: Vec<&'a V, A>) -> Self {
+    let back = values.len();
+    Self {
+      values,
+      front: 0,
+      back,
+    }
+  }
+
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[&'a V] {
+    &self.values[self.front..self.back]
   }
 }
 
@@ -2140,13 +2489,96 @@ impl<'a, V, A: Allocator> Iterator for SliceIter<'a, V, A> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let v = self.values.get(self.pos).copied();
-    if v.is_some() {
-      self.pos += 1;
+    if self.front == self.back {
+      return None;
     }
-    v
+    let v = self.values[self.front];
+    self.front += 1;
+    Some(v)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    let len = self.back - self.front;
+    (len, Some(len))
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.back - self.front
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    let rem = self.back - self.front;
+    if n >= rem {
+      self.front = self.back;
+      return None;
+    }
+    self.front += n;
+    let v = self.values[self.front];
+    self.front += 1;
+    Some(v)
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.values[self.front..self.back]
+      .iter()
+      .copied()
+      .fold(init, f)
   }
 }
+
+impl<V, A: Allocator> DoubleEndedIterator for SliceIter<'_, V, A> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    if self.front == self.back {
+      return None;
+    }
+    self.back -= 1;
+    Some(self.values[self.back])
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    let rem = self.back - self.front;
+    if n >= rem {
+      self.back = self.front;
+      return None;
+    }
+    self.back -= n + 1;
+    Some(self.values[self.back])
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.values[self.front..self.back]
+      .iter()
+      .copied()
+      .rfold(init, f)
+  }
+}
+
+impl<V, A: Allocator> ExactSizeIterator for SliceIter<'_, V, A> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.back - self.front
+  }
+}
+
+impl<V, A: Allocator> FusedIterator for SliceIter<'_, V, A> {}
 
 /// After a child edge has been mutated, restore canonical (path-compressed)
 /// shape at index `i` of `node`: prune an emptied child, or collapse a
@@ -2231,6 +2663,15 @@ where
   Value(&'a V),
 }
 
+impl<P: NodePtr, C, V, A: Allocator> Copy for RevFrame<'_, P, C, V, A> {}
+
+impl<P: NodePtr, C, V, A: Allocator> Clone for RevFrame<'_, P, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
 /// Depth-first iterator over references to every value in a forest of subtrees, in
 /// *reverse* key order (mirror of [`ValueIter`]). A node's own value sorts before
 /// all its descendants, so descending order visits the larger children first and
@@ -2241,6 +2682,21 @@ where
   A: Allocator,
 {
   stack: Vec<RevFrame<'a, P, C, V, A>, A>,
+  max_remaining: usize,
+}
+
+impl<P, C, V, A> Clone for RevValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      stack: self.stack.clone(),
+      max_remaining: self.max_remaining,
+    }
+  }
 }
 
 impl<'a, P, C, V, A> RevValueIter<'a, P, C, V, A>
@@ -2252,6 +2708,7 @@ where
   pub(crate) fn empty(alloc: A) -> Self {
     Self {
       stack: Vec::new_in(alloc),
+      max_remaining: 0,
     }
   }
 
@@ -2259,7 +2716,7 @@ where
   /// order; iteration then yields them in descending order (the last/largest root
   /// is processed first).
   #[inline]
-  fn from_nodes(nodes: Vec<&'a Node<P, C, V, A>, A>) -> Self
+  fn from_nodes(nodes: Vec<&'a Node<P, C, V, A>, A>, max_remaining: usize) -> Self
   where
     A: Clone,
   {
@@ -2268,6 +2725,7 @@ where
         nodes.iter().copied().map(RevFrame::Node),
         nodes.allocator().clone(),
       ),
+      max_remaining,
     }
   }
 }
@@ -2279,6 +2737,7 @@ where
 {
   type Item = &'a V;
 
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     while let Some(frame) = self.stack.pop() {
       match frame {
@@ -2293,16 +2752,184 @@ where
             self.stack.push(RevFrame::Node(&edge.child));
           }
         }
-        RevFrame::Value(v) => return Some(v),
+        RevFrame::Value(v) => {
+          self.max_remaining = self.max_remaining.saturating_sub(1);
+          return Some(v);
+        }
       }
     }
+    self.max_remaining = 0;
     None
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    if self.stack.is_empty() {
+      return (0, Some(0));
+    }
+    let mut lower = 0usize;
+    let mut exact = true;
+    for frame in &self.stack {
+      match frame {
+        RevFrame::Value(_) => lower += 1,
+        RevFrame::Node(node) => {
+          let own = usize::from(node.value.is_some());
+          let children = node.children().len();
+          lower += own + children;
+          if children > 0 {
+            exact = false;
+          }
+        }
+      }
+    }
+    if exact {
+      (lower, Some(lower))
+    } else {
+      (lower, Some(self.max_remaining.max(lower)))
+    }
+  }
+
+  fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    while let Some(frame) = self.stack.pop() {
+      match frame {
+        RevFrame::Node(node) => {
+          if let Some(v) = node.value.as_ref() {
+            self.stack.push(RevFrame::Value(v));
+          }
+          for edge in node.children() {
+            self.stack.push(RevFrame::Node(&edge.child));
+          }
+        }
+        RevFrame::Value(v) => {
+          accum = f(accum, v);
+        }
+      }
+    }
+    accum
   }
 }
 
-/// A frame in [`RangeIter`]'s explicit DFS stack. Each frame carries the
-/// reconstructed key prefix from the root, so a yielded entry's full key is built
-/// without a second traversal.
+impl<P, C, V, A> FusedIterator for RevValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+}
+
+/// Exact-size reverse iterator over references to every value in a trie.
+pub(crate) struct ExactRevValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  inner: RevValueIter<'a, P, C, V, A>,
+  remaining: usize,
+}
+
+impl<P, C, V, A> Clone for ExactRevValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    if self.remaining == 0 {
+      return Self::empty(self.inner.stack.allocator().clone());
+    }
+    Self {
+      inner: self.inner.clone(),
+      remaining: self.remaining,
+    }
+  }
+}
+
+impl<'a, P, C, V, A> ExactRevValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  #[inline]
+  pub(crate) fn empty(alloc: A) -> Self {
+    Self {
+      inner: RevValueIter::empty(alloc),
+      remaining: 0,
+    }
+  }
+
+  #[inline]
+  fn new(root: &'a Node<P, C, V, A>, len: usize) -> Self
+  where
+    A: Clone,
+  {
+    Self {
+      inner: root.rev_value_iter(len),
+      remaining: len,
+    }
+  }
+}
+
+impl<'a, P, C, V, A> Iterator for ExactRevValueIter<'a, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  type Item = &'a V;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.remaining == 0 {
+      return None;
+    }
+    let v = self.inner.next()?;
+    self.remaining -= 1;
+    Some(v)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.remaining, Some(self.remaining))
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.remaining
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    if self.remaining == 0 {
+      return init;
+    }
+    self.inner.fold(init, f)
+  }
+}
+
+impl<P, C, V, A> ExactSizeIterator for ExactRevValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+  #[inline]
+  fn len(&self) -> usize {
+    self.remaining
+  }
+}
+
+impl<P, C, V, A> FusedIterator for ExactRevValueIter<'_, P, C, V, A>
+where
+  P: NodePtr,
+  A: Allocator,
+{
+}
+
+/// A frame in [`RangeIter`]'s and [`RevRangeIter`]'s explicit DFS stacks. Each
+/// frame carries the reconstructed key prefix from the root, so a yielded
+/// entry's full key is built without a second traversal.
 enum RangeFrame<'a, P, C, V, A>
 where
   P: NodePtr,
@@ -2318,17 +2945,122 @@ where
   },
 }
 
-/// Forward cursor over `(key, value)` entries within a range, in ascending key
-/// order. Borrows the shared node graph (`&V`, no value clones); each yielded key
-/// is reconstructed by concatenating the root-to-node edge labels.
+impl<P, C, V, A> Clone for RangeFrame<'_, P, C, V, A>
+where
+  C: Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    match self {
+      Self::Node { node, key } => Self::Node {
+        node,
+        key: key.clone(),
+      },
+      Self::Yield { key, value } => Self::Yield {
+        key: key.clone(),
+        value,
+      },
+    }
+  }
+}
+
+#[inline]
+fn within_upper<C: Ord, A: Allocator>(key: &[C], upper: &Bound<Vec<C, A>>) -> bool {
+  match upper {
+    Bound::Unbounded => true,
+    Bound::Included(ub) => key.cmp(ub.as_slice()) != Ordering::Greater,
+    Bound::Excluded(ub) => key.cmp(ub.as_slice()) == Ordering::Less,
+  }
+}
+
+#[inline]
+fn within_lower<C: Ord, A: Allocator>(key: &[C], lower: &Bound<Vec<C, A>>) -> bool {
+  match lower {
+    Bound::Unbounded => true,
+    Bound::Included(lb) => key.cmp(lb.as_slice()) != Ordering::Less,
+    Bound::Excluded(lb) => key.cmp(lb.as_slice()) == Ordering::Greater,
+  }
+}
+
+/// Appends the in-range portion of `frame` onto `back` in ascending key order
+/// (smallest deepest, largest on top), preserving the invariant that every frame
+/// in `back` satisfies `upper`.
+fn push_frame_to_back<'a, P, C, V, A>(
+  back: &mut Vec<RangeFrame<'a, P, C, V, A>, A>,
+  upper: &Bound<Vec<C, A>>,
+  frame: RangeFrame<'a, P, C, V, A>,
+) where
+  C: Ord + Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  match frame {
+    RangeFrame::Yield { key, value } => {
+      if within_upper(&key, upper) {
+        back.push(RangeFrame::Yield { key, value });
+      }
+    }
+    RangeFrame::Node { node, key } => {
+      let (ub, included) = match upper {
+        Bound::Unbounded => {
+          back.push(RangeFrame::Node { node, key });
+          return;
+        }
+        Bound::Included(ub) => (ub.as_slice(), true),
+        Bound::Excluded(ub) => (ub.as_slice(), false),
+      };
+      let shared = common_len(&key, ub);
+      if shared < key.len() {
+        if shared < ub.len() && key[shared] < ub[shared] {
+          back.push(RangeFrame::Node { node, key });
+        }
+        return;
+      }
+      seed_upper(back, node, key, &ub[shared..], included);
+    }
+  }
+}
+
+/// Double-ended cursor over `(key, value)` entries within a range or prefix,
+/// ascending from the front and descending from the back.
+///
+/// Invariant: `front` holds frames strictly descending from index 0 to the top,
+/// `back` (lazily allocated on the first reverse call) holds frames strictly
+/// ascending from index 0 to the top that already satisfy `upper`, and every
+/// key in `front` is strictly smaller than every key in `back`.
 pub(crate) struct RangeIter<'a, P, C, V, A>
 where
   P: NodePtr,
   A: Allocator,
 {
-  stack: Vec<RangeFrame<'a, P, C, V, A>, A>,
+  front: Vec<RangeFrame<'a, P, C, V, A>, A>,
   upper: Bound<Vec<C, A>>,
   done: bool,
+  back: Option<Vec<RangeFrame<'a, P, C, V, A>, A>>,
+  max_remaining: usize,
+}
+
+impl<P, C, V, A> Clone for RangeIter<'_, P, C, V, A>
+where
+  C: Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    if self.done {
+      return Self::empty(self.front.allocator().clone());
+    }
+    Self {
+      front: self.front.clone(),
+      upper: self.upper.clone(),
+      done: false,
+      back: self.back.clone(),
+      max_remaining: self.max_remaining,
+    }
+  }
 }
 
 impl<P, C, V, A> RangeIter<'_, P, C, V, A>
@@ -2339,9 +3071,11 @@ where
   #[inline]
   pub(crate) fn empty(alloc: A) -> Self {
     Self {
-      stack: Vec::new_in(alloc),
+      front: Vec::new_in(alloc),
       upper: Bound::Unbounded,
       done: true,
+      back: None,
+      max_remaining: 0,
     }
   }
 }
@@ -2358,42 +3092,304 @@ where
     if self.done {
       return None;
     }
-    while let Some(frame) = self.stack.pop() {
-      match frame {
-        RangeFrame::Node { node, key } => {
-          // Push children in reverse so the smallest is visited first (ascending),
-          // then the node's own value on top so it precedes its descendants.
-          for edge in node.children().iter().rev() {
-            let child_key = key_with_label(&key, &edge.label);
-            self.stack.push(RangeFrame::Node {
-              node: &edge.child,
-              key: child_key,
-            });
+    loop {
+      while let Some(frame) = self.front.pop() {
+        match frame {
+          RangeFrame::Node { node, key } => {
+            // Push children in reverse so the smallest is visited first (ascending),
+            // then the node's own value on top so it precedes its descendants.
+            for edge in node.children().iter().rev() {
+              let child_key = key_with_label(&key, &edge.label);
+              self.front.push(RangeFrame::Node {
+                node: &edge.child,
+                key: child_key,
+              });
+            }
+            if let Some(value) = node.value.as_ref() {
+              self.front.push(RangeFrame::Yield { key, value });
+            }
           }
-          if let Some(value) = node.value.as_ref() {
-            self.stack.push(RangeFrame::Yield { key, value });
+          RangeFrame::Yield { key, value } => {
+            // Entries arrive in ascending order, so the first key past the upper
+            // bound ends iteration: nothing remaining can be within range.
+            if within_upper(&key, &self.upper) {
+              self.max_remaining = self.max_remaining.saturating_sub(1);
+              return Some((key, value));
+            }
+            self.done = true;
+            self.front.clear();
+            if let Some(back) = self.back.as_mut() {
+              back.clear();
+            }
+            self.max_remaining = 0;
+            return None;
           }
         }
-        RangeFrame::Yield { key, value } => {
-          // Entries arrive in ascending order, so the first key past the upper
-          // bound ends iteration: nothing remaining can be within range.
-          let within = match &self.upper {
-            Bound::Unbounded => true,
-            Bound::Included(ub) => key.cmp(ub) != Ordering::Greater,
-            Bound::Excluded(ub) => key.cmp(ub) == Ordering::Less,
-          };
-          if within {
-            return Some((key, value));
-          }
-          self.done = true;
-          self.stack.clear();
-          return None;
+      }
+      let Some(back) = self.back.as_mut() else {
+        self.done = true;
+        self.max_remaining = 0;
+        return None;
+      };
+      if back.is_empty() {
+        self.done = true;
+        self.max_remaining = 0;
+        return None;
+      }
+      // Split the smallest half of `back` into `front` in reverse order for
+      // amortized O(1) rebalancing under alternating front/back calls.
+      let mid = back.len().div_ceil(2);
+      let keep = back.len() - mid;
+      back.rotate_left(mid);
+      self.front.reserve(mid);
+      while back.len() > keep {
+        if let Some(frame) = back.pop() {
+          self.front.push(frame);
         }
       }
     }
-    self.done = true;
-    None
   }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    if self.done {
+      return (0, Some(0));
+    }
+    let mut lower = 0usize;
+    let mut exact = true;
+
+    // Scan `front` from top (smallest) to bottom (largest), stopping as soon as
+    // a frame reaches or exceeds `upper`.
+    for frame in self.front.iter().rev() {
+      match frame {
+        RangeFrame::Yield { key, .. } => {
+          if within_upper(key, &self.upper) {
+            lower += 1;
+          } else {
+            break;
+          }
+        }
+        RangeFrame::Node { node, key } => {
+          let own = usize::from(node.value.is_some());
+          let children = node.children().len();
+          match &self.upper {
+            Bound::Unbounded => {
+              lower += own + children;
+              if children > 0 {
+                exact = false;
+              }
+            }
+            Bound::Included(ub) | Bound::Excluded(ub) => {
+              let included = matches!(self.upper, Bound::Included(_));
+              let ub = ub.as_slice();
+              let shared = common_len(key, ub);
+              if shared < key.len() {
+                if shared < ub.len() && key[shared] < ub[shared] {
+                  lower += own + children;
+                  if children > 0 {
+                    exact = false;
+                  }
+                } else {
+                  break;
+                }
+              } else if key.len() == ub.len() {
+                if included && own == 1 {
+                  lower += 1;
+                }
+                break;
+              } else {
+                // `key` is a strict prefix of `ub`: `node.value` is `< ub`,
+                // children may straddle `ub`, and all deeper frames are `> ub`.
+                lower += own;
+                if children > 0 {
+                  exact = false;
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Every frame in `back` already satisfies `upper`.
+    if let Some(back) = &self.back {
+      for frame in back {
+        match frame {
+          RangeFrame::Yield { .. } => lower += 1,
+          RangeFrame::Node { node, .. } => {
+            let own = usize::from(node.value.is_some());
+            let children = node.children().len();
+            lower += own + children;
+            if children > 0 {
+              exact = false;
+            }
+          }
+        }
+      }
+    }
+
+    if exact {
+      (lower, Some(lower))
+    } else {
+      (lower, Some(self.max_remaining.max(lower)))
+    }
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    if self.done {
+      return accum;
+    }
+    loop {
+      while let Some(frame) = self.front.pop() {
+        match frame {
+          RangeFrame::Node { node, key } => {
+            for edge in node.children().iter().rev() {
+              let child_key = key_with_label(&key, &edge.label);
+              self.front.push(RangeFrame::Node {
+                node: &edge.child,
+                key: child_key,
+              });
+            }
+            if let Some(value) = node.value.as_ref() {
+              self.front.push(RangeFrame::Yield { key, value });
+            }
+          }
+          RangeFrame::Yield { key, value } => {
+            if within_upper(&key, &self.upper) {
+              accum = f(accum, (key, value));
+            } else {
+              return accum;
+            }
+          }
+        }
+      }
+      let Some(back) = self.back.as_mut() else {
+        return accum;
+      };
+      if back.is_empty() {
+        return accum;
+      }
+      self.front.reserve(back.len());
+      while let Some(frame) = back.pop() {
+        self.front.push(frame);
+      }
+    }
+  }
+}
+
+impl<P, C, V, A> DoubleEndedIterator for RangeIter<'_, P, C, V, A>
+where
+  C: Ord + Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  fn next_back(&mut self) -> Option<Self::Item> {
+    if self.done {
+      return None;
+    }
+    let back = self
+      .back
+      .get_or_insert_with(|| Vec::new_in(self.front.allocator().clone()));
+    loop {
+      while let Some(frame) = back.pop() {
+        match frame {
+          RangeFrame::Node { node, key } => {
+            if let Some(value) = node.value.as_ref() {
+              back.push(RangeFrame::Yield {
+                key: key.clone(),
+                value,
+              });
+            }
+            for edge in node.children().iter() {
+              let child_key = key_with_label(&key, &edge.label);
+              back.push(RangeFrame::Node {
+                node: &edge.child,
+                key: child_key,
+              });
+            }
+          }
+          RangeFrame::Yield { key, value } => {
+            self.max_remaining = self.max_remaining.saturating_sub(1);
+            return Some((key, value));
+          }
+        }
+      }
+      if self.front.is_empty() {
+        self.done = true;
+        self.max_remaining = 0;
+        return None;
+      }
+      // Split the largest half of `front` into `back` in ascending order,
+      // filtering against `upper`, for amortized O(1) rebalancing.
+      let mid = self.front.len().div_ceil(2);
+      let keep = self.front.len() - mid;
+      self.front.rotate_left(mid);
+      while self.front.len() > keep {
+        if let Some(frame) = self.front.pop() {
+          push_frame_to_back(back, &self.upper, frame);
+        }
+      }
+    }
+  }
+
+  fn rfold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    if self.done {
+      return accum;
+    }
+    let mut back = self
+      .back
+      .take()
+      .unwrap_or_else(|| Vec::new_in(self.front.allocator().clone()));
+    loop {
+      while let Some(frame) = back.pop() {
+        match frame {
+          RangeFrame::Node { node, key } => {
+            if let Some(value) = node.value.as_ref() {
+              back.push(RangeFrame::Yield {
+                key: key.clone(),
+                value,
+              });
+            }
+            for edge in node.children().iter() {
+              let child_key = key_with_label(&key, &edge.label);
+              back.push(RangeFrame::Node {
+                node: &edge.child,
+                key: child_key,
+              });
+            }
+          }
+          RangeFrame::Yield { key, value } => {
+            accum = f(accum, (key, value));
+          }
+        }
+      }
+      if self.front.is_empty() {
+        return accum;
+      }
+      while let Some(frame) = self.front.pop() {
+        push_frame_to_back(&mut back, &self.upper, frame);
+      }
+    }
+  }
+}
+
+impl<P, C, V, A> FusedIterator for RangeIter<'_, P, C, V, A>
+where
+  C: Ord + Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
 }
 
 /// Seeds `stack` (for ascending iteration) with exactly the entries of `node`'s
@@ -2569,6 +3565,27 @@ where
   stack: Vec<RangeFrame<'a, P, C, V, A>, A>,
   lower: Bound<Vec<C, A>>,
   done: bool,
+  max_remaining: usize,
+}
+
+impl<P, C, V, A> Clone for RevRangeIter<'_, P, C, V, A>
+where
+  C: Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
+  #[inline]
+  fn clone(&self) -> Self {
+    if self.done {
+      return Self::empty(self.stack.allocator().clone());
+    }
+    Self {
+      stack: self.stack.clone(),
+      lower: self.lower.clone(),
+      done: false,
+      max_remaining: self.max_remaining,
+    }
+  }
 }
 
 impl<P, C, V, A> RevRangeIter<'_, P, C, V, A>
@@ -2582,6 +3599,7 @@ where
       stack: Vec::new_in(alloc),
       lower: Bound::Unbounded,
       done: true,
+      max_remaining: 0,
     }
   }
 }
@@ -2621,21 +3639,133 @@ where
         RangeFrame::Yield { key, value } => {
           // Entries arrive in descending order, so the first key below the lower
           // bound ends iteration: nothing remaining can be within range.
-          let within = match &self.lower {
-            Bound::Unbounded => true,
-            Bound::Included(lb) => key.cmp(lb) != Ordering::Less,
-            Bound::Excluded(lb) => key.cmp(lb) == Ordering::Greater,
-          };
-          if within {
+          if within_lower(&key, &self.lower) {
+            self.max_remaining = self.max_remaining.saturating_sub(1);
             return Some((key, value));
           }
           self.done = true;
           self.stack.clear();
+          self.max_remaining = 0;
           return None;
         }
       }
     }
     self.done = true;
+    self.max_remaining = 0;
     None
   }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    if self.done {
+      return (0, Some(0));
+    }
+    let mut lower = 0usize;
+    let mut exact = true;
+
+    // Scan `stack` from top (largest) to bottom (smallest), stopping as soon as
+    // a frame reaches or falls below `self.lower`.
+    for frame in self.stack.iter().rev() {
+      match frame {
+        RangeFrame::Yield { key, .. } => {
+          if within_lower(key, &self.lower) {
+            lower += 1;
+          } else {
+            break;
+          }
+        }
+        RangeFrame::Node { node, key } => {
+          let own = usize::from(node.value.is_some());
+          let children = node.children().len();
+          match &self.lower {
+            Bound::Unbounded => {
+              lower += own + children;
+              if children > 0 {
+                exact = false;
+              }
+            }
+            Bound::Included(lb) | Bound::Excluded(lb) => {
+              let included = matches!(self.lower, Bound::Included(_));
+              let lb = lb.as_slice();
+              let shared = common_len(key, lb);
+              if shared < key.len() {
+                if shared == lb.len() || key[shared] > lb[shared] {
+                  lower += own + children;
+                  if children > 0 {
+                    exact = false;
+                  }
+                } else {
+                  break;
+                }
+              } else if key.len() == lb.len() {
+                // `key == lb`: all children strictly exceed `lb`; `node.value`
+                // matches iff inclusive; deeper frames are strictly `< lb`.
+                lower += usize::from(included && own == 1) + children;
+                if children > 0 {
+                  exact = false;
+                }
+                break;
+              } else {
+                // `key` is a strict prefix of `lb`: `node.value` is `< lb`,
+                // children may straddle `lb`, and all deeper frames are `< lb`.
+                if children > 0 {
+                  exact = false;
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if exact {
+      (lower, Some(lower))
+    } else {
+      (lower, Some(self.max_remaining.max(lower)))
+    }
+  }
+
+  fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    if self.done {
+      return accum;
+    }
+    while let Some(frame) = self.stack.pop() {
+      match frame {
+        RangeFrame::Node { node, key } => {
+          if let Some(value) = node.value.as_ref() {
+            self.stack.push(RangeFrame::Yield {
+              key: key.clone(),
+              value,
+            });
+          }
+          for edge in node.children().iter() {
+            let child_key = key_with_label(&key, &edge.label);
+            self.stack.push(RangeFrame::Node {
+              node: &edge.child,
+              key: child_key,
+            });
+          }
+        }
+        RangeFrame::Yield { key, value } => {
+          if within_lower(&key, &self.lower) {
+            accum = f(accum, (key, value));
+          } else {
+            return accum;
+          }
+        }
+      }
+    }
+    accum
+  }
+}
+
+impl<P, C, V, A> FusedIterator for RevRangeIter<'_, P, C, V, A>
+where
+  C: Ord + Clone,
+  P: NodePtr,
+  A: Allocator + Clone,
+{
 }

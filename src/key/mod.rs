@@ -805,19 +805,28 @@ impl<B, C> Default for &BorrowedKey<B, C> {
 
 /// Iterator over borrowed component targets yielded by [`BorrowedKey`].
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct BorrowedKeyIter<'a, B>(core::slice::Iter<'a, B>);
+pub struct BorrowedKeyIter<'a, B>(&'a [B]);
+
+impl<'a, B> BorrowedKeyIter<'a, B> {
+  /// Returns the remaining unyielded component slice.
+  #[inline]
+  #[must_use]
+  pub const fn as_slice(&self) -> &'a [B] {
+    self.0
+  }
+}
 
 impl<B> Clone for BorrowedKeyIter<'_, B> {
   #[inline]
   fn clone(&self) -> Self {
-    Self(self.0.clone())
+    Self(self.0)
   }
 }
 
 impl<B: fmt::Debug> fmt::Debug for BorrowedKeyIter<'_, B> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("BorrowedKeyIter")
-      .field(&self.0.as_slice())
+      .field(&self.as_slice())
       .finish()
   }
 }
@@ -830,12 +839,15 @@ where
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    self.0.next().map(Deref::deref)
+    let (first, rest) = self.0.split_first()?;
+    self.0 = rest;
+    Some(first.deref())
   }
 
   #[inline]
   fn size_hint(&self) -> (usize, Option<usize>) {
-    self.0.size_hint()
+    let len = self.0.len();
+    (len, Some(len))
   }
 
   #[inline]
@@ -850,7 +862,24 @@ where
 
   #[inline]
   fn nth(&mut self, n: usize) -> Option<Self::Item> {
-    self.0.nth(n).map(Deref::deref)
+    if n >= self.0.len() {
+      self.0 = &[];
+      return None;
+    }
+    let (item, rest) = self.0[n..].split_first()?;
+    self.0 = rest;
+    Some(item.deref())
+  }
+
+  #[inline]
+  fn fold<Acc, F>(self, init: Acc, mut f: F) -> Acc
+  where
+    F: FnMut(Acc, Self::Item) -> Acc,
+  {
+    self
+      .0
+      .iter()
+      .fold(init, move |acc, item| f(acc, item.deref()))
   }
 }
 
@@ -860,12 +889,32 @@ where
 {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
-    self.0.next_back().map(Deref::deref)
+    let (last, rest) = self.0.split_last()?;
+    self.0 = rest;
+    Some(last.deref())
   }
 
   #[inline]
   fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-    self.0.nth_back(n).map(Deref::deref)
+    if n >= self.0.len() {
+      self.0 = &[];
+      return None;
+    }
+    let idx = self.0.len() - 1 - n;
+    let (rest, tail) = self.0.split_at(idx);
+    self.0 = rest;
+    Some(tail[0].deref())
+  }
+
+  #[inline]
+  fn rfold<Acc, F>(self, init: Acc, mut f: F) -> Acc
+  where
+    F: FnMut(Acc, Self::Item) -> Acc,
+  {
+    self
+      .0
+      .iter()
+      .rfold(init, move |acc, item| f(acc, item.deref()))
   }
 }
 
@@ -899,7 +948,7 @@ where
 
   #[inline]
   fn components(&self) -> Self::Iter<'_> {
-    BorrowedKeyIter(self.components.iter())
+    BorrowedKeyIter(&self.components)
   }
 
   #[inline]

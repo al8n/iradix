@@ -69,13 +69,16 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`
   (node-inclusive).
-- **Ordered queries.** `minimum` / `maximum`, forward and reverse value iteration
-  (`values` / `values_rev`, `descendants` / `descendants_rev`, plus node-inclusive
-  `descendants_inclusive`), and key-ordered `(key, value)` cursors in both
-  directions: `range` (any `RangeBounds`) / `seek_lower_bound` ascending, and
-  `range_rev` / `seek_reverse_lower_bound` descending. Key-carrying prefix and path
-  walks — `walk_prefix` / `walk_prefix_strict` and `walk_path` (each with a `_rev`
-  form) — mirror go-immutable-radix's `WalkPrefix` / `WalkPath`.
+- **Ordered queries.** `minimum` / `maximum`, `iter` / `keys` / `for (k, v) in &trie`,
+  forward and reverse value iteration (`values` / `values_rev`, `descendants` /
+  `descendants_rev`, plus node-inclusive `descendants_inclusive`), and key-ordered
+  `(key, value)` cursors in both directions: `range` (any `RangeBounds`,
+  double-ended) / `seek_lower_bound` ascending, and `range_rev` /
+  `seek_reverse_lower_bound` descending. Key-carrying prefix and path walks —
+  `walk_prefix` / `walk_prefix_strict` and `walk_path` (each with a `_rev` form) —
+  mirror go-immutable-radix's `WalkPrefix` / `WalkPath`. All iterators implement
+  `FusedIterator`, `Clone`, and `Debug`, with `DoubleEndedIterator`,
+  `ExactSizeIterator`, and `as_slice()` where applicable.
 - **Bring-your-own concurrency.** `iradix` ships no built-in concurrent holder.
   [`sync::Radix`] is an immutable, `O(1)`-clone tree, so you publish new versions
   yourself — the lock-free pattern wraps it in `arc_swap::ArcSwap<sync::Radix<…>>`:
