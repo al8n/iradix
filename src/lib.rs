@@ -20,7 +20,7 @@ mod node;
 pub mod sync;
 pub mod unsync;
 
-pub use key::RadixKey;
+pub use key::{BorrowedKey, BorrowedKeyIter, RadixKey};
 
 /// Re-export of [`agnostic-lite`](https://docs.rs/agnostic-lite)'s `RuntimeLite`
 /// trait — the runtime bound for the async

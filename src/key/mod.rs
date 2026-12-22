@@ -1,6 +1,23 @@
-use core::{alloc::Allocator, cmp::Ordering, ffi::CStr};
+use core::{
+  alloc::Allocator,
+  borrow::Borrow,
+  cmp::Ordering,
+  ffi::CStr,
+  fmt,
+  hash::{Hash, Hasher},
+  iter::FusedIterator,
+  marker::PhantomData,
+  ops::Deref,
+  ptr,
+};
 
-use std::{boxed::Box, string::String, vec::Vec};
+use std::{
+  borrow::{Cow, ToOwned},
+  boxed::Box,
+  rc::Rc,
+  string::String,
+  vec::Vec,
+};
 
 /// A key that decomposes into a sequence of components.
 ///
@@ -55,6 +72,17 @@ use std::{boxed::Box, string::String, vec::Vec};
 /// other). These byte-addressed types yield `&u8` and store `u8`: `OsStr` / `OsString`
 /// / `CStr` / `CString`, and the integer types (`u8`…`u128`, `i8`…`i128`) yield `u8`
 /// by value (their big-endian bytes; signed keys flip the sign bit).
+///
+/// Reference and smart-pointer wrappers `&K`, `&mut K`, `Cow<'_, K>`, `Box<K, A>`,
+/// `Rc<K>`, and `Arc<K>` (when `target_has_atomic = "ptr"`) forward directly to
+/// `K: RadixKey + ?Sized` (so `Box<str, A>`, `Box<Path, A>`, `Rc<str>`, `Arc<str>`,
+/// `Cow<'_, str>`, and nested references work without unwrapping).
+///
+/// [`BorrowedKey<B, C>`](BorrowedKey) wraps a slice `&[B]` of dereferenceable components
+/// (`B: Deref`, such as `&str`, `&[u8]`, `Cow<'_, str>`, `&Path`, `&OsStr`, or `&CStr`)
+/// to query and mutate tries storing owned components `C` (`String`, `Box<str>`,
+/// `Arc<str>`, `Rc<str>`, `Vec<u8>`, `PathBuf`, `OsString`, `CString`, or custom types)
+/// without allocating temporary owned components during walks.
 ///
 /// The integer encoding is injective and order-preserving **only within a single
 /// integer type** — across types or widths the bytes collide and mis-order (`0i8`
@@ -249,33 +277,166 @@ where
   }
 }
 
-impl<C, A: Allocator> RadixKey for Box<[C], A>
-where
-  C: Ord + Clone,
-{
+impl<K: RadixKey + ?Sized> RadixKey for &K {
   type Component<'a>
-    = &'a C
+    = K::Component<'a>
   where
     Self: 'a;
-  type Owned = C;
+  type Owned = K::Owned;
   type Iter<'a>
-    = core::slice::Iter<'a, C>
+    = K::Iter<'a>
   where
     Self: 'a;
 
   #[inline]
   fn components(&self) -> Self::Iter<'_> {
-    self.iter()
+    K::components(self)
   }
 
   #[inline]
-  fn to_owned(c: &C) -> Self::Owned {
-    c.clone()
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
+    K::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
-    owned.cmp(walked)
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+    K::compare(owned, walked)
+  }
+}
+
+impl<K: RadixKey + ?Sized> RadixKey for &mut K {
+  type Component<'a>
+    = K::Component<'a>
+  where
+    Self: 'a;
+  type Owned = K::Owned;
+  type Iter<'a>
+    = K::Iter<'a>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn components(&self) -> Self::Iter<'_> {
+    K::components(self)
+  }
+
+  #[inline]
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
+    K::to_owned(c)
+  }
+
+  #[inline]
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+    K::compare(owned, walked)
+  }
+}
+
+impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
+  type Component<'a>
+    = K::Component<'a>
+  where
+    Self: 'a;
+  type Owned = <K as RadixKey>::Owned;
+  type Iter<'a>
+    = K::Iter<'a>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn components(&self) -> Self::Iter<'_> {
+    K::components(self)
+  }
+
+  #[inline]
+  fn to_owned(c: K::Component<'_>) -> <K as RadixKey>::Owned {
+    <K as RadixKey>::to_owned(c)
+  }
+
+  #[inline]
+  fn compare(owned: &<K as RadixKey>::Owned, walked: K::Component<'_>) -> Ordering {
+    K::compare(owned, walked)
+  }
+}
+
+impl<K: RadixKey + ?Sized, A: Allocator> RadixKey for Box<K, A> {
+  type Component<'a>
+    = K::Component<'a>
+  where
+    Self: 'a;
+  type Owned = K::Owned;
+  type Iter<'a>
+    = K::Iter<'a>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn components(&self) -> Self::Iter<'_> {
+    K::components(self)
+  }
+
+  #[inline]
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
+    K::to_owned(c)
+  }
+
+  #[inline]
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+    K::compare(owned, walked)
+  }
+}
+
+impl<K: RadixKey + ?Sized> RadixKey for Rc<K> {
+  type Component<'a>
+    = K::Component<'a>
+  where
+    Self: 'a;
+  type Owned = K::Owned;
+  type Iter<'a>
+    = K::Iter<'a>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn components(&self) -> Self::Iter<'_> {
+    K::components(self)
+  }
+
+  #[inline]
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
+    K::to_owned(c)
+  }
+
+  #[inline]
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+    K::compare(owned, walked)
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<K: RadixKey + ?Sized> RadixKey for std::sync::Arc<K> {
+  type Component<'a>
+    = K::Component<'a>
+  where
+    Self: 'a;
+  type Owned = K::Owned;
+  type Iter<'a>
+    = K::Iter<'a>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn components(&self) -> Self::Iter<'_> {
+    K::components(self)
+  }
+
+  #[inline]
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
+    K::to_owned(c)
+  }
+
+  #[inline]
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+    K::compare(owned, walked)
   }
 }
 
@@ -504,6 +665,251 @@ impl RadixKey for std::path::PathBuf {
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
     owned.as_os_str().cmp(walked.as_os_str())
+  }
+}
+
+/// A zero-copy key adapter over a slice of borrowed or dereferenceable components.
+///
+/// A trie keyed on owned components — such as `Radix<String, V>`, `Radix<Box<str>, V>`,
+/// `Radix<Arc<str>, V>`, `Radix<Vec<u8>, V>`, or `Radix<PathBuf, V>` — cannot be queried
+/// directly with `&[&str]` because `&str` is not the trie's owned component type `C`.
+/// Wrapping a component slice with [`BorrowedKey::new`] lets every read, prefix query,
+/// removal, and mutation accept borrowed components without allocating temporary owned
+/// components on lookups; `C` is inferred from the trie at the call site.
+///
+/// Any element type `B: Deref` works — `&str`, `&[u8]`, `&Path`, `&OsStr`, `&CStr`,
+/// `Cow<'_, str>`, `Arc<str>`, `Box<str>`, `String`, or a custom wrapper — against any
+/// owned component `C: Borrow<B::Target> + for<'b> From<&'b B::Target> + Ord + Clone`.
+///
+/// # Consistency
+///
+/// Because [`RadixKey::compare`] bridges stored `C` values against walked `&B::Target`
+/// components via [`Borrow<B::Target>`](Borrow), `C`'s [`Ord`] implementation must agree
+/// with `B::Target`'s [`Ord`] implementation through [`Borrow`], and
+/// `C::from(c).borrow()` must compare [`Ordering::Equal`] to `c` (the same contract as
+/// `std::collections`). In addition, `B::deref` must be deterministic across repeated
+/// walks per [`RadixKey`]'s determinism contract.
+///
+/// # Examples
+///
+/// ```
+/// use iradix::{BorrowedKey, unsync::Radix};
+///
+/// let mut trie: Radix<String, u32> = Radix::new();
+/// trie.insert(BorrowedKey::new(&["api", "v1", "users"]), 1);
+/// trie.insert(BorrowedKey::new(&["api", "v1"]), 2);
+///
+/// assert_eq!(trie.get(BorrowedKey::new(&["api", "v1", "users"])), Some(&1));
+/// assert_eq!(
+///   trie.get_ancestor(BorrowedKey::new(&["api", "v1", "posts"])),
+///   Some(&2)
+/// );
+/// ```
+#[repr(transparent)]
+pub struct BorrowedKey<B, C> {
+  _owned: PhantomData<fn() -> C>,
+  components: [B],
+}
+
+impl<B, C> BorrowedKey<B, C> {
+  /// Wraps a slice of components as a [`BorrowedKey`] without allocating.
+  #[inline]
+  #[must_use]
+  pub const fn new(components: &[B]) -> &Self {
+    // SAFETY: `BorrowedKey<B, C>` is `#[repr(transparent)]` over `[B]` with a
+    // 1-ZST `PhantomData<fn() -> C>` field, so `[B]` and `Self` share identical
+    // layout, alignment, and slice-length pointer metadata.
+    unsafe { &*(ptr::from_ref(components) as *const Self) }
+  }
+
+  /// Returns the underlying component slice.
+  #[inline]
+  #[must_use]
+  pub const fn as_slice(&self) -> &[B] {
+    &self.components
+  }
+
+  /// Returns the number of components in this key.
+  #[inline]
+  #[must_use]
+  pub const fn len(&self) -> usize {
+    self.components.len()
+  }
+
+  /// Returns `true` if this key has no components.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(&self) -> bool {
+    self.components.is_empty()
+  }
+}
+
+impl<B: fmt::Debug, C> fmt::Debug for BorrowedKey<B, C> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("BorrowedKey")
+      .field(&self.as_slice())
+      .finish()
+  }
+}
+
+impl<B: PartialEq, C> PartialEq for BorrowedKey<B, C> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.components == other.components
+  }
+}
+
+impl<B: Eq, C> Eq for BorrowedKey<B, C> {}
+
+impl<B: PartialOrd, C> PartialOrd for BorrowedKey<B, C> {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    self.components.partial_cmp(&other.components)
+  }
+}
+
+impl<B: Ord, C> Ord for BorrowedKey<B, C> {
+  #[inline]
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.components.cmp(&other.components)
+  }
+}
+
+impl<B: Hash, C> Hash for BorrowedKey<B, C> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.components.hash(state);
+  }
+}
+
+impl<B, C> AsRef<[B]> for BorrowedKey<B, C> {
+  #[inline]
+  fn as_ref(&self) -> &[B] {
+    &self.components
+  }
+}
+
+impl<'a, B, C> From<&'a [B]> for &'a BorrowedKey<B, C> {
+  #[inline]
+  fn from(components: &'a [B]) -> Self {
+    BorrowedKey::new(components)
+  }
+}
+
+impl<B, C> Default for &BorrowedKey<B, C> {
+  #[inline]
+  fn default() -> Self {
+    BorrowedKey::new(&[])
+  }
+}
+
+/// Iterator over borrowed component targets yielded by [`BorrowedKey`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct BorrowedKeyIter<'a, B>(core::slice::Iter<'a, B>);
+
+impl<B> Clone for BorrowedKeyIter<'_, B> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self(self.0.clone())
+  }
+}
+
+impl<B: fmt::Debug> fmt::Debug for BorrowedKeyIter<'_, B> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("BorrowedKeyIter")
+      .field(&self.0.as_slice())
+      .finish()
+  }
+}
+
+impl<'a, B> Iterator for BorrowedKeyIter<'a, B>
+where
+  B: Deref,
+{
+  type Item = &'a B::Target;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    self.0.next().map(Deref::deref)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.0.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.0.len()
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    self.0.nth(n).map(Deref::deref)
+  }
+}
+
+impl<B> DoubleEndedIterator for BorrowedKeyIter<'_, B>
+where
+  B: Deref,
+{
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.0.next_back().map(Deref::deref)
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    self.0.nth_back(n).map(Deref::deref)
+  }
+}
+
+impl<B> ExactSizeIterator for BorrowedKeyIter<'_, B>
+where
+  B: Deref,
+{
+  #[inline]
+  fn len(&self) -> usize {
+    self.0.len()
+  }
+}
+
+impl<B> FusedIterator for BorrowedKeyIter<'_, B> where B: Deref {}
+
+impl<B, C> RadixKey for BorrowedKey<B, C>
+where
+  B: Deref,
+  B::Target: Ord,
+  C: Borrow<B::Target> + for<'b> From<&'b B::Target> + Ord + Clone,
+{
+  type Component<'a>
+    = &'a B::Target
+  where
+    Self: 'a;
+  type Owned = C;
+  type Iter<'a>
+    = BorrowedKeyIter<'a, B>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn components(&self) -> Self::Iter<'_> {
+    BorrowedKeyIter(self.components.iter())
+  }
+
+  #[inline]
+  fn to_owned(c: &B::Target) -> C {
+    C::from(c)
+  }
+
+  #[inline]
+  fn compare(owned: &C, walked: &B::Target) -> Ordering {
+    Borrow::<B::Target>::borrow(owned).cmp(walked)
   }
 }
 

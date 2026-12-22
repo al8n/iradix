@@ -9,12 +9,13 @@ use core::{
 };
 use std::{
   alloc::{Global, System},
+  borrow::Cow,
   panic::{AssertUnwindSafe, catch_unwind},
   rc::Rc,
   sync::Arc,
 };
 
-use iradix::{sync, unsync};
+use iradix::{BorrowedKey, sync, unsync};
 
 thread_local! {
   static TRACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -857,6 +858,157 @@ const _: () = {
   assert!(!Traits::<Local>::SEND && !Traits::<Local>::SYNC);
   assert!(!Traits::<CustomLocal>::SEND && !Traits::<CustomLocal>::SYNC);
 };
+
+#[test]
+fn boxed_str_with_custom_allocator_is_a_key() {
+  fn boxed_str_in<A: Allocator>(s: &str, alloc: A) -> Box<str, A> {
+    let mut bytes = Vec::with_capacity_in(s.len(), alloc);
+    bytes.extend_from_slice(s.as_bytes());
+    let (ptr, alloc) = Box::into_raw_with_allocator(bytes.into_boxed_slice());
+    // SAFETY: `s.as_bytes()` is valid UTF-8, `str` shares `[u8]`'s layout and
+    // slice-length metadata, and `ptr` came from `Box::into_raw_with_allocator` with `alloc`.
+    unsafe { Box::from_raw_in(ptr as *mut str, alloc) }
+  }
+
+  let key_alloc = CountingAlloc::default();
+  let tree_alloc = CountingAlloc::default();
+  assert_zero_global_allocs(|| {
+    let k1 = boxed_str_in("alpha", key_alloc.clone());
+    let k2 = boxed_str_in("alphabet", key_alloc.clone());
+    let mut local = unsync::Radix::<char, u32, _>::new_in(tree_alloc.clone());
+    local.insert(&k1, 1);
+    local.insert(&k2, 2);
+    assert_eq!(local.get(&k1), Some(&1));
+    assert_eq!(local.get("alpha"), Some(&1));
+    assert_eq!(local.get_ancestor(&k2), Some(&2));
+    assert_eq!(local.remove(&k1), Some(1));
+
+    let mut txn = sync::Radix::<char, u32, _>::new_in(tree_alloc.clone()).txn();
+    txn.insert(&k2, 3);
+    let shared = txn.commit();
+    assert_eq!(shared.get(&k2), Some(&3));
+  });
+  key_alloc.assert_empty();
+  tree_alloc.assert_empty();
+}
+
+#[test]
+fn borrowed_key_lookup_and_prefix_walk_allocate_zero_components() {
+  let alloc = CountingAlloc::default();
+  let mut local = unsync::Radix::<String, u32, _>::new_in(alloc.clone());
+  local.insert(BorrowedKey::new(&["api", "v1"]), 1);
+  local.insert(BorrowedKey::new(&["api", "v1", "users"]), 2);
+  local.insert(BorrowedKey::new(&["api", "v1", "posts"]), 3);
+  local.insert(BorrowedKey::new(&["api", "v2"]), 4);
+
+  let mut txn = sync::Radix::<Box<str>, u32, _>::new_in(alloc.clone()).txn();
+  txn.insert(BorrowedKey::new(&["api", "v1"]), 10);
+  txn.insert(BorrowedKey::new(&["api", "v1", "users"]), 20);
+  txn.insert(BorrowedKey::new(&["api", "v1", "posts"]), 30);
+  txn.insert(BorrowedKey::new(&["api", "v2"]), 40);
+  let shared = txn.commit();
+
+  let cow_hit = [Cow::Borrowed("api"), Cow::Borrowed("v1")];
+  let cow_miss = [Cow::Borrowed("api"), Cow::Borrowed("v9")];
+
+  // Exact lookups, ancestor matches, and absent removals perform 0 allocations anywhere.
+  let calls_before_lookups = alloc.counts.alloc_calls.load(Relaxed);
+  assert_zero_global_allocs(|| {
+    assert_eq!(
+      local.get(BorrowedKey::new(&["api", "v1", "users"])),
+      Some(&2)
+    );
+    assert!(local.contains(BorrowedKey::new(&cow_hit)));
+    assert_eq!(local.get(BorrowedKey::new(&cow_miss)), None);
+    assert_eq!(
+      local.get_ancestor(BorrowedKey::new(&["api", "v1", "missing"])),
+      Some(&1)
+    );
+    assert_eq!(
+      local.strict_ancestor(BorrowedKey::new(&["api", "v1", "users"])),
+      Some(&1)
+    );
+    assert!(local.has_ancestor(BorrowedKey::new(&["api", "v1", "extra"])));
+    assert_eq!(local.remove(BorrowedKey::new(&cow_miss)), None);
+    assert!(!local.delete_exact(BorrowedKey::new(&cow_miss)));
+    assert_eq!(local.delete_prefix(BorrowedKey::new(&cow_miss)), 0);
+    assert_eq!(local.remove_descendants(BorrowedKey::new(&cow_miss)), 0);
+
+    assert_eq!(
+      shared.get(BorrowedKey::new(&["api", "v1", "users"])),
+      Some(&20)
+    );
+    assert!(shared.contains(BorrowedKey::new(&cow_hit)));
+    assert_eq!(shared.get(BorrowedKey::new(&cow_miss)), None);
+    assert_eq!(
+      shared.get_ancestor(BorrowedKey::new(&["api", "v1", "missing"])),
+      Some(&10)
+    );
+    assert_eq!(
+      shared.strict_ancestor(BorrowedKey::new(&["api", "v1", "users"])),
+      Some(&10)
+    );
+    assert!(shared.has_ancestor(BorrowedKey::new(&["api", "v1", "extra"])));
+  });
+  assert_eq!(alloc.counts.alloc_calls.load(Relaxed), calls_before_lookups);
+
+  // Value-only prefix and ancestor walks allocate traversal buffers only in `alloc`
+  // and allocate 0 owned `String`/`Box<str>` components on the global allocator.
+  assert_zero_global_allocs(|| {
+    assert!(
+      local
+        .descendants(BorrowedKey::new(&["api", "v1"]))
+        .copied()
+        .eq([3, 2])
+    );
+    assert!(
+      local
+        .descendants_inclusive(BorrowedKey::new(&cow_hit))
+        .copied()
+        .eq([1, 3, 2])
+    );
+    assert!(
+      local
+        .descendants_rev(BorrowedKey::new(&["api", "v1"]))
+        .copied()
+        .eq([2, 3])
+    );
+    assert!(
+      local
+        .ancestors(BorrowedKey::new(&["api", "v1", "users"]))
+        .copied()
+        .eq([1, 2])
+    );
+
+    assert!(
+      shared
+        .descendants(BorrowedKey::new(&["api", "v1"]))
+        .copied()
+        .eq([30, 20])
+    );
+    assert!(
+      shared
+        .descendants_inclusive(BorrowedKey::new(&cow_hit))
+        .copied()
+        .eq([10, 30, 20])
+    );
+    assert!(
+      shared
+        .descendants_rev(BorrowedKey::new(&["api", "v1"]))
+        .copied()
+        .eq([20, 30])
+    );
+    assert!(
+      shared
+        .ancestors(BorrowedKey::new(&["api", "v1", "users"]))
+        .copied()
+        .eq([10, 20])
+    );
+  });
+
+  drop((local, shared));
+  alloc.assert_empty();
+}
 
 #[test]
 fn defaults_infer_global() {

@@ -26,7 +26,7 @@ arbitrary sequence of *components*. Each mutation returns a logically new trie;
 unchanged subtrees are physically shared between versions, so a [`clone`] and a
 snapshot are O(1) and a write copies only the path it touches.
 
-Version 0.4 requires **Rust 1.100**. Both the default `std` build and the
+Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
 `alloc`-only build have **zero external dependencies**.
 
 ## Highlights
@@ -35,12 +35,17 @@ Version 0.4 requires **Rust 1.100**. Both the default `std` build and the
   **borrowed** `Component<'a>` and the trie stores an **owned** `Owned` (the trie's
   component type `C`); `to_owned` produces the owned form on `insert`, and `compare`
   orders a stored owned component against a walked borrowed one on descent. Each type
-  keys on its natural element: sequences `[C]` / `Vec<C, A>` / `Box<[C], A>` / `[C; N]` walk
+  keys on its natural element: sequences `[C]` / `Vec<C, A>` / `[C; N]` walk
   `&C` / store `C`; `str` / `String` → `char`; byte-addressed `OsStr` / `OsString` /
   `CStr` / `CString` and the integer types (`u8`…`u128`, `i8`…`i128`, big-endian and
   order-preserving within one integer type — a numeric trie must be homogeneous) → `u8`;
-  and `Path` / `PathBuf` walk borrowed `std::path::Component`s and store `OsString`
-  **path components** (so `/a/b` is an ancestor of `/a/b/c` but not `/a/bc`). **A walk —
+  `Path` / `PathBuf` walk borrowed `std::path::Component`s and store `OsString`
+  **path components** (so `/a/b` is an ancestor of `/a/b/c` but not `/a/bc`); and
+  references/smart pointers (`&K`, `&mut K`, `Cow<'_, K>`, `Box<K, A>`, `Rc<K>`,
+  `Arc<K>`) forward transparently to `K`. For tries storing owned components such as
+  `Radix<String, V>`, `Radix<Box<str>, V>`, `Radix<Arc<str>, V>`, or `Radix<Vec<u8>, V>`,
+  [`BorrowedKey`] wraps borrowed or dereferenceable slices (`&[&str]`, `&[Cow<'_, str>]`,
+  `&[&[u8]]`, …) for zero-allocation lookups without turbofish. **A walk —
   what `components()` does on every lookup, ancestor/descendant query, and removal —
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
   borrows `&C` and a `Path` yields borrowed components). Storing components or
@@ -101,14 +106,34 @@ Version 0.4 requires **Rust 1.100**. Both the default `std` build and the
 
 ```toml
 [dependencies]
-iradix = "0.4"
+iradix = "0.5"
 ```
 
 For `no_std` (heap required):
 
 ```toml
 [dependencies]
-iradix = { version = "0.4", default-features = false, features = ["alloc"] }
+iradix = { version = "0.5", default-features = false, features = ["alloc"] }
+```
+
+## Borrowed component keys
+
+Use [`BorrowedKey`] to query or mutate tries storing owned components (such as
+`String`, `Box<str>`, `Arc<str>`, `Rc<str>`, `Vec<u8>`, or `PathBuf`) directly from
+borrowed slices without allocating temporary owned components:
+
+```rust
+use iradix::{BorrowedKey, unsync::Radix};
+
+let mut routes: Radix<String, u32> = Radix::new();
+routes.insert(BorrowedKey::new(&["api", "v1", "users"]), 1);
+routes.insert(BorrowedKey::new(&["api", "v1"]), 2);
+
+assert_eq!(routes.get(BorrowedKey::new(&["api", "v1", "users"])), Some(&1));
+assert_eq!(
+  routes.get_ancestor(BorrowedKey::new(&["api", "v1", "posts"])),
+  Some(&2)
+);
 ```
 
 ## Allocators
@@ -232,6 +257,7 @@ be dual licensed as above, without any additional terms or conditions.
 
 [radix trie]: https://en.wikipedia.org/wiki/Radix_tree
 [`RadixKey`]: https://docs.rs/iradix/latest/iradix/trait.RadixKey.html
+[`BorrowedKey`]: https://docs.rs/iradix/latest/iradix/struct.BorrowedKey.html
 [`unsync::Radix`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html
 [`sync::Radix`]: https://docs.rs/iradix/latest/iradix/sync/struct.Radix.html
 [`get_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.get_ancestor
