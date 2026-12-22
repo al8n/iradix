@@ -294,12 +294,12 @@ impl<K: RadixKey + ?Sized> RadixKey for &K {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
     K::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 }
@@ -321,12 +321,12 @@ impl<K: RadixKey + ?Sized> RadixKey for &mut K {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
     K::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 }
@@ -336,7 +336,7 @@ impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = K::Owned;
+  type Owned = <K as RadixKey>::Owned;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -348,12 +348,12 @@ impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
-    K::to_owned(c)
+  fn to_owned(c: K::Component<'_>) -> <K as RadixKey>::Owned {
+    <K as RadixKey>::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &<K as RadixKey>::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 }
@@ -375,12 +375,12 @@ impl<K: RadixKey + ?Sized, A: Allocator> RadixKey for Box<K, A> {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
     K::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 }
@@ -402,12 +402,12 @@ impl<K: RadixKey + ?Sized> RadixKey for Rc<K> {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
     K::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 }
@@ -430,12 +430,12 @@ impl<K: RadixKey + ?Sized> RadixKey for std::sync::Arc<K> {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: K::Component<'_>) -> K::Owned {
     K::to_owned(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 }
@@ -903,12 +903,12 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_owned(c: &B::Target) -> C {
     C::from(c)
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &C, walked: &B::Target) -> Ordering {
     Borrow::<B::Target>::borrow(owned).cmp(walked)
   }
 }

@@ -266,6 +266,7 @@ fn reference_and_smart_pointer_keys_forward_transparently() {
 
   str_trie.insert(&boxed_str, 1u32);
   assert_eq!(str_trie.get(sr), Some(&1));
+  assert!(str_trie.range("h"..="i").map(|(_, v)| *v).eq([1]));
   let srr: &&&str = &sr;
   assert_eq!(str_trie.get(srr), Some(&1));
   let rmr: &&mut String = &mr;
@@ -436,17 +437,21 @@ fn borrowed_key_zero_turbofish_across_owned_component_types() {
   );
   let lo = BorrowedKey::new(&["api", "v1"]);
   let hi = BorrowedKey::new(&["api", "v2"]);
+  assert!(str_trie.range(lo..hi).map(|(_, v)| *v).eq([2, 4, 3]));
   assert!(
     str_trie
-      .range::<BorrowedKey<_, _>, _>(lo..hi)
+      .range_rev(lo..=hi)
       .map(|(_, v)| *v)
-      .eq([2, 4, 3])
+      .eq([5, 3, 4, 2])
   );
   assert!(
     str_trie
-      .range_rev::<BorrowedKey<_, _>, _>(lo..=hi)
+      .range::<BorrowedKey<_, _>, _>((
+        core::ops::Bound::Included(lo),
+        core::ops::Bound::Excluded(hi),
+      ))
       .map(|(_, v)| *v)
-      .eq([5, 3, 4, 2])
+      .eq([2, 4, 3])
   );
   assert_eq!(
     str_trie.remove(BorrowedKey::new(&["api", "v1", "posts"])),
