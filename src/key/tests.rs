@@ -708,22 +708,58 @@ fn borrowed_key_and_iter_traits_and_auto_traits() {
     NonCloneDeref(String::from("f")),
   ];
   let key: &BorrowedKey<NonCloneDeref, String> = BorrowedKey::new(&elems);
+  const fn as_slice_in_const<'a, B>(it: &BorrowedKeyIter<'a, B>) -> &'a [B] {
+    it.as_slice()
+  }
+
   let mut iter = key.components();
+  assert_eq!(as_slice_in_const(&iter).len(), 6);
   let mut cloned_iter = iter.clone();
   assert!(std::format!("{iter:?}").contains("BorrowedKeyIter"));
   assert_eq!(iter.len(), 6);
   assert_eq!(iter.size_hint(), (6, Some(6)));
   assert_eq!(iter.next(), Some("a"));
+  assert_eq!(iter.as_slice().len(), 5);
   assert_eq!(iter.next_back(), Some("f"));
+  assert_eq!(iter.as_slice().len(), 4);
   assert_eq!(iter.len(), 4);
+
+  // `fold` and `rfold` on partially consumed iterators yield only remaining elements.
+  let folded: Vec<&str> = iter.clone().fold(Vec::new(), |mut acc, s| {
+    acc.push(s);
+    acc
+  });
+  assert_eq!(folded, vec!["b", "c", "d", "e"]);
+  let rfolded: Vec<&str> = iter.clone().rfold(Vec::new(), |mut acc, s| {
+    acc.push(s);
+    acc
+  });
+  assert_eq!(rfolded, vec!["e", "d", "c", "b"]);
+
   assert_eq!(iter.nth(1), Some("c"));
+  assert_eq!(iter.as_slice().len(), 2);
   assert_eq!(iter.nth_back(1), Some("d"));
+  assert!(iter.as_slice().is_empty());
   assert_eq!(iter.next(), None);
   assert_eq!(iter.next(), None); // FusedIterator
   assert_eq!(iter.next_back(), None);
+  assert_eq!(iter.nth(usize::MAX), None);
+  assert_eq!(iter.nth_back(usize::MAX), None);
 
   assert_eq!(cloned_iter.clone().count(), 6);
   assert_eq!(cloned_iter.clone().last(), Some("f"));
   assert_eq!(cloned_iter.clone().nth(2), Some("c"));
   assert_eq!(cloned_iter.nth_back(2), Some("d"));
+  assert_eq!(cloned_iter.nth(usize::MAX), None);
+  assert_eq!(cloned_iter.len(), 0);
+  assert!(cloned_iter.as_slice().is_empty());
+
+  // `as_slice()` returns `&'a [B]` that can outlive the iterator itself.
+  let detached_slice: &[NonCloneDeref] = {
+    let mut tmp = key.components();
+    assert_eq!(tmp.next(), Some("a"));
+    tmp.as_slice()
+  };
+  assert_eq!(detached_slice.len(), 5);
+  assert_eq!(detached_slice[0].0, "b");
 }

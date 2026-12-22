@@ -1070,6 +1070,139 @@ fn borrowed_reads_do_not_require_clone() {
   }
   #[cfg(feature = "watch")]
   let _check_watch = read_shared;
+
+  // Verify `Ancestors` / `PathEntries` / `Values` / `RevValues` supertraits
+  // compile with a non-cloneable allocator (`NoCloneAlloc`).
+  let _check_non_clone_alloc_iters =
+    |v: unsync::Values<'_, u8, u32, NoCloneAlloc>,
+     rv: unsync::RevValues<'_, u8, u32, NoCloneAlloc>,
+     a: unsync::Ancestors<'_, u32, NoCloneAlloc>,
+     p: unsync::PathEntries<'_, u8, u32, NoCloneAlloc>| {
+      fn assert_de_exact_fused<
+        T: DoubleEndedIterator + ExactSizeIterator + core::iter::FusedIterator,
+      >(
+        _: &T,
+      ) {
+      }
+      fn assert_exact_fused<T: ExactSizeIterator + core::iter::FusedIterator>(_: &T) {}
+      fn assert_debug<T: core::fmt::Debug>(_: &T) {}
+
+      assert_de_exact_fused(&v);
+      assert_exact_fused(&rv);
+      assert_de_exact_fused(&a);
+      assert_debug(&a);
+      assert_de_exact_fused(&p);
+      assert_debug(&p);
+    };
+}
+
+macro_rules! check_iterators_in_custom_alloc {
+  ($tree:ident, $alloc:ident) => {{
+    // Full-tree `iter`, `keys`, and `IntoIterator` use only `$alloc`.
+    let mut from_for = Vec::new_in($alloc.clone());
+    for (k, &v) in &$tree {
+      $alloc.assert_same(k.allocator());
+      from_for.push((k, v));
+    }
+    assert_eq!(from_for.len(), 5);
+
+    let mut keys = $tree.keys();
+    let keys_clone = keys.clone();
+    let first_key = keys.next().unwrap();
+    let last_key = keys.next_back().unwrap();
+    $alloc.assert_same(first_key.allocator());
+    $alloc.assert_same(last_key.allocator());
+    assert_eq!(first_key.as_slice(), b"a");
+    assert_eq!(last_key.as_slice(), b"abd");
+    assert_eq!(keys.count(), 3);
+    assert_eq!(keys_clone.rev().count(), 5);
+
+    // `Values` and `RevValues` exact size, double-ended, fold/rfold, clone.
+    let mut vals = $tree.values();
+    assert_eq!(vals.len(), 5);
+    assert_eq!(vals.next(), Some(&1));
+    assert_eq!(vals.next_back(), Some(&4));
+    assert_eq!(vals.len(), 3);
+    let vals_clone = vals.clone();
+    assert_eq!(vals.fold(0u32, |a, &v| a * 10 + v), 235);
+    assert_eq!(vals_clone.rfold(0u32, |a, &v| a * 10 + v), 532);
+
+    let mut rvals = $tree.values_rev();
+    assert_eq!(rvals.len(), 5);
+    assert_eq!(rvals.next(), Some(&4));
+    assert_eq!(rvals.clone().count(), 4);
+    assert_eq!(rvals.fold(0u32, |a, &v| a * 10 + v), 5321);
+
+    // `Ancestors` and `PathEntries`: `as_slice`, `Clone`, `DoubleEnded`, `ExactSize`, `nth`/`nth_back`.
+    let mut anc = $tree.ancestors(LONG);
+    assert_eq!(anc.as_slice(), &[&1, &2, &3, &5]);
+    let anc_clone = anc.clone();
+    assert_eq!(anc.next(), Some(&1));
+    assert_eq!(anc.next_back(), Some(&5));
+    assert_eq!(anc.as_slice(), &[&2, &3]);
+    assert_eq!(anc.len(), 2);
+    assert_eq!(anc_clone.len(), 4);
+
+    let mut path = $tree.walk_path(LONG);
+    assert_eq!(path.len(), 4);
+    assert_eq!(path.as_slice().len(), 4);
+    let mut path_clone = path.clone();
+    let (pk0, pv0) = path.next().unwrap();
+    $alloc.assert_same(pk0.allocator());
+    assert_eq!((pk0.as_slice(), *pv0), (b"a".as_slice(), 1));
+    let (pkl, pvl) = path.next_back().unwrap();
+    $alloc.assert_same(pkl.allocator());
+    assert_eq!((pkl.as_slice(), *pvl), (LONG, 5));
+    assert_eq!(path.len(), 2);
+    assert_eq!(path_clone.nth(1).unwrap().1, &2);
+    let zero = 0usize;
+    assert_eq!(path_clone.nth_back(zero).unwrap().1, &5);
+    assert_eq!(path_clone.count(), 1);
+
+    // `Range` double-ended + `Clone`, `RevRange` + `Clone`, `Descendants`/`RevDescendants` + `Clone`.
+    let mut rng = $tree.range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice())));
+    let rng_clone = rng.clone();
+    assert_eq!(rng.next().unwrap().1, &2);
+    assert_eq!(rng.next_back().unwrap().1, &5);
+    assert_eq!(rng.next().unwrap().1, &3);
+    assert!(rng.next().is_none());
+    assert!(rng.next_back().is_none());
+    assert_eq!(rng_clone.rev().count(), 3);
+
+    let mut pref = $tree.walk_prefix(b"ab".as_slice());
+    assert_eq!(pref.next_back().unwrap().1, &4);
+    assert_eq!(pref.next().unwrap().1, &2);
+    assert_eq!(pref.clone().rfold(0u32, |a, (_, &v)| a * 10 + v), 53);
+    assert_eq!(pref.fold(0u32, |a, (_, &v)| a * 10 + v), 35);
+
+    let rrng = $tree.range_rev::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice())));
+    assert_eq!(rrng.clone().count(), 3);
+    assert_eq!(rrng.fold(0u32, |a, (_, &v)| a * 10 + v), 532);
+
+    let desc = $tree.descendants(b"ab".as_slice());
+    assert_eq!(desc.clone().count(), 3);
+    assert_eq!(desc.fold(0u32, |a, &v| a * 10 + v), 354);
+
+    let rdesc = $tree.descendants_rev(b"ab".as_slice());
+    assert_eq!(rdesc.clone().count(), 3);
+    assert_eq!(rdesc.fold(0u32, |a, &v| a * 10 + v), 453);
+  }};
+}
+
+#[test]
+fn iterators_use_only_custom_allocator_and_support_supertraits() {
+  let alloc = CountingAlloc::default();
+  assert_zero_global_allocs(|| {
+    let mut local = unsync::Radix::<u8, u32, _>::new_in(alloc.clone());
+    populate!(local, alloc);
+    check_iterators_in_custom_alloc!(local, alloc);
+
+    let mut txn = sync::Radix::<u8, u32, _>::new_in(alloc.clone()).txn();
+    populate!(txn, alloc);
+    let shared = txn.commit();
+    check_iterators_in_custom_alloc!(shared, alloc);
+  });
+  alloc.assert_empty();
 }
 
 #[cfg(feature = "watch")]

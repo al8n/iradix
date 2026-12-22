@@ -2415,3 +2415,418 @@ fn upsert_with_rejects_aliased_owned_component_mutation_before_corrupting_trie()
     None
   );
 }
+
+// ----- iterator supertraits, Send/Sync, and double-ended coverage ----------
+
+#[test]
+fn sync_iterators_are_send_sync_and_minimal_bounds() {
+  assert_send::<Values<'_, u8, u32>>();
+  assert_sync::<Values<'_, u8, u32>>();
+  assert_send::<RevValues<'_, u8, u32>>();
+  assert_sync::<RevValues<'_, u8, u32>>();
+  assert_send::<Descendants<'_, u8, u32>>();
+  assert_sync::<Descendants<'_, u8, u32>>();
+  assert_send::<RevDescendants<'_, u8, u32>>();
+  assert_sync::<RevDescendants<'_, u8, u32>>();
+  assert_send::<Ancestors<'_, u32>>();
+  assert_sync::<Ancestors<'_, u32>>();
+  assert_send::<PathEntries<'_, u8, u32>>();
+  assert_sync::<PathEntries<'_, u8, u32>>();
+  assert_send::<Range<'_, u8, u32>>();
+  assert_sync::<Range<'_, u8, u32>>();
+  assert_send::<RevRange<'_, u8, u32>>();
+  assert_sync::<RevRange<'_, u8, u32>>();
+  assert_send::<Keys<'_, u8, u32>>();
+  assert_sync::<Keys<'_, u8, u32>>();
+
+  struct Opaque;
+
+  fn assert_fused<T: core::iter::FusedIterator>(_: &T) {}
+  fn assert_exact<T: ExactSizeIterator>(_: &T) {}
+  fn assert_double_ended<T: DoubleEndedIterator>(_: &T) {}
+  fn assert_debug<T: core::fmt::Debug>(_: &T) {}
+
+  let _values = |it: Values<'_, Opaque, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_exact(&it);
+    assert_double_ended(&it);
+  };
+  let _rev_values = |it: RevValues<'_, Opaque, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_exact(&it);
+  };
+  let _desc = |it: Descendants<'_, Opaque, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+  };
+  let _rev_desc = |it: RevDescendants<'_, Opaque, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+  };
+  let _anc = |it: Ancestors<'_, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_exact(&it);
+    assert_double_ended(&it);
+  };
+  let _path = |it: PathEntries<'_, u8, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_exact(&it);
+    assert_double_ended(&it);
+  };
+  let _range = |it: Range<'_, u8, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_double_ended(&it);
+  };
+  let _rev_range = |it: RevRange<'_, u8, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+  };
+  let _keys = |it: Keys<'_, u8, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_double_ended(&it);
+    assert_debug(&it);
+  };
+}
+
+#[test]
+fn sync_iterators_complete_supertraits_and_txn_parity() {
+  let tree = build([
+    (b"", 0),
+    (b"a", 1),
+    (b"ab", 2),
+    (b"abc", 3),
+    (b"abd", 4),
+    (b"b", 5),
+    (b"c", 6),
+  ]);
+
+  let expected: Vec<(Vec<u8>, u32)> = vec![
+    (bytes(b""), 0),
+    (bytes(b"a"), 1),
+    (bytes(b"ab"), 2),
+    (bytes(b"abc"), 3),
+    (bytes(b"abd"), 4),
+    (bytes(b"b"), 5),
+    (bytes(b"c"), 6),
+  ];
+
+  // `iter()`, `keys()`, and `for (k, v) in &tree`.
+  assert_eq!(
+    tree.iter().map(|(k, &v)| (k, v)).collect::<Vec<_>>(),
+    expected
+  );
+  let mut via_for = Vec::new();
+  for (k, &v) in &tree {
+    via_for.push((k, v));
+  }
+  assert_eq!(via_for, expected);
+  let expected_keys: Vec<Vec<u8>> = expected.iter().map(|(k, _)| k.clone()).collect();
+  assert_eq!(tree.keys().collect::<Vec<_>>(), expected_keys);
+  assert_eq!(
+    tree.keys().rev().collect::<Vec<_>>(),
+    expected_keys.iter().cloned().rev().collect::<Vec<_>>()
+  );
+  let mut keys_it = tree.keys();
+  let (k_lo, k_hi) = keys_it.size_hint();
+  assert!(k_lo <= expected_keys.len() && expected_keys.len() <= k_hi.unwrap());
+  assert_eq!(keys_it.clone().last(), expected_keys.last().cloned());
+  assert_eq!(
+    keys_it.clone().fold(Vec::new(), |mut a, k| {
+      a.push(k);
+      a
+    }),
+    expected_keys
+  );
+  assert_eq!(
+    keys_it.clone().rfold(Vec::new(), |mut a, k| {
+      a.push(k);
+      a
+    }),
+    expected_keys.iter().cloned().rev().collect::<Vec<_>>()
+  );
+  assert_eq!(keys_it.next(), Some(bytes(b"")));
+  assert_eq!(keys_it.next_back(), Some(bytes(b"c")));
+
+  // `Values` and `RevValues`: ExactSize, DoubleEnded, fold/rfold, Clone, Debug, Fused.
+  let mut vals = tree.values();
+  assert_eq!(vals.len(), 7);
+  assert_eq!(vals.size_hint(), (7, Some(7)));
+  assert_eq!(vals.clone().count(), 7);
+  assert_eq!(vals.clone().last(), Some(&6));
+  assert_eq!(
+    vals.clone().fold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![0, 1, 2, 3, 4, 5, 6]
+  );
+  assert!(std::format!("{vals:?}").contains("Values"));
+  assert_eq!(vals.next(), Some(&0));
+  assert_eq!(vals.next_back(), Some(&6));
+  assert_eq!(vals.len(), 5);
+  let vals_clone = vals.clone();
+  assert_eq!(
+    vals.fold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![1, 2, 3, 4, 5]
+  );
+  assert_eq!(
+    vals_clone.rfold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![5, 4, 3, 2, 1]
+  );
+
+  let mut rvals = tree.values_rev();
+  assert_eq!(rvals.len(), 7);
+  assert_eq!(rvals.size_hint(), (7, Some(7)));
+  assert_eq!(rvals.clone().count(), 7);
+  assert!(std::format!("{rvals:?}").contains("RevValues"));
+  assert_eq!(rvals.next(), Some(&6));
+  assert_eq!(rvals.len(), 6);
+  assert_eq!(
+    rvals.fold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![5, 4, 3, 2, 1, 0]
+  );
+
+  // `Ancestors` & `PathEntries` (on both `Radix` and `Txn`).
+  let mut anc = tree.ancestors(b"abcd".as_slice());
+  assert_eq!(anc.as_slice(), &[&0, &1, &2, &3]);
+  assert_eq!(anc.len(), 4);
+  assert_eq!(anc.size_hint(), (4, Some(4)));
+  assert_eq!(anc.clone().count(), 4);
+  assert_eq!(anc.clone().last(), Some(&3));
+  assert_eq!(
+    anc.clone().fold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![0, 1, 2, 3]
+  );
+  assert_eq!(
+    anc.clone().rfold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![3, 2, 1, 0]
+  );
+  assert_eq!(anc.clone().nth_back(1), Some(&2));
+  assert_eq!(anc.next(), Some(&0));
+  assert_eq!(anc.next_back(), Some(&3));
+  assert_eq!(anc.as_slice(), &[&1, &2]);
+  assert_eq!(anc.len(), 2);
+  assert_eq!(anc.nth(1), Some(&2));
+  assert_eq!(anc.next(), None);
+  assert_eq!(anc.next_back(), None);
+
+  let mut path = tree.walk_path(b"abcd".as_slice());
+  assert_eq!(
+    path.as_slice().iter().map(|(_, v)| **v).collect::<Vec<_>>(),
+    vec![0, 1, 2, 3]
+  );
+  assert_eq!(path.len(), 4);
+  assert_eq!(path.size_hint(), (4, Some(4)));
+  assert_eq!(path.clone().count(), 4);
+  assert_eq!(path.clone().last(), Some((bytes(b"abc"), &3)));
+  assert_eq!(
+    path.clone().fold(Vec::new(), |mut a, (_, &v)| {
+      a.push(v);
+      a
+    }),
+    vec![0, 1, 2, 3]
+  );
+  assert_eq!(
+    path.clone().rfold(Vec::new(), |mut a, (_, &v)| {
+      a.push(v);
+      a
+    }),
+    vec![3, 2, 1, 0]
+  );
+  assert_eq!(path.clone().nth(2), Some((bytes(b"ab"), &2)));
+  assert_eq!(path.clone().nth_back(2), Some((bytes(b"a"), &1)));
+  assert_eq!(path.next(), Some((bytes(b""), &0)));
+  assert_eq!(path.next_back(), Some((bytes(b"abc"), &3)));
+  assert_eq!(path.len(), 2);
+  assert_eq!(
+    path.as_slice().iter().map(|(_, v)| **v).collect::<Vec<_>>(),
+    vec![1, 2]
+  );
+
+  let mut path_rev = tree.walk_path_rev(b"abcd".as_slice());
+  assert_eq!(
+    path_rev
+      .as_slice()
+      .iter()
+      .map(|(_, v)| **v)
+      .collect::<Vec<_>>(),
+    vec![3, 2, 1, 0]
+  );
+  assert_eq!(path_rev.next(), Some((bytes(b"abc"), &3)));
+  assert_eq!(path_rev.next_back(), Some((bytes(b""), &0)));
+  assert_eq!(path_rev.len(), 2);
+
+  // `Txn` read-your-writes for updated `values`, `ancestors`, `walk_path`, `walk_prefix`.
+  let mut txn = tree.txn();
+  txn.insert(b"abcd".as_slice(), 7);
+  assert_eq!(txn.values().len(), 8);
+  assert_eq!(txn.values().next_back(), Some(&6));
+  assert_eq!(
+    txn.ancestors(b"abcd".as_slice()).as_slice(),
+    &[&0, &1, &2, &3, &7]
+  );
+  assert_eq!(
+    txn
+      .walk_path(b"abcd".as_slice())
+      .as_slice()
+      .iter()
+      .map(|(_, v)| **v)
+      .collect::<Vec<_>>(),
+    vec![0, 1, 2, 3, 7]
+  );
+  assert_eq!(
+    txn
+      .walk_prefix(b"ab".as_slice())
+      .rev()
+      .map(|(_, &v)| v)
+      .collect::<Vec<_>>(),
+    vec![4, 7, 3, 2]
+  );
+  assert_eq!(
+    txn
+      .walk_prefix_strict(b"ab".as_slice())
+      .rev()
+      .map(|(_, &v)| v)
+      .collect::<Vec<_>>(),
+    vec![4, 7, 3]
+  );
+
+  // `Descendants`, `RevDescendants`, `Range`, `RevRange` size_hint / fold / rfold / last / Debug / Clone / Fused.
+  let desc = tree.descendants(b"a".as_slice());
+  let (d_lo, d_hi) = desc.size_hint();
+  assert!(d_lo <= 3 && 3 <= d_hi.unwrap());
+  assert_eq!(
+    desc.clone().fold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![2, 3, 4]
+  );
+  assert!(std::format!("{desc:?}").contains("Descendants"));
+
+  let rdesc = tree.descendants_rev(b"a".as_slice());
+  let (rd_lo, rd_hi) = rdesc.size_hint();
+  assert!(rd_lo <= 3 && 3 <= rd_hi.unwrap());
+  assert_eq!(
+    rdesc.clone().fold(Vec::new(), |mut a, &v| {
+      a.push(v);
+      a
+    }),
+    vec![4, 3, 2]
+  );
+  assert!(std::format!("{rdesc:?}").contains("RevDescendants"));
+
+  let range = tree.range::<[u8], _>(..);
+  assert_eq!(range.clone().last(), Some((bytes(b"c"), &6)));
+  assert_eq!(
+    range.clone().fold(Vec::new(), |mut a, (k, &v)| {
+      a.push((k, v));
+      a
+    }),
+    expected
+  );
+  assert_eq!(
+    range.clone().rfold(Vec::new(), |mut a, (k, &v)| {
+      a.push((k, v));
+      a
+    }),
+    expected.iter().cloned().rev().collect::<Vec<_>>()
+  );
+  assert!(std::format!("{range:?}").contains("Range"));
+
+  let rrange = tree.range_rev::<[u8], _>(..);
+  let (rr_lo, rr_hi) = rrange.size_hint();
+  assert!(rr_lo <= expected.len() && expected.len() <= rr_hi.unwrap());
+  assert_eq!(
+    rrange.clone().fold(Vec::new(), |mut a, (k, &v)| {
+      a.push((k, v));
+      a
+    }),
+    expected.iter().cloned().rev().collect::<Vec<_>>()
+  );
+  assert!(std::format!("{rrange:?}").contains("RevRange"));
+  assert!(std::format!("{:?}", tree.keys()).contains("Keys"));
+  assert!(std::format!("{:?}", tree.ancestors(b"a".as_slice())).contains("Ancestors"));
+  assert!(std::format!("{:?}", tree.walk_path(b"a".as_slice())).contains("PathEntries"));
+}
+
+proptest! {
+  #![proptest_config(proptest_cfg())]
+  #[test]
+  fn sync_double_ended_iterators_match_model(
+    entries in prop::collection::vec((key_strategy(), 0u32..1000), 0..if cfg!(miri) { 10 } else { 32 }),
+    lo_k in key_strategy(),
+    hi_k in key_strategy(),
+    lo_kind in 0u8..3,
+    hi_kind in 0u8..3,
+    directions in prop::collection::vec(any::<bool>(), 0..32),
+  ) {
+    let trie: Trie = entries.clone().into_iter().collect();
+    let mut model: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    for (k, v) in entries {
+      model.insert(k, v);
+    }
+
+    let mut tv = trie.values();
+    let mut mv = model.values();
+    for &back in &directions {
+      prop_assert_eq!(tv.len(), mv.len());
+      if back {
+        prop_assert_eq!(tv.next_back(), mv.next_back());
+      } else {
+        prop_assert_eq!(tv.next(), mv.next());
+      }
+    }
+    prop_assert_eq!(tv.copied().collect::<Vec<_>>(), mv.copied().collect::<Vec<_>>());
+
+    let lo = match lo_kind {
+      0 => Bound::Unbounded,
+      1 => Bound::Included(lo_k.as_slice()),
+      _ => Bound::Excluded(lo_k.as_slice()),
+    };
+    let hi = match hi_kind {
+      0 => Bound::Unbounded,
+      1 => Bound::Included(hi_k.as_slice()),
+      _ => Bound::Excluded(hi_k.as_slice()),
+    };
+    let expected = model_range(&model, lo, hi);
+    let mut tr = trie.range::<[u8], _>((lo, hi));
+    let mut mr = expected.iter().cloned();
+    for &back in &directions {
+      let rem = mr.len();
+      let (hint_lo, hint_hi) = tr.size_hint();
+      prop_assert!(hint_lo <= rem);
+      prop_assert!(rem <= hint_hi.unwrap());
+      if back {
+        prop_assert_eq!(tr.next_back().map(|(k, &v)| (k, v)), mr.next_back());
+      } else {
+        prop_assert_eq!(tr.next().map(|(k, &v)| (k, v)), mr.next());
+      }
+    }
+    prop_assert_eq!(
+      tr.map(|(k, &v)| (k, v)).collect::<Vec<_>>(),
+      mr.collect::<Vec<_>>()
+    );
+  }
+}

@@ -33,6 +33,8 @@ use std::{alloc::Global, vec::Vec};
 
 use core::{
   alloc::Allocator,
+  fmt,
+  iter::FusedIterator,
   ops::{Bound, RangeBounds},
 };
 
@@ -47,8 +49,8 @@ use event_listener::Listener;
 use crate::{
   RadixKey,
   node::{
-    ArcKind, RangeIter, RevRangeIter, RevValueIter, Root, SliceIter, ValueIter, collect_in,
-    materialize_bound,
+    ArcKind, DebugIter, ExactRevValueIter, ExactValueIter, RangeIter, RevRangeIter, RevValueIter,
+    Root, SliceIter, ValueIter, collect_in, materialize_bound,
   },
 };
 
@@ -112,9 +114,9 @@ mod watch;
 /// # Bounds
 ///
 /// The struct itself puts no bound on `C`. Reads add `C: Ord`; the ordered reads
-/// that rebuild a key (`minimum` / `maximum` / `range` / `seek_lower_bound`) also
-/// add `C: Clone`. Mutation lives on [`Txn`], whose mutators add
-/// `C: Ord + Clone, V: Clone`. Reads are `V`-bound-free and return `&V`.
+/// that rebuild a key (`iter` / `keys` / `minimum` / `maximum` / `range` /
+/// `seek_lower_bound`) also add `C: Clone`. Mutation lives on [`Txn`], whose
+/// mutators add `C: Ord + Clone, V: Clone`. Reads are `V`-bound-free and return `&V`.
 pub struct Radix<C, V, A: Allocator = Global> {
   inner: Root<ArcKind, C, V, A>,
   /// Change slot for the empty (`None`-root) position — there is no node to listen
@@ -281,6 +283,28 @@ where
 }
 
 impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
+  /// Iterates `(key, value)` for every entry in the trie, in ascending key order,
+  /// reconstructing each key as a `Vec` of its components.
+  #[inline]
+  pub fn iter(&self) -> Range<'_, C, V, A>
+  where
+    C: Clone,
+  {
+    Range {
+      inner: self.inner.range(Bound::Unbounded, Bound::Unbounded),
+    }
+  }
+
+  /// Iterates every key in the trie, in ascending key order, reconstructing each
+  /// key as a `Vec` of its components.
+  #[inline]
+  pub fn keys(&self) -> Keys<'_, C, V, A>
+  where
+    C: Clone,
+  {
+    Keys { inner: self.iter() }
+  }
+
   /// Iterates references to every value in the trie, in key order.
   #[inline]
   pub fn values(&self) -> Values<'_, C, V, A> {
@@ -336,7 +360,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates references to every value in the trie, in **reverse** key order
   /// (the mirror of [`values`](Radix::values)).
   #[inline]
-  #[must_use]
   pub fn values_rev(&self) -> RevValues<'_, C, V, A> {
     RevValues {
       inner: self.inner.values_rev(),
@@ -346,7 +369,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates references to the values of every *strict* descendant of `key`, in
   /// **reverse** key order (the mirror of [`descendants`](Radix::descendants)).
   #[inline]
-  #[must_use]
   pub fn descendants_rev<K>(&self, key: &K) -> RevDescendants<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -362,7 +384,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Every [`Bound`] combination is honored on both ends:
   /// `Included`/`Excluded`/`Unbounded`.
   #[inline]
-  #[must_use]
   pub fn range<K, R>(&self, range: R) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -381,7 +402,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// then ascending (go-immutable-radix's `SeekLowerBound`). Equivalent to
   /// [`range(key..)`](Radix::range), exposed under its own name for parity.
   #[inline]
-  #[must_use]
   pub fn seek_lower_bound<K>(&self, key: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -397,7 +417,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// the value at `key` itself** — the node-inclusive form of
   /// [`descendants`](Radix::descendants) (go-immutable-radix's `WalkPrefix`).
   #[inline]
-  #[must_use]
   pub fn descendants_inclusive<K>(&self, key: &K) -> Descendants<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -410,7 +429,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates `(key, value)` for every entry whose key lies within `range`, in
   /// **descending** key order — the reverse of [`range`](Radix::range).
   #[inline]
-  #[must_use]
   pub fn range_rev<K, R>(&self, range: R) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -430,7 +448,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Equivalent to [`range_rev(..=key)`](Radix::range_rev), exposed under its own
   /// name for parity with [`seek_lower_bound`](Radix::seek_lower_bound).
   #[inline]
-  #[must_use]
   pub fn seek_reverse_lower_bound<K>(&self, key: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -448,7 +465,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// the value at `prefix` itself**, ascending — go-immutable-radix's `WalkPrefix`;
   /// the key-carrying form of [`descendants_inclusive`](Radix::descendants_inclusive).
   #[inline]
-  #[must_use]
   pub fn walk_prefix<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -461,7 +477,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
 
   /// The descending form of [`walk_prefix`](Radix::walk_prefix).
   #[inline]
-  #[must_use]
   pub fn walk_prefix_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -477,7 +492,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates `(key, value)` for every *strict* descendant of `prefix`, ascending —
   /// the key-carrying form of [`descendants`](Radix::descendants).
   #[inline]
-  #[must_use]
   pub fn walk_prefix_strict<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -492,7 +506,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
 
   /// The descending form of [`walk_prefix_strict`](Radix::walk_prefix_strict).
   #[inline]
-  #[must_use]
   pub fn walk_prefix_strict_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -509,28 +522,38 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// (inclusive), in root-to-`key` order — go-immutable-radix's `WalkPath`; the
   /// key-carrying form of [`ancestors`](Radix::ancestors).
   #[inline]
-  #[must_use]
   pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    C: Clone,
+  {
+    PathEntries::new(self.inner.ancestor_entries::<K, _>(key.components()))
+  }
+
+  /// The reverse (`key`-to-root) form of [`walk_path`](Radix::walk_path).
+  #[inline]
+  pub fn walk_path_rev<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
     C: Clone,
   {
     let mut entries = self.inner.ancestor_entries::<K, _>(key.components());
     entries.reverse();
-    PathEntries { entries }
+    PathEntries::new(entries)
   }
+}
 
-  /// The reverse (`key`-to-root) form of [`walk_path`](Radix::walk_path).
+impl<'a, C, V, A> IntoIterator for &'a Radix<C, V, A>
+where
+  C: Ord + Clone,
+  A: Allocator + Clone,
+{
+  type Item = (Vec<C, A>, &'a V);
+  type IntoIter = Range<'a, C, V, A>;
+
   #[inline]
-  #[must_use]
-  pub fn walk_path_rev<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
-  {
-    PathEntries {
-      entries: self.inner.ancestor_entries::<K, _>(key.components()),
-    }
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
   }
 }
 
@@ -738,7 +761,6 @@ impl<C: Ord, V, A: Allocator + Clone> Txn<C, V, A> {
   /// Iterates `(key, value)` for every entry having `prefix` as a prefix,
   /// **inclusive** of the value at `prefix` (go-immutable-radix's `WalkPrefix`).
   #[inline]
-  #[must_use]
   pub fn walk_prefix<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -753,7 +775,6 @@ impl<C: Ord, V, A: Allocator + Clone> Txn<C, V, A> {
 
   /// Iterates `(key, value)` for every *strict* descendant of `prefix`, ascending.
   #[inline]
-  #[must_use]
   pub fn walk_prefix_strict<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
@@ -769,15 +790,12 @@ impl<C: Ord, V, A: Allocator + Clone> Txn<C, V, A> {
   /// Iterates `(key, value)` for every stored key that is a prefix of `key`
   /// (inclusive), in root-to-`key` order (go-immutable-radix's `WalkPath`).
   #[inline]
-  #[must_use]
   pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
     C: Clone,
   {
-    let mut entries = self.working.ancestor_entries::<K, _>(key.components());
-    entries.reverse();
-    PathEntries { entries }
+    PathEntries::new(self.working.ancestor_entries::<K, _>(key.components()))
   }
 }
 
@@ -897,9 +915,25 @@ where
 
 /// Iterator over references to every value in a [`Radix`], in key order.
 ///
-/// Created by [`Radix::values`].
+/// Created by [`Radix::values`] and [`Txn::values`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Values<'a, C, V, A: Allocator = Global> {
-  inner: ValueIter<'a, ArcKind, C, V, A>,
+  inner: ExactValueIter<'a, ArcKind, C, V, A>,
+}
+
+impl<C, V, A: Allocator + Clone> Clone for Values<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Values<'_, C, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("Values").field(&DebugIter(self)).finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator> Iterator for Values<'a, C, V, A> {
@@ -909,13 +943,85 @@ impl<'a, C, V, A: Allocator> Iterator for Values<'a, C, V, A> {
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn last(self) -> Option<Self::Item> {
+    self.inner.last()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
+
+impl<C, V, A: Allocator> DoubleEndedIterator for Values<'_, C, V, A> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.inner.next_back()
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.rfold(init, f)
+  }
+}
+
+impl<C, V, A: Allocator> ExactSizeIterator for Values<'_, C, V, A> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl<C, V, A: Allocator> FusedIterator for Values<'_, C, V, A> {}
 
 /// Iterator over references to the values of `key`'s ancestors (inclusive).
 ///
-/// Created by [`Radix::ancestors`].
+/// Created by [`Radix::ancestors`] and [`Txn::ancestors`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Ancestors<'a, V, A: Allocator = Global> {
   inner: SliceIter<'a, V, A>,
+}
+
+impl<'a, V, A: Allocator> Ancestors<'a, V, A> {
+  /// Returns the remaining unyielded value references in iteration order.
+  #[inline]
+  #[must_use]
+  pub fn as_slice(&self) -> &[&'a V] {
+    self.inner.as_slice()
+  }
+}
+
+impl<V, A: Allocator + Clone> Clone for Ancestors<'_, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<V: fmt::Debug, A: Allocator> fmt::Debug for Ancestors<'_, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("Ancestors").field(&self.as_slice()).finish()
+  }
 }
 
 impl<'a, V, A: Allocator> Iterator for Ancestors<'a, V, A> {
@@ -925,15 +1031,91 @@ impl<'a, V, A: Allocator> Iterator for Ancestors<'a, V, A> {
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn last(self) -> Option<Self::Item> {
+    self.inner.last()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    self.inner.nth(n)
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
+
+impl<V, A: Allocator> DoubleEndedIterator for Ancestors<'_, V, A> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.inner.next_back()
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    self.inner.nth_back(n)
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.rfold(init, f)
+  }
+}
+
+impl<V, A: Allocator> ExactSizeIterator for Ancestors<'_, V, A> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl<V, A: Allocator> FusedIterator for Ancestors<'_, V, A> {}
 
 /// Iterator over references to the values of `key`'s descendants — strict, or
 /// node-inclusive.
 ///
-/// Created by [`Radix::descendants`] (strict) and
-/// [`Radix::descendants_inclusive`] (node-inclusive).
+/// Created by [`Radix::descendants`] and [`Txn::descendants`] (strict), and
+/// [`Radix::descendants_inclusive`] and [`Txn::descendants_inclusive`]
+/// (node-inclusive).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Descendants<'a, C, V, A: Allocator = Global> {
   inner: ValueIter<'a, ArcKind, C, V, A>,
+}
+
+impl<C, V, A: Allocator + Clone> Clone for Descendants<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Descendants<'_, C, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("Descendants")
+      .field(&DebugIter(self))
+      .finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator> Iterator for Descendants<'a, C, V, A> {
@@ -943,13 +1125,44 @@ impl<'a, C, V, A: Allocator> Iterator for Descendants<'a, C, V, A> {
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
+
+impl<C, V, A: Allocator> FusedIterator for Descendants<'_, C, V, A> {}
 
 /// Iterator over references to every value in a [`Radix`], in reverse key order.
 ///
 /// Created by [`Radix::values_rev`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RevValues<'a, C, V, A: Allocator = Global> {
-  inner: RevValueIter<'a, ArcKind, C, V, A>,
+  inner: ExactRevValueIter<'a, ArcKind, C, V, A>,
+}
+
+impl<C, V, A: Allocator + Clone> Clone for RevValues<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for RevValues<'_, C, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("RevValues").field(&DebugIter(self)).finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator> Iterator for RevValues<'a, C, V, A> {
@@ -959,13 +1172,58 @@ impl<'a, C, V, A: Allocator> Iterator for RevValues<'a, C, V, A> {
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
+
+impl<C, V, A: Allocator> ExactSizeIterator for RevValues<'_, C, V, A> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl<C, V, A: Allocator> FusedIterator for RevValues<'_, C, V, A> {}
 
 /// Iterator over references to `key`'s strict descendants, in reverse key order.
 ///
 /// Created by [`Radix::descendants_rev`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RevDescendants<'a, C, V, A: Allocator = Global> {
   inner: RevValueIter<'a, ArcKind, C, V, A>,
+}
+
+impl<C, V, A: Allocator + Clone> Clone for RevDescendants<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for RevDescendants<'_, C, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("RevDescendants")
+      .field(&DebugIter(self))
+      .finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator> Iterator for RevDescendants<'a, C, V, A> {
@@ -975,14 +1233,50 @@ impl<'a, C, V, A: Allocator> Iterator for RevDescendants<'a, C, V, A> {
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
 
-/// Iterator over `(key, value)` entries within a range, in ascending key order.
+impl<C, V, A: Allocator> FusedIterator for RevDescendants<'_, C, V, A> {}
+
+/// Iterator over `(key, value)` entries within a range or prefix, ascending from
+/// the front and descending from the back.
 ///
 /// Each item's key is reconstructed as a `Vec` of its components. Created by
-/// [`Radix::range`] and [`Radix::seek_lower_bound`].
+/// [`Radix::iter`], [`Radix::range`], [`Radix::seek_lower_bound`],
+/// [`Radix::walk_prefix`], [`Radix::walk_prefix_strict`], [`Txn::walk_prefix`],
+/// and [`Txn::walk_prefix_strict`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Range<'a, C, V, A: Allocator = Global> {
   inner: RangeIter<'a, ArcKind, C, V, A>,
+}
+
+impl<C: Clone, V, A: Allocator + Clone> Clone for Range<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C: Ord + Clone + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debug
+  for Range<'_, C, V, A>
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("Range").field(&DebugIter(self)).finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator + Clone> Iterator for Range<'a, C, V, A>
@@ -995,14 +1289,71 @@ where
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn last(self) -> Option<Self::Item> {
+    self.inner.last()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
+
+impl<C, V, A: Allocator + Clone> DoubleEndedIterator for Range<'_, C, V, A>
+where
+  C: Ord + Clone,
+{
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.inner.next_back()
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.rfold(init, f)
+  }
+}
+
+impl<C, V, A: Allocator + Clone> FusedIterator for Range<'_, C, V, A> where C: Ord + Clone {}
 
 /// Iterator over `(key, value)` entries within a range, in **descending** key order
 /// (the reverse of [`Range`]).
 ///
-/// Created by [`Radix::range_rev`] and [`Radix::seek_reverse_lower_bound`].
+/// Created by [`Radix::range_rev`], [`Radix::seek_reverse_lower_bound`],
+/// [`Radix::walk_prefix_rev`], and [`Radix::walk_prefix_strict_rev`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RevRange<'a, C, V, A: Allocator = Global> {
   inner: RevRangeIter<'a, ArcKind, C, V, A>,
+}
+
+impl<C: Clone, V, A: Allocator + Clone> Clone for RevRange<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C: Ord + Clone + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debug
+  for RevRange<'_, C, V, A>
+{
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("RevRange").field(&DebugIter(self)).finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator + Clone> Iterator for RevRange<'a, C, V, A>
@@ -1015,7 +1366,96 @@ where
   fn next(&mut self) -> Option<Self::Item> {
     self.inner.next()
   }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
+  }
 }
+
+impl<C, V, A: Allocator + Clone> FusedIterator for RevRange<'_, C, V, A> where C: Ord + Clone {}
+
+/// Iterator over every key in a [`Radix`], in ascending key order.
+///
+/// Each key is reconstructed as a `Vec` of its components. Created by
+/// [`Radix::keys`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct Keys<'a, C, V, A: Allocator = Global> {
+  inner: Range<'a, C, V, A>,
+}
+
+impl<C: Clone, V, A: Allocator + Clone> Clone for Keys<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C: Ord + Clone + fmt::Debug, V, A: Allocator + Clone> fmt::Debug for Keys<'_, C, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("Keys").field(&DebugIter(self)).finish()
+  }
+}
+
+impl<C, V, A: Allocator + Clone> Iterator for Keys<'_, C, V, A>
+where
+  C: Ord + Clone,
+{
+  type Item = Vec<C, A>;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    self.inner.next().map(|(k, _)| k)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, move |acc, (k, _)| f(acc, k))
+  }
+}
+
+impl<C, V, A: Allocator + Clone> DoubleEndedIterator for Keys<'_, C, V, A>
+where
+  C: Ord + Clone,
+{
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.inner.next_back().map(|(k, _)| k)
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.rfold(init, move |acc, (k, _)| f(acc, k))
+  }
+}
+
+impl<C, V, A: Allocator + Clone> FusedIterator for Keys<'_, C, V, A> where C: Ord + Clone {}
 
 /// The owned `(key, value)` entry a [`PathEntries`] iterator yields.
 type PathEntry<'a, C, V, A> = (Vec<C, A>, &'a V);
@@ -1023,10 +1463,44 @@ type PathEntry<'a, C, V, A> = (Vec<C, A>, &'a V);
 /// Iterator over `(key, value)` entries along a root-to-`key` path — the stored keys
 /// that are prefixes of the query key.
 ///
-/// Created by [`Radix::walk_path`] (ascending) and [`Radix::walk_path_rev`]
-/// (descending).
+/// Created by [`Radix::walk_path`] and [`Txn::walk_path`] (ascending), and
+/// [`Radix::walk_path_rev`] (descending).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct PathEntries<'a, C, V, A: Allocator = Global> {
-  entries: Vec<PathEntry<'a, C, V, A>, A>,
+  inner: <Vec<PathEntry<'a, C, V, A>, A> as IntoIterator>::IntoIter,
+}
+
+impl<'a, C, V, A: Allocator> PathEntries<'a, C, V, A> {
+  #[inline]
+  fn new(entries: Vec<PathEntry<'a, C, V, A>, A>) -> Self {
+    Self {
+      inner: entries.into_iter(),
+    }
+  }
+
+  /// Returns the remaining unyielded `(key, value)` entries in iteration order.
+  #[inline]
+  #[must_use]
+  pub fn as_slice(&self) -> &[(Vec<C, A>, &'a V)] {
+    self.inner.as_slice()
+  }
+}
+
+impl<C: Clone, V, A: Allocator + Clone> Clone for PathEntries<'_, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<C: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for PathEntries<'_, C, V, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("PathEntries")
+      .field(&self.as_slice())
+      .finish()
+  }
 }
 
 impl<'a, C, V, A: Allocator> Iterator for PathEntries<'a, C, V, A> {
@@ -1034,9 +1508,66 @@ impl<'a, C, V, A: Allocator> Iterator for PathEntries<'a, C, V, A> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    self.entries.pop()
+    self.inner.next()
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn last(self) -> Option<Self::Item> {
+    self.inner.last()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    self.inner.nth(n)
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, f)
   }
 }
+
+impl<C, V, A: Allocator> DoubleEndedIterator for PathEntries<'_, C, V, A> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.inner.next_back()
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    self.inner.nth_back(n)
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.rfold(init, f)
+  }
+}
+
+impl<C, V, A: Allocator> ExactSizeIterator for PathEntries<'_, C, V, A> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl<C, V, A: Allocator> FusedIterator for PathEntries<'_, C, V, A> {}
 
 #[cfg(test)]
 mod tests;
