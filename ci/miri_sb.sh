@@ -36,3 +36,9 @@ cargo miri setup
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check"
 
 cargo miri test --all-targets --target "$TARGET"
+
+# Two threads that let go of the same nodes, in many orders.
+if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
+  MIRIFLAGS="$MIRIFLAGS -Zmiri-many-seeds=0..64" \
+    cargo miri test --lib --target "$TARGET" two_threads
+fi
