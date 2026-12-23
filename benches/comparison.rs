@@ -519,9 +519,12 @@ fn bench_iter(c: &mut Criterion) {
   group.finish();
 }
 
-/// `remove` — remove all N keys from a pre-built map. Each iteration gets a fresh
-/// clone of the populated map via `iter_batched`, so the timed work is the
-/// removals, not the rebuild.
+/// `remove` — remove all N keys from a pre-built map. For the persistent maps
+/// (`iradix`, `im`, `imbl`, `rpds`), each iteration clones a living populated
+/// map in O(1), so this measures removal under a living snapshot (copy-on-write
+/// on every mutation). The ephemeral maps (`radix_trie`, `patricia_tree`,
+/// `qp_trie`, `btreemap`) build a fresh unshared map in setup. See
+/// `remove_owned` for the unshared removal comparison across every crate.
 fn bench_remove(c: &mut Criterion) {
   use criterion::BatchSize;
 
@@ -648,6 +651,126 @@ fn bench_remove(c: &mut Criterion) {
   group.finish();
 }
 
+/// `remove_owned` — remove all N keys from a uniquely owned map. Every crate
+/// builds a fresh map in `iter_batched`'s setup closure rather than cloning a
+/// living snapshot, so the persistent maps are not forced to copy-on-write.
+fn bench_remove_owned(c: &mut Criterion) {
+  use criterion::BatchSize;
+
+  let mut group = c.benchmark_group("remove_owned");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      group.bench_with_input(id("iradix"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_iradix(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("radix_trie"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_radix_trie(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("patricia_tree"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_patricia(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("qp_trie"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_qp(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("im"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_im(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_imbl(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_rpds(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove_mut(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("btreemap"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_btree(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+    }
+  }
+  group.finish();
+}
+
 /// `snapshot_insert` — the persistent-structural-sharing angle. Clone the
 /// populated map, then insert one new key, measuring clone + insert together.
 ///
@@ -724,6 +847,7 @@ criterion::criterion_group!(
   bench_get_miss,
   bench_iter,
   bench_remove,
+  bench_remove_owned,
   bench_snapshot_insert,
 );
 
