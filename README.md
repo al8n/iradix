@@ -48,9 +48,8 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   `&[&[u8]]`, …) for zero-allocation lookups without turbofish. **A walk —
   what `components()` does on every lookup, ancestor/descendant query, and removal —
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
-  borrows `&C` and a `Path` yields borrowed components). Storing components or
-  materializing a range bound can allocate inside the component itself, as for
-  an `OsString` in a path key. Every query accepts a key implementing
+  borrows `&C` and a `Path` yields borrowed components). Storing components
+  can allocate inside the component itself, as for an `OsString` in a path key. Every query accepts a key implementing
   `RadixKey<Owned = C>`, and `C` can be any type that is `Ord + Clone`.
 - **Strings are strings.** A `Radix<Utf8, V>` takes `&str` keys, is sorted as `str` is,
   and gives its keys back as `String`s. [`Utf8`] is a byte of a string, so a trie of
@@ -71,16 +70,16 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`
   (node-inclusive).
-- **Ordered queries.** `minimum` / `maximum`, `iter` / `keys` / `for (k, v) in &trie`,
-  forward and reverse value iteration (`values` / `values_rev`, `descendants` /
-  `descendants_rev`, plus node-inclusive `descendants_inclusive`), and key-ordered
-  `(key, value)` cursors in both directions: `range` (any `RangeBounds`,
-  double-ended) / `seek_lower_bound` ascending, and `range_rev` /
-  `seek_reverse_lower_bound` descending. Key-carrying prefix and path walks —
-  `walk_prefix` / `walk_prefix_strict` and `walk_path` (each with a `_rev` form) —
-  mirror go-immutable-radix's `WalkPrefix` / `WalkPath`. All iterators implement
-  `FusedIterator`, `Clone`, and `Debug`, with `DoubleEndedIterator`,
-  `ExactSizeIterator`, and `as_slice()` where applicable.
+- **Ordered queries.** `minimum` / `maximum`, and iterators in the order of the keys:
+  `iter`, `keys` and `values` over the whole trie, `range`, `values_range` and
+  `seek_lower_bound` between two keys, `walk_prefix`, `walk_prefix_strict` and
+  `descendants` below a prefix. All of them go from both ends, so `.rev()` gives the
+  opposite order. `walk_path` and `ancestors` give what lies on the way to a key. The
+  names are those of go-immutable-radix.
+- **Scans that allocate nothing.** `next_ref` of `iter` and `range` lends a key and makes
+  no copy. A `scan` has the memory that it needs in a [`Scratch`], which the next scan
+  uses again. It can be in an allocator of your choice, and a scan reports it when that
+  one is full.
 - **Bring-your-own concurrency.** `iradix` ships no built-in concurrent holder.
   A clone of a [`sync::Radix`] is an `O(1)` snapshot, so you publish new versions
   yourself — the lock-free pattern wraps it in `arc_swap::ArcSwap<sync::Radix<…>>`:
@@ -135,21 +134,23 @@ use std::alloc::System;
 
 let mut routes = Radix::new_in(System);
 routes.insert(b"/api", 1);
-let (key, value): (Vec<u8, System>, _) = routes.minimum().unwrap();
-assert_eq!(routes.get(&key), Some(value));
-assert_eq!(routes.insert(&key, 2), Some(1));
+assert_eq!(routes.insert(b"/api", 2), Some(1));
+let drained: Vec<u32, System> = routes.drain_prefix(b"/");
+assert_eq!(drained, [2]);
 ```
 
-Nodes, labels longer than 16 components, child indexes, traversal stacks,
-range bounds, reconstructed keys and drained values all use `A`. Returned
-vectors keep their allocator and can outlive the trie. A key's allocator
-can differ from the trie's. Allocations made by user keys, components,
-values or callbacks remain under their own control.
+Nodes, labels longer than 16 components and drained values use `A`. A drained vector
+keeps its allocator and can outlive the trie. A key's allocator can differ from the
+trie's. Allocations made by user keys, components, values or callbacks remain under
+their own control.
+
+A read never asks `A` for memory, so a trie in an arena that is full can still be read.
+An iterator has its path and the keys that it gives back in the global allocator, and a
+`scan` has them in the allocator of its [`Scratch`].
 
 `new_in` is a `const fn` on both tries and defers root allocation until the
-first insertion. Cloning a snapshot, opening a transaction, editing entries and
-creating iterators require `A: Clone`. Exact lookups, longest-prefix matches,
-`clear` and `commit` work with a non-cloneable allocator.
+first insertion. Edits, snapshots and transactions require `A: Clone`. Reads, `clear`
+and `commit` work with a non-cloneable allocator.
 
 ## Examples
 
@@ -240,6 +241,7 @@ be dual licensed as above, without any additional terms or conditions.
 [`BorrowedKey`]: https://docs.rs/iradix/latest/iradix/struct.BorrowedKey.html
 [`unsync::Radix`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html
 [`Utf8`]: https://docs.rs/iradix/latest/iradix/struct.Utf8.html
+[`Scratch`]: https://docs.rs/iradix/latest/iradix/struct.Scratch.html
 [`sync::Radix`]: https://docs.rs/iradix/latest/iradix/sync/struct.Radix.html
 [`get_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.get_ancestor
 [`strict_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.strict_ancestor

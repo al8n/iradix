@@ -21,6 +21,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `Utf8`.
 - `RadixKey::as_owned`: a key type whose components lie side by side can say so, and a
   trie then compares whole labels at once. All built-in keys of that kind do.
+- `values_range`, a `range` without the keys, and `first_value` and `last_value`, which
+  allocate nothing.
+- `next_ref` and `next_back_ref` of `Iter` and `Range` lend the key.
+- `scan` and `scan_prefix` go through a range or a prefix in the memory of a `Scratch`,
+  which the next scan uses again, and return an `AllocError` when it cannot grow.
 
 ### Changed
 
@@ -32,6 +37,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   implementation stays as it is.
 - **BREAKING:** `sync::Txn::allocator`, `len` and `is_empty` are no longer `const`: they
   are those of the `Radix` in it.
+- **BREAKING:** Every iterator goes from both ends, so there is none for the opposite
+  order any more. `RevValues`, `RevDescendants` and `RevRange` are gone, and the
+  functions that made them:
+
+  | before | now |
+  |---|---|
+  | `values_rev()` | `values().rev()` |
+  | `descendants_rev(key)` | `descendants(key).rev()` |
+  | `range_rev(range)` | `range(range).rev()` |
+  | `seek_reverse_lower_bound(key)` | `range((Unbounded, Included(key))).rev()` |
+  | `walk_prefix_rev(key)` | `walk_prefix(key).rev()` |
+  | `walk_prefix_strict_rev(key)` | `walk_prefix_strict(key).rev()` |
+  | `walk_path_rev(key)` | `walk_path(key).rev()` |
+- **BREAKING:** A read asks nothing of the trie's allocator any more. Iterators and the
+  keys that they give back are in the global allocator: a key is a `Vec<C>` and no
+  `Vec<C, A>`. Reads work with an allocator that is not `Clone`, and `Ancestors` and
+  `PathEntries` have no parameter for one.
+- `iter` has a type of its own, `Iter`, which knows its length. So does `Keys`.
+- The two ends of an iterator meet at the address of a value. So it compares no keys on
+  the way, and keeps no copy of a bound.
 - An edit copies each node that a snapshot shares once, with the change already in the
   copy. A removal under a snapshot allocates between a third and an eighth of what it
   did, and an insertion moves the halves of a label that it splits.
