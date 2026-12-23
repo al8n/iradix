@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::NodeArc;
+use crate::node::Link;
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
@@ -21,10 +21,7 @@ where
 
   /// Test-only: the child subtree pointer for the root edge starting with
   /// `first`, for structural-sharing (`ptr_eq`) assertions.
-  pub(crate) fn edge_child(
-    &self,
-    first: &C,
-  ) -> Option<NodeArc<crate::node::Node<ArcKind, C, V, Global>, Global>> {
+  pub(crate) fn edge_child(&self, first: &C) -> Option<Link<ArcKind, C, V, Global>> {
     self.inner.edge_child(first)
   }
 }
@@ -331,12 +328,12 @@ fn unchanged_subtree_is_shared() {
   let snap_b = snap.edge_child(&b'b').expect("b edge");
   let t_b = live.edge_child(&b'b').expect("b edge");
   assert!(
-    NodeArc::ptr_eq(&snap_b, &t_b),
+    Link::ptr_eq(&snap_b, &t_b),
     "the untouched b subtree must be shared"
   );
   let snap_a = snap.edge_child(&b'a').expect("a edge");
   let t_a = live.edge_child(&b'a').expect("a edge");
-  assert!(!NodeArc::ptr_eq(&snap_a, &t_a));
+  assert!(!Link::ptr_eq(&snap_a, &t_a));
 }
 
 #[test]
@@ -349,7 +346,7 @@ fn txn_unchanged_subtree_is_shared_after_commit() {
   let snap_b = snap.edge_child(&b'b').expect("b edge");
   let t_b = live.edge_child(&b'b').expect("b edge");
   assert!(
-    NodeArc::ptr_eq(&snap_b, &t_b),
+    Link::ptr_eq(&snap_b, &t_b),
     "an untouched subtree must stay shared across a txn commit"
   );
 }
@@ -1123,11 +1120,11 @@ fn upsert_with_all_transitions_sharing_and_unique_move() {
     None
   });
   let r1_same = t2.commit();
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &r1.edge_child(&b'a').unwrap(),
     &r1_same.edge_child(&b'a').unwrap()
   ));
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &r1.edge_child(&b'b').unwrap(),
     &r1_same.edge_child(&b'b').unwrap()
   ));
@@ -1164,7 +1161,7 @@ fn upsert_with_all_transitions_sharing_and_unique_move() {
   assert_eq!(r2.count_values(), 2);
   assert!(r2.is_canonical());
   // Untouched sibling subtree `b` remains physically shared.
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &r1.edge_child(&b'b').unwrap(),
     &r2.edge_child(&b'b').unwrap()
   ));
@@ -1268,7 +1265,7 @@ fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
   assert!(!t_miss.delete_exact(b"ax".as_slice()));
   assert!(!t_miss.delete_exact(b"ab/deep".as_slice()));
   let multi_same = t_miss.commit();
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &multi.edge_child(&b'a').unwrap(),
     &multi_same.edge_child(&b'a').unwrap()
   ));
@@ -1284,7 +1281,7 @@ fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
   assert_eq!(after_multi.len(), 3);
   assert_eq!(after_multi.count_values(), 3);
   assert!(after_multi.is_canonical());
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &multi.edge_child(&b'z').unwrap(),
     &after_multi.edge_child(&b'z').unwrap()
   ));
@@ -1295,7 +1292,7 @@ fn delete_exact_zero_clones_shared_internal_leaf_and_root() {
   let mut t_valueless = after_multi.txn();
   assert!(!t_valueless.delete_exact(b"a".as_slice()));
   let after_valueless = t_valueless.commit();
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &after_multi.edge_child(&b'a').unwrap(),
     &after_valueless.edge_child(&b'a').unwrap()
   ));
@@ -1409,7 +1406,7 @@ fn upsert_with_all_branches_single_clone_and_panic_safety() {
     None
   });
   let base_same = t_noop.commit();
-  assert!(NodeArc::ptr_eq(
+  assert!(Link::ptr_eq(
     &base.edge_child(&b'a').unwrap(),
     &base_same.edge_child(&b'a').unwrap()
   ));

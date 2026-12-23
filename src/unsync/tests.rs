@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::NodeRc;
+use crate::node::Link;
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
@@ -355,13 +355,13 @@ fn unchanged_subtree_is_shared() {
   let snap_b = snap.edge_child(&b'b').expect("b edge");
   let t_b = t.edge_child(&b'b').expect("b edge");
   assert!(
-    NodeRc::ptr_eq(&snap_b, &t_b),
+    Link::ptr_eq(&snap_b, &t_b),
     "the untouched b subtree must be shared"
   );
   // the mutated "a" subtree must have diverged
   let snap_a = snap.edge_child(&b'a').expect("a edge");
   let t_a = t.edge_child(&b'a').expect("a edge");
-  assert!(!NodeRc::ptr_eq(&snap_a, &t_a));
+  assert!(!Link::ptr_eq(&snap_a, &t_a));
 }
 
 #[test]
@@ -380,10 +380,7 @@ fn noop_remove_preserves_sharing() {
   for first in *b"ab" {
     let s = snap.edge_child(&first).expect("edge");
     let l = t.edge_child(&first).expect("edge");
-    assert!(
-      NodeRc::ptr_eq(&s, &l),
-      "no-op remove must not break sharing"
-    );
+    assert!(Link::ptr_eq(&s, &l), "no-op remove must not break sharing");
   }
 }
 
@@ -400,7 +397,7 @@ fn noop_drain_preserves_sharing() {
   for first in *b"ab" {
     let s = snap.edge_child(&first).expect("edge");
     let l = t.edge_child(&first).expect("edge");
-    assert!(NodeRc::ptr_eq(&s, &l), "no-op drain must not break sharing");
+    assert!(Link::ptr_eq(&s, &l), "no-op drain must not break sharing");
   }
 }
 
@@ -1177,7 +1174,7 @@ fn delete_prefix_noop_preserves_sharing() {
     let s = snap.edge_child(&first).expect("edge");
     let l = t.edge_child(&first).expect("edge");
     assert!(
-      NodeRc::ptr_eq(&s, &l),
+      Link::ptr_eq(&s, &l),
       "a no-op delete_prefix must not break sharing"
     );
   }
@@ -1957,7 +1954,7 @@ fn delete_exact_empty_missing_root_and_zero_clones_on_shared() {
   assert!(!t.delete_exact(b"".as_slice()));
   assert!(!t.delete_exact(b"z".as_slice()));
   assert!(!t.delete_exact(b"ax".as_slice()));
-  assert!(NodeRc::ptr_eq(
+  assert!(Link::ptr_eq(
     &snap.edge_child(&b'a').unwrap(),
     &t.edge_child(&b'a').unwrap()
   ));
@@ -1976,7 +1973,7 @@ fn delete_exact_empty_missing_root_and_zero_clones_on_shared() {
   // Deleting an already-valueless split node returns false and keeps sharing.
   let snap2 = t.clone();
   assert!(!t.delete_exact(b"a".as_slice()));
-  assert!(NodeRc::ptr_eq(
+  assert!(Link::ptr_eq(
     &snap2.edge_child(&b'a').unwrap(),
     &t.edge_child(&b'a').unwrap()
   ));

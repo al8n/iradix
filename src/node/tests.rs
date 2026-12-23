@@ -1,6 +1,4 @@
-use super::{
-  ArcKind, Edge, Label, Node, NodeArc, NodePtr, NodeRc, RcKind, Root, label::LABEL_INLINE,
-};
+use super::{ArcKind, Counter, Edge, Label, Link, Node, RcKind, Root, label::LABEL_INLINE};
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::Cell,
@@ -12,10 +10,19 @@ use std::{
   rc::Rc,
 };
 
+#[cfg(loom)]
+mod interleavings;
+mod teardown;
+
 #[derive(Default)]
 struct Stats {
   allocations: Cell<usize>,
+  /// From here on an allocation is an error of the test.
+  sealed: Cell<bool>,
   fail_clone_at: Cell<Option<usize>>,
+  deallocations: Cell<usize>,
+  /// The deallocation that unwinds, after it has freed its memory.
+  fail_deallocation_at: Cell<Option<usize>>,
   live: Cell<usize>,
   bytes: Cell<usize>,
   clones: Cell<usize>,
@@ -63,6 +70,7 @@ impl<const N: usize> StatefulAlloc<N> {
 // SAFETY: All clones delegate to System with the original pointer and layout.
 unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    assert!(!self.stats.sealed.get(), "allocation");
     let block = System.allocate(layout)?;
     self.stats.allocations.set(self.stats.allocations.get() + 1);
     self.stats.live.set(self.stats.live.get() + 1);
@@ -75,6 +83,15 @@ unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
     unsafe { System.deallocate(ptr, layout) };
     self.stats.live.set(self.stats.live.get() - 1);
     self.stats.bytes.set(self.stats.bytes.get() - layout.size());
+    self
+      .stats
+      .deallocations
+      .set(self.stats.deallocations.get() + 1);
+    assert_ne!(
+      self.stats.fail_deallocation_at.get(),
+      Some(self.stats.deallocations.get()),
+      "deallocation"
+    );
   }
 }
 
@@ -82,8 +99,8 @@ unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
 fn compact_ownership_and_labels() {
   let word = size_of::<usize>();
   const { assert!(size_of::<BigAlloc>() >= 64) };
-  assert_eq!(size_of::<NodeArc<u64, BigAlloc>>(), word);
-  assert_eq!(size_of::<NodeRc<u64, BigAlloc>>(), word);
+  assert_eq!(size_of::<Link<ArcKind, u8, u64, BigAlloc>>(), word);
+  assert_eq!(size_of::<Link<RcKind, u8, u64, BigAlloc>>(), word);
   // The inline bytes occupy four words on 32-bit targets.
   #[cfg(target_pointer_width = "64")]
   let label_bytes = 3 * word;
@@ -100,23 +117,30 @@ fn compact_ownership_and_labels() {
   );
 }
 
-fn check_owners<P: NodePtr>() {
+/// A link to a node that has only a value.
+fn owner<P: Counter, V, A: Allocator + Clone>(value: V, alloc: &A) -> Link<P, u8, V, A> {
+  Link::new_in(Node::leaf(value, alloc), alloc.clone())
+}
+
+fn check_owners<P: Counter>() {
   let alloc = BigAlloc::default();
-  let mut a = P::new_in(11u64, alloc.clone());
-  assert_eq!(P::strong_count::<u64, BigAlloc>(&a), 1);
-  *P::get_mut::<u64, BigAlloc>(&mut a).unwrap() = 12;
+  let mut a = owner::<P, _, _>(11u64, &alloc);
+  assert_eq!(a.strong_count(), 1);
+  assert!(a.is_ours());
+  a.get_mut().unwrap().value = Some(12);
   let before = alloc.stats.clones.get();
-  *P::make_mut_in::<u64, BigAlloc>(&mut a, &alloc) += 1;
+  a.make_mut_in(&alloc).value = Some(13);
   assert_eq!(alloc.stats.clones.get(), before);
   let mut b = a.clone();
-  assert_eq!(P::strong_count::<u64, BigAlloc>(&a), 2);
-  assert!(P::ptr_eq::<u64, BigAlloc>(&a, &b));
-  assert!(P::get_mut::<u64, BigAlloc>(&mut a).is_none());
-  *P::make_mut_in::<u64, BigAlloc>(&mut b, &alloc) += 1;
-  assert_eq!((*a, *b), (13, 14));
-  assert!(!P::ptr_eq::<u64, BigAlloc>(&a, &b));
-  assert_eq!(P::strong_count::<u64, BigAlloc>(&a), 1);
-  assert_eq!(P::strong_count::<u64, BigAlloc>(&b), 1);
+  assert_eq!(a.strong_count(), 2);
+  assert!(a.ptr_eq(&b));
+  assert!(!a.is_ours());
+  assert!(a.get_mut().is_none());
+  b.make_mut_in(&alloc).value = Some(14);
+  assert_eq!((a.value, b.value), (Some(13), Some(14)));
+  assert!(!a.ptr_eq(&b));
+  assert_eq!(a.strong_count(), 1);
+  assert_eq!(b.strong_count(), 1);
   assert_eq!(alloc.stats.live.get(), 2);
   drop((a, b));
   alloc.assert_empty();
@@ -127,24 +151,24 @@ fn check_owners<P: NodePtr>() {
       panic!("clone");
     }
   }
-  let mut original = P::new_in(PanicClone, alloc.clone());
-  P::make_mut_in::<PanicClone, BigAlloc>(&mut original, &alloc);
+  let mut original = owner::<P, _, _>(PanicClone, &alloc);
+  original.make_mut_in(&alloc);
   let snapshot = original.clone();
   assert!(
     catch_unwind(AssertUnwindSafe(|| {
-      P::make_mut_in::<PanicClone, BigAlloc>(&mut original, &alloc);
+      original.make_mut_in(&alloc);
     }))
     .is_err()
   );
-  assert!(P::ptr_eq::<PanicClone, BigAlloc>(&original, &snapshot));
-  assert_eq!(P::strong_count::<PanicClone, BigAlloc>(&original), 2);
+  assert!(original.ptr_eq(&snapshot));
+  assert_eq!(original.strong_count(), 2);
   drop(snapshot);
-  assert!(P::get_mut::<PanicClone, BigAlloc>(&mut original).is_some());
+  assert!(original.get_mut().is_some());
   drop(original);
   alloc.assert_empty();
 
   let drops = Cell::new(0);
-  let owner = P::new_in(Tracked::new(0, &drops, Some(0)), alloc.clone());
+  let owner = owner::<P, _, _>(Tracked::new(0, &drops, Some(0)), &alloc);
   drop(owner.clone());
   assert_eq!(drops.get(), 0);
   assert!(catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err());
@@ -167,14 +191,14 @@ fn large_allocator_unwind_releases_owner_and_heap_label() {
   type LargeAlloc = StatefulAlloc<512>;
   const { assert!(size_of::<LargeAlloc>() >= 4096) };
 
-  fn check<P: NodePtr>() {
+  fn check<P: Counter>() {
     let alloc = LargeAlloc::default();
     let drops = Cell::new(0);
     let label = Label::from_iter_in(
       (0..=LABEL_INLINE).map(|id| Tracked::new(id, &drops, Some(0))),
       alloc.clone(),
     );
-    let owner = P::new_in(label, alloc.clone());
+    let owner = owner::<P, _, _>(label, &alloc);
     assert_eq!(core::mem::size_of_val(&owner), size_of::<usize>());
     assert_eq!(alloc.stats.live.get(), 2);
     assert!(catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err());
@@ -193,7 +217,7 @@ fn inserting_into_shrunk_indexed_node_grows_firsts_and_stays_synced() {
   let mut node = TestNode::leaf(0, &alloc);
   let edge = |i| Edge::<RcKind, u8, u8, _> {
     label: Label::from_iter_in([i], alloc.clone()),
-    child: NodeRc::new_in(TestNode::leaf(i, &alloc), alloc.clone()),
+    child: Link::new_in(TestNode::leaf(i, &alloc), alloc.clone()),
   };
   for i in 0..9 {
     let update = node.firsts_with_inserted(i, i as u8);
@@ -235,7 +259,7 @@ fn last_allocator_clone_failure_preserves_root_identity_and_length() {
     assert!(work.is_canonical());
     match (&base.root, &work.root) {
       (None, None) => {}
-      (Some(a), Some(b)) => assert!(NodeRc::ptr_eq(a, b)),
+      (Some(a), Some(b)) => assert!(a.ptr_eq(b)),
       _ => panic!("root presence changed"),
     }
   }
