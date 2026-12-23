@@ -34,6 +34,17 @@ PLATFORM_ORDER = (
     "windows-x86_64",
     "windows-aarch64",
 )
+PERSISTENT_CRATES = ("iradix", "im", "imbl", "rpds")
+CRATE_ORDER = (
+    "iradix",
+    "im",
+    "imbl",
+    "rpds",
+    "radix_trie",
+    "patricia_tree",
+    "qp_trie",
+    "btreemap",
+)
 REQUIRED_MACHINE_FIELDS = ("label", "os", "arch", "cpu", "rustc", "head")
 DASH = "—"
 
@@ -52,6 +63,111 @@ def order_key(label: str) -> tuple[int, str]:
         return (PLATFORM_ORDER.index(label), label)
     except ValueError:
         return (len(PLATFORM_ORDER), label)
+
+
+def crate_order_key(name: str) -> tuple[int, str]:
+    try:
+        return (CRATE_ORDER.index(name), name)
+    except ValueError:
+        return (len(CRATE_ORDER), name)
+
+
+def parse_comparison_id(bench_id: str) -> tuple[str, str] | None:
+    """Split `<group>/<crate>/<variant>` into `(<group>/<variant>, <crate>)`."""
+    parts = bench_id.split("/", 2)
+    if len(parts) != 3 or not all(parts):
+        return None
+    group, crate, variant = parts
+    return f"{group}/{variant}", crate
+
+
+def build_comparison_table(
+    rows: list[dict[str, Any]],
+    allowed_crates: tuple[str, ...] | None = None,
+) -> dict[str, Any] | None:
+    """Build per-row fastest and `iradix / fastest_other` comparison data."""
+    allowed = set(allowed_crates) if allowed_crates is not None else None
+    grouped: dict[str, dict[str, float]] = {}
+    seen_crates: set[str] = set()
+    for row in rows:
+        parsed = parse_comparison_id(row["id"])
+        if parsed is None:
+            continue
+        row_key, crate = parsed
+        if allowed is not None and crate not in allowed:
+            continue
+        grouped.setdefault(row_key, {})[crate] = float(row["head_ns"])
+        seen_crates.add(crate)
+
+    if not grouped:
+        return None
+
+    if allowed_crates is not None:
+        columns = list(allowed_crates)
+    else:
+        columns = sorted(seen_crates, key=crate_order_key)
+
+    table_rows: list[dict[str, Any]] = []
+    for row_key in sorted(grouped):
+        entries = grouped[row_key]
+        fastest_crate, fastest_ns = min(entries.items(), key=lambda kv: (kv[1], kv[0]))
+        iradix_ns = entries.get("iradix")
+        others = {c: ns for c, ns in entries.items() if c != "iradix"}
+        other_crate: str | None = None
+        other_ns: float | None = None
+        ratio: float | None = None
+        if iradix_ns is not None and others:
+            other_crate, other_ns = min(others.items(), key=lambda kv: (kv[1], kv[0]))
+            ratio = iradix_ns / other_ns
+        table_rows.append(
+            {
+                "row": row_key,
+                "times_ns": entries,
+                "fastest": fastest_crate,
+                "fastest_ns": fastest_ns,
+                "fastest_other": other_crate,
+                "fastest_other_ns": other_ns,
+                "iradix_vs_fastest_other": ratio,
+            }
+        )
+
+    return {"columns": columns, "rows": table_rows}
+
+
+def render_comparison_table(title: str, table: dict[str, Any]) -> list[str]:
+    """Render one comparison table marking the fastest crate and iradix ratio."""
+    columns: list[str] = table["columns"]
+    header = ["row", *(ab_compare.md_escape(c) for c in columns), "fastest", "iradix / fastest other"]
+    align = ["---", *("---:" for _ in columns), "---", "---:"]
+    out = [
+        f"#### {title}",
+        "",
+        "| " + " | ".join(header) + " |",
+        "|" + "|".join(align) + "|",
+    ]
+    for row in table["rows"]:
+        cells = [f"`{ab_compare.md_escape(row['row'])}`"]
+        times: dict[str, float] = row["times_ns"]
+        fastest = row["fastest"]
+        for crate in columns:
+            if crate not in times:
+                cells.append(DASH)
+                continue
+            val = ab_compare.duration(times[crate])
+            cells.append(f"**{val}**" if crate == fastest else val)
+        cells.append(f"`{ab_compare.md_escape(fastest)}`")
+        ratio = row["iradix_vs_fastest_other"]
+        other = row["fastest_other"]
+        if ratio is None or other is None:
+            cells.append(DASH)
+        else:
+            other_md = ab_compare.md_escape(other)
+            if ratio < 1.0:
+                cells.append(f"**{ratio:.2f}** ({other_md})")
+            else:
+                cells.append(f"{ratio:.2f} ({other_md})")
+        out.append("| " + " | ".join(cells) + " |")
+    return out
 
 
 def read_machine(path: str) -> dict[str, str]:
@@ -223,14 +339,41 @@ def summarize_matrix(
                 cells.append(f"{head_str} ({r['ratio'] - 1.0:+.1%})")
         lines.append("| " + " | ".join(cells) + " |")
 
-    # Per-platform detailed sections.
+    # Per-platform comparison tables (persistent only, then all) and detailed sections.
     csv_rows: list[list[Any]] = []
     json_platforms: dict[str, Any] = {}
     for lbl in present_labels:
         m, ev = discovered[lbl]
+        persistent_table = build_comparison_table(ev["rows"], PERSISTENT_CRATES)
+        all_table = build_comparison_table(ev["rows"], None)
+        lbl_md = ab_compare.md_escape(lbl)
+        cpu_md = ab_compare.md_escape(m["cpu"])
+        if persistent_table is not None:
+            lines += [
+                "",
+                *render_comparison_table(
+                    f"Persistent structures (`{lbl_md}`, {cpu_md})",
+                    persistent_table,
+                ),
+            ]
+        if all_table is not None:
+            lines += [
+                "",
+                *render_comparison_table(
+                    f"All structures (`{lbl_md}`, {cpu_md})",
+                    all_table,
+                ),
+            ]
         lines += ["", ab_compare.render_markdown(ev, heading_level="###").rstrip()]
         csv_rows.extend(ab_compare.iter_csv_rows(ev))
-        json_platforms[lbl] = {"machine": m, "evaluation": ev}
+        json_platforms[lbl] = {
+            "machine": m,
+            "evaluation": ev,
+            "comparison_tables": {
+                "persistent": persistent_table,
+                "all": all_table,
+            },
+        }
 
     payload: dict[str, Any] = {
         "head_rev": head_shas[0],
@@ -389,6 +532,79 @@ def selftest() -> int:
         make_leg(root_bad, "ubuntu-x86_64", "Linux", "x86_64", "EPYC", "h" * 12, "b" * 12, broken=True)
         code, out = run_cli(["--artifacts-dir", root_bad])
         expect("corrupt estimates.json fails", code == 1 and "cannot read" in out, out)
+
+        # 6. Per-CPU persistent and all-structures comparison tables.
+        root_cmp = tempfile.mkdtemp(prefix="summarize-matrix-cmp-")
+        roots.append(root_cmp)
+        leg_dir = os.path.join(root_cmp, "matrix-bench-ubuntu-x86_64")
+        os.makedirs(leg_dir, exist_ok=True)
+        with open(os.path.join(leg_dir, "machine.txt"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "label=ubuntu-x86_64\nos=Linux\narch=x86_64\ncpu=EPYC 7763\n"
+                "rustc=rustc 1.100.1\nhead=" + "h" * 12 + "\nbase=" + "h" * 12 + "\n"
+            )
+        with open(os.path.join(leg_dir, "ab-meta.json"), "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "mode": "ab",
+                    "control": False,
+                    "rounds": 2,
+                    "base_rev": "h" * 12,
+                    "head_rev": "h" * 12,
+                },
+                handle,
+            )
+        crit_cmp = os.path.join(leg_dir, "criterion")
+        sample_rows = [
+            ("get_hit/iradix/paths/1000", 50.0),
+            ("get_hit/im/paths/1000", 120.0),
+            ("get_hit/imbl/paths/1000", 100.0),
+            ("get_hit/rpds/paths/1000", 150.0),
+            ("get_hit/qp_trie/paths/1000", 20.0),
+            ("get_hit/btreemap/paths/1000", 60.0),
+            ("get_hit_str/iradix/paths/1000", 80.0),
+        ]
+        for full_id, ns in sample_rows:
+            for r in (1, 2):
+                write_est(crit_cmp, full_id, f"base_r{r}", ns)
+                write_est(crit_cmp, full_id, f"head_r{r}", ns)
+        cmp_json = os.path.join(root_cmp, "cmp.json")
+        code, out = run_cli(["--artifacts-dir", root_cmp, "--json-out", cmp_json])
+        expect("comparison tables run exits 0", code == 0, out)
+        expect(
+            "persistent table header and ratio rendered",
+            "#### Persistent structures (`ubuntu-x86_64`, EPYC 7763)" in out
+            and "| `get_hit/paths/1000` | **50 ns** | 120 ns | 100 ns | 150 ns | `iradix` | **0.50** (imbl) |" in out,
+            out,
+        )
+        expect(
+            "all-structures table header and ratio rendered",
+            "#### All structures (`ubuntu-x86_64`, EPYC 7763)" in out
+            and "| `get_hit/paths/1000` | 50 ns | 120 ns | 100 ns | 150 ns | **20 ns** | 60 ns | `qp_trie` | 2.50 (qp_trie) |" in out,
+            out,
+        )
+        expect(
+            "single-crate row renders dash for ratio",
+            "| `get_hit_str/paths/1000` | **80 ns** | — | — | — | `iradix` | — |" in out,
+            out,
+        )
+        if os.path.isfile(cmp_json):
+            with open(cmp_json, encoding="utf-8") as handle:
+                cmp_payload = json.load(handle)
+            tables = cmp_payload["platforms"]["ubuntu-x86_64"]["comparison_tables"]
+            p_row = tables["persistent"]["rows"][0]
+            a_row = tables["all"]["rows"][0]
+            expect(
+                "JSON comparison_tables match persistent and all winners",
+                tables["persistent"]["columns"] == ["iradix", "im", "imbl", "rpds"]
+                and p_row["fastest"] == "iradix"
+                and p_row["fastest_other"] == "imbl"
+                and abs(p_row["iradix_vs_fastest_other"] - 0.5) < 1e-9
+                and a_row["fastest"] == "qp_trie"
+                and a_row["fastest_other"] == "qp_trie"
+                and abs(a_row["iradix_vs_fastest_other"] - 2.5) < 1e-9,
+                json.dumps(tables),
+            )
     finally:
         for r in roots:
             shutil.rmtree(r, ignore_errors=True)

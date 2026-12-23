@@ -39,6 +39,8 @@ radix_trie = "0.3"
 patricia_tree = "0.10"
 qp-trie = "0.8"
 im = "15"
+imbl = "7.1"
+rpds = "1.2"
 
 [package.metadata.docs.rs]
 all-features = true

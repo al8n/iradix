@@ -415,13 +415,17 @@ run_criterion_exe() {
   local bench_name="$1" exe="$2" baseline="$3"
   local bench_home="$criterion_home/$bench_name"
   mkdir -p "$bench_home"
+  local criterion_home_env="$bench_home"
+  if is_windows_host && command -v cygpath >/dev/null 2>&1; then
+    criterion_home_env="$(cygpath -w "$bench_home")"
+  fi
   local args=(--bench)
   if [ -n "$filter" ]; then
     args+=("$filter")
   fi
   # shellcheck disable=SC2206
   args+=($criterion_args_str --save-baseline "$baseline")
-  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' CRITERION_HOME="$bench_home" "$exe" "${args[@]}"
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' CRITERION_HOME="$criterion_home_env" "$exe" "${args[@]}"
 }
 
 echo "ab_bench: mode=${mode} self=${self_mode} control=${control} disasm=${disasm} rounds=${rounds}"

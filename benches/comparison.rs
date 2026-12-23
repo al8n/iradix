@@ -12,18 +12,22 @@
 //! - `radix_trie`     — classic Rust radix trie (`Trie<Vec<u8>, u64>`).
 //! - `patricia_tree`  — `PatriciaMap<u64>`.
 //! - `qp_trie`        — QP-trie (`Trie<Vec<u8>, u64>`).
-//! - `im`             — persistent `OrdMap<Vec<u8>, u64>` (for the snapshot group).
+//! - `im`             — persistent `OrdMap<Vec<u8>, u64>`.
+//! - `imbl`           — persistent `OrdMap<Vec<u8>, u64>` (B+ tree).
+//! - `rpds`           — persistent `RedBlackTreeMap<Vec<u8>, u64>`.
 //! - `BTreeMap`       — `std` baseline (`BTreeMap<Vec<u8>, u64>`).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use criterion::{BenchmarkId, Criterion};
 use std::hint::black_box;
 
 use im::OrdMap;
+use imbl::OrdMap as ImblOrdMap;
 use patricia_tree::PatriciaMap;
 use qp_trie::Trie as QpTrie;
 use radix_trie::{Trie as RadixTrie, TrieCommon};
+use rpds::RedBlackTreeMap;
 
 use iradix::unsync::Radix;
 
@@ -79,6 +83,13 @@ fn random_keys(n: usize) -> Vec<Vec<u8>> {
 fn path_keys(n: usize) -> Vec<Vec<u8>> {
   (0..n)
     .map(|i| format!("/usr/local/share/app/module_{}/file_{}.rs", i / 100, i).into_bytes())
+    .collect()
+}
+
+/// Same `paths` key set as UTF-8 strings, for the `str`-keyed `iradix` baseline.
+fn path_str_keys(n: usize) -> Vec<String> {
+  (0..n)
+    .map(|i| format!("/usr/local/share/app/module_{}/file_{}.rs", i / 100, i))
     .collect()
 }
 
@@ -149,6 +160,14 @@ fn build_iradix(keys: &[Vec<u8>]) -> Radix<u8, u64> {
   map
 }
 
+fn build_iradix_str(keys: &[String]) -> Radix<char, u64> {
+  let mut map = Radix::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.as_str(), i as u64);
+  }
+  map
+}
+
 fn build_radix_trie(keys: &[Vec<u8>]) -> RadixTrie<Vec<u8>, u64> {
   let mut map = RadixTrie::new();
   for (i, k) in keys.iter().enumerate() {
@@ -181,10 +200,74 @@ fn build_im(keys: &[Vec<u8>]) -> OrdMap<Vec<u8>, u64> {
   map
 }
 
+fn build_imbl(keys: &[Vec<u8>]) -> ImblOrdMap<Vec<u8>, u64> {
+  let mut map = ImblOrdMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), i as u64);
+  }
+  map
+}
+
+fn build_rpds(keys: &[Vec<u8>]) -> RedBlackTreeMap<Vec<u8>, u64> {
+  let mut map = RedBlackTreeMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert_mut(k.clone(), i as u64);
+  }
+  map
+}
+
 fn build_btree(keys: &[Vec<u8>]) -> BTreeMap<Vec<u8>, u64> {
   let mut map = BTreeMap::new();
   for (i, k) in keys.iter().enumerate() {
     map.insert(k.clone(), i as u64);
+  }
+  map
+}
+
+fn build_iradix_arc(keys: &[Vec<u8>]) -> Radix<u8, Arc<u64>> {
+  let mut map = Radix::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.as_slice(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_qp_arc(keys: &[Vec<u8>]) -> QpTrie<Vec<u8>, Arc<u64>> {
+  let mut map = QpTrie::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_im_arc(keys: &[Vec<u8>]) -> OrdMap<Vec<u8>, Arc<u64>> {
+  let mut map = OrdMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_imbl_arc(keys: &[Vec<u8>]) -> ImblOrdMap<Vec<u8>, Arc<u64>> {
+  let mut map = ImblOrdMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_rpds_arc(keys: &[Vec<u8>]) -> RedBlackTreeMap<Vec<u8>, Arc<u64>> {
+  let mut map = RedBlackTreeMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert_mut(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_btree_arc(keys: &[Vec<u8>]) -> BTreeMap<Vec<u8>, Arc<u64>> {
+  let mut map = BTreeMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
   }
   map
 }
@@ -215,6 +298,12 @@ fn bench_insert(c: &mut Criterion) {
       });
       group.bench_with_input(id("im"), &keys, |b, keys| {
         b.iter(|| black_box(build_im(black_box(keys))));
+      });
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| black_box(build_imbl(black_box(keys))));
+      });
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| black_box(build_rpds(black_box(keys))));
       });
       group.bench_with_input(id("btreemap"), &keys, |b, keys| {
         b.iter(|| black_box(build_btree(black_box(keys))));
@@ -282,6 +371,28 @@ fn bench_get_hit(c: &mut Criterion) {
           let mut sum = 0u64;
           for k in keys {
             sum = sum.wrapping_add(*black_box(im.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(*black_box(imbl.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(*black_box(rpds.get(k.as_slice())).unwrap());
           }
           black_box(sum)
         });
@@ -376,6 +487,32 @@ fn bench_get_miss(c: &mut Criterion) {
         });
       });
 
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &misses, |b, misses| {
+        b.iter(|| {
+          let mut hits = 0usize;
+          for k in misses {
+            if black_box(imbl.get(k.as_slice())).is_some() {
+              hits += 1;
+            }
+          }
+          black_box(hits)
+        });
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &misses, |b, misses| {
+        b.iter(|| {
+          let mut hits = 0usize;
+          for k in misses {
+            if black_box(rpds.get(k.as_slice())).is_some() {
+              hits += 1;
+            }
+          }
+          black_box(hits)
+        });
+      });
+
       let btree = build_btree(&keys);
       group.bench_with_input(id("btreemap"), &misses, |b, misses| {
         b.iter(|| {
@@ -426,6 +563,16 @@ fn bench_iter(c: &mut Criterion) {
         b.iter(|| black_box(im.values().sum::<u64>()));
       });
 
+      let imbl = build_imbl(&keys);
+      group.bench_function(id("imbl"), |b| {
+        b.iter(|| black_box(imbl.values().sum::<u64>()));
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_function(id("rpds"), |b| {
+        b.iter(|| black_box(rpds.values().sum::<u64>()));
+      });
+
       let btree = build_btree(&keys);
       group.bench_function(id("btreemap"), |b| {
         b.iter(|| black_box(btree.values().sum::<u64>()));
@@ -435,9 +582,12 @@ fn bench_iter(c: &mut Criterion) {
   group.finish();
 }
 
-/// `remove` — remove all N keys from a pre-built map. Each iteration gets a fresh
-/// clone of the populated map via `iter_batched`, so the timed work is the
-/// removals, not the rebuild.
+/// `remove` — remove all N keys from a pre-built map. For the persistent maps
+/// (`iradix`, `im`, `imbl`, `rpds`), each iteration clones a living populated
+/// map in O(1), so this measures removal under a living snapshot (copy-on-write
+/// on every mutation). The ephemeral maps (`radix_trie`, `patricia_tree`,
+/// `qp_trie`, `btreemap`) build a fresh unshared map in setup. See
+/// `remove_owned` for the unshared removal comparison across every crate.
 fn bench_remove(c: &mut Criterion) {
   use criterion::BatchSize;
 
@@ -517,6 +667,156 @@ fn bench_remove(c: &mut Criterion) {
         );
       });
 
+      // imbl OrdMap clone is also O(1) structural sharing.
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter_batched(
+          || imbl.clone(),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      // rpds RedBlackTreeMap clone is also O(1) structural sharing.
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter_batched(
+          || rpds.clone(),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove_mut(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("btreemap"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_btree(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+    }
+  }
+  group.finish();
+}
+
+/// `remove_owned` — remove all N keys from a uniquely owned map. Every crate
+/// builds a fresh map in `iter_batched`'s setup closure rather than cloning a
+/// living snapshot, so the persistent maps are not forced to copy-on-write.
+fn bench_remove_owned(c: &mut Criterion) {
+  use criterion::BatchSize;
+
+  let mut group = c.benchmark_group("remove_owned");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      group.bench_with_input(id("iradix"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_iradix(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("radix_trie"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_radix_trie(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("patricia_tree"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_patricia(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("qp_trie"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_qp(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("im"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_im(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_imbl(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter_batched(
+          || build_rpds(keys),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove_mut(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
       group.bench_with_input(id("btreemap"), &keys, |b, keys| {
         b.iter_batched(
           || build_btree(keys),
@@ -537,12 +837,13 @@ fn bench_remove(c: &mut Criterion) {
 /// `snapshot_insert` — the persistent-structural-sharing angle. Clone the
 /// populated map, then insert one new key, measuring clone + insert together.
 ///
-/// Only the crates with a meaningful clone are included: `iradix` (O(1) clone,
-/// then copy-on-write on the single insert), `im::OrdMap` (also O(1) persistent
-/// clone), and `BTreeMap` (a full deep clone — the cost a non-persistent map
-/// pays to take a snapshot). The non-persistent radix crates (`radix_trie`,
-/// `patricia_tree`, `qp_trie`) would likewise deep-clone the whole trie here, so
-/// they are omitted; `BTreeMap` stands in for the deep-clone baseline.
+/// Only the crates with a meaningful clone are included: `iradix`, `im::OrdMap`,
+/// `imbl::OrdMap`, and `rpds::RedBlackTreeMap` (O(1) persistent clones followed
+/// by copy-on-write on the single insert), plus `BTreeMap` (a full deep clone —
+/// the cost a non-persistent map pays to take a snapshot). The non-persistent
+/// radix crates (`radix_trie`, `patricia_tree`, `qp_trie`) would likewise
+/// deep-clone the whole trie here, so they are omitted; `BTreeMap` stands in for
+/// the deep-clone baseline.
 fn bench_snapshot_insert(c: &mut Criterion) {
   let mut group = c.benchmark_group("snapshot_insert");
   for dataset in ["random", "paths"] {
@@ -571,6 +872,24 @@ fn bench_snapshot_insert(c: &mut Criterion) {
         });
       });
 
+      let imbl = build_imbl(&keys);
+      group.bench_function(id("imbl"), |b| {
+        b.iter(|| {
+          let mut snap = black_box(&imbl).clone();
+          snap.insert(black_box(new_key.clone()), black_box(42u64));
+          black_box(snap)
+        });
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_function(id("rpds"), |b| {
+        b.iter(|| {
+          let mut snap = black_box(&rpds).clone();
+          snap.insert_mut(black_box(new_key.clone()), black_box(42u64));
+          black_box(snap)
+        });
+      });
+
       let btree = build_btree(&keys);
       group.bench_function(id("btreemap"), |b| {
         b.iter(|| {
@@ -584,13 +903,163 @@ fn bench_snapshot_insert(c: &mut Criterion) {
   group.finish();
 }
 
+/// `get_hit_arc` — look up all N present keys with `Arc<u64>` values, reading
+/// each value through the `Arc`.
+fn bench_get_hit_arc(c: &mut Criterion) {
+  let mut group = c.benchmark_group("get_hit_arc");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      let iradix = build_iradix_arc(&keys);
+      group.bench_with_input(id("iradix"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(iradix.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let qp = build_qp_arc(&keys);
+      group.bench_with_input(id("qp_trie"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(qp.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let im = build_im_arc(&keys);
+      group.bench_with_input(id("im"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(im.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let imbl = build_imbl_arc(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(imbl.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let rpds = build_rpds_arc(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(rpds.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let btree = build_btree_arc(&keys);
+      group.bench_with_input(id("btreemap"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(btree.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+    }
+  }
+  group.finish();
+}
+
+/// `iter_arc` — full ordered traversal with `Arc<u64>` values, summing through
+/// each `Arc`.
+fn bench_iter_arc(c: &mut Criterion) {
+  let mut group = c.benchmark_group("iter_arc");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      let iradix = build_iradix_arc(&keys);
+      group.bench_function(id("iradix"), |b| {
+        b.iter(|| black_box(iradix.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let qp = build_qp_arc(&keys);
+      group.bench_function(id("qp_trie"), |b| {
+        b.iter(|| black_box(qp.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let im = build_im_arc(&keys);
+      group.bench_function(id("im"), |b| {
+        b.iter(|| black_box(im.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let imbl = build_imbl_arc(&keys);
+      group.bench_function(id("imbl"), |b| {
+        b.iter(|| black_box(imbl.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let rpds = build_rpds_arc(&keys);
+      group.bench_function(id("rpds"), |b| {
+        b.iter(|| black_box(rpds.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let btree = build_btree_arc(&keys);
+      group.bench_function(id("btreemap"), |b| {
+        b.iter(|| black_box(btree.values().map(|v| **v).sum::<u64>()));
+      });
+    }
+  }
+  group.finish();
+}
+
+/// `get_hit_str` — look up all N present `&str` keys from the `paths` set in
+/// `iradix` (`Radix<char, u64>`).
+fn bench_get_hit_str(c: &mut Criterion) {
+  let mut group = c.benchmark_group("get_hit_str");
+  for &size in &SIZES {
+    let keys = path_str_keys(size);
+    let iradix = build_iradix_str(&keys);
+    group.bench_with_input(
+      BenchmarkId::new("iradix", format!("paths/{size}")),
+      &keys,
+      |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(*black_box(iradix.get(k.as_str())).unwrap());
+          }
+          black_box(sum)
+        });
+      },
+    );
+  }
+  group.finish();
+}
+
 criterion::criterion_group!(
   benches,
   bench_insert,
   bench_get_hit,
+  bench_get_hit_arc,
+  bench_get_hit_str,
   bench_get_miss,
   bench_iter,
+  bench_iter_arc,
   bench_remove,
+  bench_remove_owned,
   bench_snapshot_insert,
 );
 
