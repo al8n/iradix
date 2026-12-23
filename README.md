@@ -54,15 +54,14 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   Mutations and reads that rebuild keys also require `C: Clone`. Each query accepts
   a key implementing `RadixKey<Owned = C>`. A `str` key and a `Vec<char>` key over
   the same characters address the same path.
-- **Persistent + structurally shared.** A shared internal `node` core mutates in
-  place at refcount 1 and copies only when a node is shared, so old snapshots are
-  never disturbed. The reference-counting pointer is an internal detail.
+- **Persistent + structurally shared.** A clone is an `O(1)` snapshot. An edit takes
+  `&mut self`, changes in place what is shared with nobody, and copies what a snapshot
+  shares, so old snapshots are never disturbed.
 - **Two ownership models.** [`unsync::Radix`] uses non-atomic reference counts
-  (`!Send + !Sync`) and supports direct mutation through `&mut self`.
-  [`sync::Radix`] uses atomic reference counts. Its immutable snapshots and
-  transactions are `Send + Sync` when the component, value and allocator are all
-  `Send + Sync`. Open a transaction with `txn()`, edit it and call `commit()`
-  to obtain the next snapshot.
+  (`!Send + !Sync`). [`sync::Radix`] has the same functions with atomic counts, and is
+  `Send + Sync` when the component, value and allocator all are. It also has
+  transactions: `txn()` opens the next version of a trie that others may hold, and
+  `commit()` finishes it.
 - **Path-compressed, ordered.** A node is one block of memory with its edges in it, in
   the order of their first components. A byte is found at once, in a short list or in a
   table, and another component by binary search. No hashing. A number, a `bool`, a `char`
@@ -82,7 +81,7 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   `FusedIterator`, `Clone`, and `Debug`, with `DoubleEndedIterator`,
   `ExactSizeIterator`, and `as_slice()` where applicable.
 - **Bring-your-own concurrency.** `iradix` ships no built-in concurrent holder.
-  [`sync::Radix`] is an immutable, `O(1)`-clone tree, so you publish new versions
+  A clone of a [`sync::Radix`] is an `O(1)` snapshot, so you publish new versions
   yourself — the lock-free pattern wraps it in `arc_swap::ArcSwap<sync::Radix<…>>`:
   readers `load()` a wait-free snapshot, and a writer opens a `txn()`, `commit()`s
   the next tree, and publishes it with a compare-and-swap retry loop (so a write is

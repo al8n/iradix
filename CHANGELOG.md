@@ -12,9 +12,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `try_remove_descendants`, `try_delete_prefix`, `try_drain_descendants` and
   `try_drain_prefix`, on `unsync::Radix` and on `sync::Txn`. They return an
   `AllocError` when the allocator has no room, and the trie is as it was then.
+- `sync::Radix` can be edited in place: it has all functions of `unsync::Radix`. A
+  transaction is still the way to the next version of a trie that others hold.
+- `sync::Txn` has all functions of a `Radix`, through `Deref`. It is `Clone`, and
+  `From<sync::Radix>` takes a trie over without a clone.
+- `FromIterator<(Vec<C>, V)>` for `unsync::Radix`.
 
 ### Changed
 
+- **BREAKING:** `sync::Txn::allocator`, `len` and `is_empty` are no longer `const`: they
+  are those of the `Radix` in it.
 - An edit copies each node that a snapshot shares once, with the change already in the
   copy. A removal under a snapshot allocates between a third and an eighth of what it
   did, and an insertion moves the halves of a label that it splits.
