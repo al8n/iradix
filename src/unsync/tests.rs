@@ -347,8 +347,10 @@ fn unchanged_subtree_is_shared() {
   // Insert two disjoint subtrees, snapshot, then mutate only one. The untouched
   // subtree must remain physically shared (same child pointer) with the snapshot.
   let mut t: Trie = Radix::new();
+  t.insert(&bytes(b"a/w"), 0);
   t.insert(&bytes(b"a/x"), 1);
   t.insert(&bytes(b"b/y"), 2);
+  t.insert(&bytes(b"b/z"), 2);
   let snap = t.clone();
   t.insert(&bytes(b"a/z"), 3); // touches only the "a" subtree
 
@@ -368,9 +370,10 @@ fn unchanged_subtree_is_shared() {
 fn noop_remove_preserves_sharing() {
   // A remove of an absent key must not disturb structural sharing (no needless
   // copy-on-write of the path).
-  let mut t: Trie = Radix::new();
-  t.insert(&bytes(b"a/x"), 1);
-  t.insert(&bytes(b"b/y"), 2);
+  // Values that have a node, which can be shared.
+  let mut t: Radix<u8, Box<u32>> = Radix::new();
+  t.insert(&bytes(b"a/x"), Box::new(1));
+  t.insert(&bytes(b"b/y"), Box::new(2));
   let snap = t.clone();
 
   assert_eq!(t.remove(b"a/zzz".as_slice()), None); // absent
@@ -386,9 +389,10 @@ fn noop_remove_preserves_sharing() {
 
 #[test]
 fn noop_drain_preserves_sharing() {
-  let mut t: Trie = Radix::new();
-  t.insert(&bytes(b"a/x"), 1);
-  t.insert(&bytes(b"b/y"), 2);
+  // Values that have a node, which can be shared.
+  let mut t: Radix<u8, Box<u32>> = Radix::new();
+  t.insert(&bytes(b"a/x"), Box::new(1));
+  t.insert(&bytes(b"b/y"), Box::new(2));
   let snap = t.clone();
 
   assert_eq!(t.remove_descendants(b"a/x".as_slice()), 0); // leaf: no descendants
@@ -1248,9 +1252,10 @@ fn delete_prefix_mid_edge_absent_and_empty() {
 
 #[test]
 fn delete_prefix_noop_preserves_sharing() {
-  let mut t: Trie = Radix::new();
-  t.insert(&bytes(b"a/x"), 1);
-  t.insert(&bytes(b"b/y"), 2);
+  // Values that have a node, which can be shared.
+  let mut t: Radix<u8, Box<u32>> = Radix::new();
+  t.insert(&bytes(b"a/x"), Box::new(1));
+  t.insert(&bytes(b"b/y"), Box::new(2));
   let snap = t.clone();
   assert_eq!(t.delete_prefix(b"zzz".as_slice()), 0); // absent
   for first in *b"ab" {
@@ -2137,7 +2142,22 @@ fn upsert_with_panic_safety_and_branches_on_unsync() {
   assert_eq!(t.len(), 6);
   assert!(t.is_canonical());
 
-  // Unique callback panic removes the moved value cleanly, keeping canonical shape and len.
+  // The callback has had a copy of the number, so its panic changes nothing.
+  let before = t.clone();
+  let r = catch_unwind(AssertUnwindSafe(|| {
+    t.upsert_with(b"alp".as_slice(), |_| panic!("boom"));
+  }));
+  assert!(r.is_err());
+  assert!(t.iter().eq(before.iter()));
+  assert_eq!(t.len(), before.len());
+  assert!(t.is_canonical());
+
+  // Of another type it has had the value itself. Its panic removes the entry cleanly,
+  // keeping canonical shape and len.
+  let mut t: Radix<u8, String> = Radix::new();
+  for (key, value) in &before {
+    t.insert(&key, std::format!("{value}"));
+  }
   let r = catch_unwind(AssertUnwindSafe(|| {
     t.upsert_with(b"alp".as_slice(), |_| panic!("boom"));
   }));
@@ -2153,7 +2173,7 @@ fn upsert_with_panic_safety_and_branches_on_unsync() {
   assert_eq!(t.len(), 4);
   assert_eq!(t.count_values(), 4);
   assert!(t.is_canonical());
-  assert_eq!(t.minimum(), Some((bytes(b"alpine"), &2)));
+  assert_eq!(t.minimum(), Some((bytes(b"alpine"), &String::from("2"))));
 }
 
 #[test]

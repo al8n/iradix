@@ -322,7 +322,7 @@ fn clone_is_snapshot_isolated() {
 
 #[test]
 fn unchanged_subtree_is_shared() {
-  let snap = build([(b"a/x", 1), (b"b/y", 2)]);
+  let snap = build([(b"a/w", 0), (b"a/x", 1), (b"b/y", 2), (b"b/z", 2)]);
   let (live, _) = one_insert(&snap, b"a/z", 3); // touches only "a"
 
   let snap_b = snap.edge_child(&b'b').expect("b edge");
@@ -338,7 +338,7 @@ fn unchanged_subtree_is_shared() {
 
 #[test]
 fn txn_unchanged_subtree_is_shared_after_commit() {
-  let snap = build([(b"a/x", 1), (b"b/y", 2)]);
+  let snap = build([(b"a/x", 1), (b"b/y", 2), (b"b/z", 2)]);
   let mut txn = snap.txn();
   txn.insert(&bytes(b"a/z"), 3); // touches only "a"
   let live = txn.commit();
@@ -1480,11 +1480,12 @@ fn upsert_with_all_branches_single_clone_and_panic_safety() {
   assert_eq!(clones.load(AtomicOrdering::Relaxed), 1);
 
   // Panic in callback `f(Some(old))` on unique leaf must keep trie canonical, `len`
-  // accurate, and `minimum()` functional (no dangling valueless leaf).
-  let mut t_panic: Txn<u8, u32> = Radix::new().txn();
-  t_panic.insert(b"a/x".as_slice(), 1);
-  t_panic.insert(b"a/y".as_slice(), 2);
-  t_panic.insert(b"b".as_slice(), 3);
+  // accurate, and `minimum()` functional (no dangling valueless leaf). The callback has
+  // had the value itself, so the entry is gone.
+  let mut t_panic: Txn<u8, String> = Radix::new().txn();
+  t_panic.insert(b"a/x".as_slice(), String::from("1"));
+  t_panic.insert(b"a/y".as_slice(), String::from("2"));
+  t_panic.insert(b"b".as_slice(), String::from("3"));
   let res = catch_unwind(AssertUnwindSafe(|| {
     t_panic.upsert_with(b"a/x".as_slice(), |_| panic!("callback failed"));
   }));
@@ -1493,7 +1494,22 @@ fn upsert_with_all_branches_single_clone_and_panic_safety() {
   assert_eq!(t_panic.count_values(), 2);
   assert!(t_panic.is_canonical());
   let after_panic = t_panic.commit();
-  assert_eq!(after_panic.minimum(), Some((bytes(b"a/y"), &2)));
+  assert_eq!(
+    after_panic.minimum(),
+    Some((bytes(b"a/y"), &String::from("2")))
+  );
+
+  // Of a number it has had a copy, so nothing has changed.
+  let mut t_panic: Txn<u8, u32> = Radix::new().txn();
+  t_panic.insert(b"a/x".as_slice(), 1);
+  t_panic.insert(b"a/y".as_slice(), 2);
+  let res = catch_unwind(AssertUnwindSafe(|| {
+    t_panic.upsert_with(b"a/x".as_slice(), |_| panic!("callback failed"));
+  }));
+  assert!(res.is_err());
+  assert!(t_panic.is_canonical());
+  assert_eq!((t_panic.len(), t_panic.count_values()), (2, 2));
+  assert_eq!(t_panic.get(b"a/x".as_slice()), Some(&1));
 
   // Panic in shared ancestor `make_mut` during upsert_with must leave `len` untouched.
   let shared_bomb: Radix<KeyBomb, ValBomb> = {

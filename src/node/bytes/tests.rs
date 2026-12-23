@@ -19,6 +19,35 @@ fn types_are_told_apart() {
 }
 
 #[test]
+fn plain_values_fit_into_an_edge() {
+  /// Small, and a copy of its bits is a clone. But two of them cannot be compared.
+  #[derive(Clone, Copy)]
+  struct Small(#[allow(dead_code, reason = "it has a size")] u8);
+
+  fn check<V: Copy>() {
+    assert!(is_plain::<V>());
+    assert!(size_of::<V>() <= size_of::<u64>() && align_of::<V>() <= align_of::<u64>());
+  }
+  check::<()>();
+  check::<bool>();
+  check::<char>();
+  check::<u8>();
+  check::<u16>();
+  check::<u32>();
+  check::<u64>();
+  check::<usize>();
+  check::<i8>();
+  check::<i16>();
+  check::<i32>();
+  check::<i64>();
+  check::<isize>();
+  check::<f32>();
+  check::<f64>();
+  assert!(!is_plain::<Small>() && !is_plain::<u128>() && !is_plain::<[u8; 0]>());
+  assert!(!is_plain::<String>() && !is_plain::<Option<u32>>() && !is_plain::<&'static u8>());
+}
+
+#[test]
 fn every_byte_has_its_place_in_a_list() {
   let mut list = [0u8; LIST];
   let step = if cfg!(miri) { 51 } else { 1 };
@@ -31,6 +60,7 @@ fn every_byte_has_its_place_in_a_list() {
     for byte in 0..=255 {
       let expected = list.iter().position(|x| *x == byte).unwrap_or(LIST);
       assert_eq!(find(&list, byte), expected);
+      assert_eq!(find_in_words(&list, byte), expected);
       for len in [0, 1, 9, LIST] {
         let smaller = list[..len].iter().filter(|x| **x < byte);
         assert_eq!(rank(&list, len, byte), smaller.count());
