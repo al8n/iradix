@@ -1,13 +1,140 @@
-//! One step down a trie.
+//! A key on its way down a trie.
 
 use core::{alloc::Allocator, cmp::Ordering, iter::Peekable};
 
 use super::super::{
-  block::{Label, Node, Target},
+  block::{Edge, Label, Node, Target},
+  bytes,
   count::Counter,
   room::NoRoom,
 };
-use crate::RadixKey;
+use crate::{Component, RadixKey};
+
+/// What is left of a key.
+pub(crate) trait Walk<C: Component> {
+  /// The edge of `node` that begins with the next component, or the index that such an
+  /// edge would have. `None` if the key ends here.
+  fn search<P: Counter, V, A: Allocator>(
+    &mut self,
+    node: Node<'_, P, C, V, A>,
+  ) -> Option<Result<usize, usize>>;
+
+  /// Goes along the edge that the search has found, as far as the key takes the same
+  /// way. Gives back the number of components.
+  ///
+  /// The first one has matched in the search and is not compared once more. So it is 1 at
+  /// least, whatever a comparison would say the next time.
+  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize;
+
+  /// Whether the key ends here.
+  fn is_done(&mut self) -> bool;
+
+  /// All that is left.
+  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom>;
+}
+
+/// A key whose components lie side by side.
+pub(crate) struct SliceWalk<'k, C> {
+  key: &'k [C],
+  at: usize,
+}
+
+impl<'k, C: Component> SliceWalk<'k, C> {
+  #[inline]
+  pub(crate) fn new(key: &'k [C]) -> Self {
+    Self { key, at: 0 }
+  }
+
+  #[inline]
+  fn left(&self) -> &'k [C] {
+    &self.key[self.at..]
+  }
+}
+
+impl<C: Component> Walk<C> for SliceWalk<'_, C> {
+  #[inline]
+  fn search<P: Counter, V, A: Allocator>(
+    &mut self,
+    node: Node<'_, P, C, V, A>,
+  ) -> Option<Result<usize, usize>> {
+    let first = self.key.get(self.at)?;
+    Some(node.search_owned(first))
+  }
+
+  #[inline]
+  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize {
+    let (label, left) = (edge.label(), self.left());
+    let most = label.len().min(left.len());
+    let matched = if let Some(word) = edge.word() {
+      // What lies behind the end of the label or of the key does not count.
+      bytes::common(word, bytes::word(self.key, self.at)).min(most)
+    } else if let Some(matched) = bytes::common_len(label, left) {
+      matched
+    } else if label[1..most] == left[1..most] {
+      most
+    } else {
+      let mut both = label[1..most].iter().zip(&left[1..most]);
+      1 + both.position(|(a, b)| a != b).unwrap_or(most - 1)
+    };
+    self.at += matched;
+    matched
+  }
+
+  #[inline]
+  fn is_done(&mut self) -> bool {
+    self.at == self.key.len()
+  }
+
+  #[inline]
+  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom> {
+    Label::copy_of(self.left(), alloc.clone())
+  }
+}
+
+/// A key whose components come one by one.
+pub(crate) struct IterWalk<'k, K: RadixKey + ?Sized + 'k>(Peekable<K::Iter<'k>>);
+
+impl<'k, K: RadixKey + ?Sized> IterWalk<'k, K> {
+  #[inline]
+  pub(crate) fn new(key: &'k K) -> Self {
+    Self(key.components().peekable())
+  }
+}
+
+impl<K: RadixKey + ?Sized> Walk<K::Owned> for IterWalk<'_, K> {
+  #[inline]
+  fn search<P: Counter, V, A: Allocator>(
+    &mut self,
+    node: Node<'_, P, K::Owned, V, A>,
+  ) -> Option<Result<usize, usize>> {
+    let first = self.0.peek()?;
+    Some(node.search::<K>(first.clone()))
+  }
+
+  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> usize {
+    self.0.next();
+    let mut matched = 1;
+    for stored in &edge.label()[1..] {
+      match self.0.peek() {
+        Some(walked) if K::compare(stored, walked.clone()) == Ordering::Equal => {
+          matched += 1;
+          self.0.next();
+        }
+        _ => break,
+      }
+    }
+    matched
+  }
+
+  #[inline]
+  fn is_done(&mut self) -> bool {
+    self.0.peek().is_none()
+  }
+
+  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
+    Label::collect(self.0.by_ref().map(K::to_owned), alloc.clone())
+  }
+}
 
 /// Where a key leads from a node.
 pub(super) enum Step {
@@ -34,75 +161,28 @@ pub(super) enum Off {
   Split(usize, usize),
 }
 
-/// Takes one step from `node`, and what has matched from `key`.
-///
-/// The first component of an edge is compared in the search and not once more. So
-/// one component at least has matched in `Inside` and `Split`, whatever `compare`
-/// would say the next time.
-pub(super) fn find<'k, K, I, P, V, A>(
-  node: Node<'_, P, K::Owned, V, A>,
-  key: &mut Peekable<I>,
-) -> Step
-where
-  K: RadixKey + ?Sized + 'k,
-  I: Iterator<Item = K::Component<'k>>,
-  P: Counter,
-  A: Allocator,
-{
-  let Some(first) = key.peek() else {
-    return Step::End;
+/// Takes one step from `node`.
+#[inline]
+pub(super) fn find<C: Component, P: Counter, V, A: Allocator>(
+  node: Node<'_, P, C, V, A>,
+  key: &mut impl Walk<C>,
+) -> Step {
+  let i = match key.search(node) {
+    Some(Ok(i)) => i,
+    Some(Err(at)) => return Step::Off(Off::New(at)),
+    None => return Step::End,
   };
-  let i = match node.search::<K>(first.clone()) {
-    Ok(i) => i,
-    Err(at) => return Step::Off(Off::New(at)),
-  };
-  key.next();
   let edge = &node.edges()[i];
-  let label = edge.label();
-  let matched = 1 + match_prefix::<K, _>(&label[1..], key);
-  if matched == label.len() {
+  let matched = key.follow(edge);
+  if matched == edge.label().len() {
     match edge.target() {
       Target::Node(_) => Step::Down(i),
-      Target::Value(_) if key.peek().is_none() => Step::Leaf(i),
+      Target::Value(_) if key.is_done() => Step::Leaf(i),
       Target::Value(_) => Step::Off(Off::Below(i)),
     }
-  } else if key.peek().is_none() {
+  } else if key.is_done() {
     Step::Off(Off::Inside(i, matched))
   } else {
     Step::Off(Off::Split(i, matched))
   }
-}
-
-/// The number of components at the front of `label` that `key` begins with. Takes
-/// them from `key`.
-fn match_prefix<'k, K, I>(label: &[K::Owned], key: &mut Peekable<I>) -> usize
-where
-  K: RadixKey + ?Sized + 'k,
-  I: Iterator<Item = K::Component<'k>>,
-{
-  let mut matched = 0;
-  for stored in label {
-    match key.peek() {
-      Some(walked) if K::compare(stored, walked.clone()) == Ordering::Equal => {
-        matched += 1;
-        key.next();
-      }
-      _ => break,
-    }
-  }
-  matched
-}
-
-/// Collects what is left of a key.
-#[inline]
-pub(super) fn rest_of<'k, K, I, A>(
-  key: &mut Peekable<I>,
-  alloc: &A,
-) -> Result<Label<K::Owned, A>, NoRoom>
-where
-  K: RadixKey + ?Sized + 'k,
-  I: Iterator<Item = K::Component<'k>>,
-  A: Allocator + Clone,
-{
-  Label::collect(key.map(K::to_owned), alloc.clone())
 }

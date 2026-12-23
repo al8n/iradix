@@ -1,7 +1,9 @@
 //! What is known about types and bytes only when a generic function is compiled for
 //! them.
 
-use core::{any::TypeId, marker::PhantomData, mem, ptr};
+use core::{any::TypeId, marker::PhantomData, mem, ptr, slice};
+
+use crate::Utf8;
 
 /// Whether `T` is the type `U`. The compiler decides it: nothing is left at run time.
 ///
@@ -38,6 +40,27 @@ pub(super) fn is<T, U: 'static>() -> bool {
   phantom.id() == TypeId::of::<U>()
 }
 
+/// Whether components of this type are bytes.
+#[inline(always)]
+pub(super) fn is_byte<C>() -> bool {
+  is::<C, u8>() || is::<C, Utf8>()
+}
+
+/// The component, if it is a byte.
+#[inline(always)]
+pub(super) fn byte<C>(component: &C) -> Option<u8> {
+  // SAFETY: `C` is `u8`, or `Utf8`, which is `repr(transparent)` over it.
+  is_byte::<C>().then(|| unsafe { ptr::from_ref(component).cast::<u8>().read() })
+}
+
+/// The components, if they are bytes.
+#[inline(always)]
+fn as_bytes<C>(components: &[C]) -> Option<&[u8]> {
+  let (start, len) = (components.as_ptr().cast(), components.len());
+  // SAFETY: As in `byte`, with the same length and the same lifetime.
+  is_byte::<C>().then(|| unsafe { slice::from_raw_parts(start, len) })
+}
+
 /// Whether a value of this type lies in the edge that leads to it, and not in a node of
 /// its own.
 ///
@@ -68,6 +91,66 @@ pub(super) fn copy_plain<V>(value: &V) -> V {
   assert!(is_plain::<V>());
   // SAFETY: The type is on the list: a copy of the bits is a clone.
   unsafe { ptr::from_ref(value).read() }
+}
+
+/// The number of bytes in a word that is compared at once.
+const WORD: usize = 16;
+
+/// Bytes at the front that `a` and `b` have in common.
+#[inline(always)]
+pub(super) fn common(a: u128, b: u128) -> usize {
+  // The first byte of a word is its lowest one. 128 / 8 if all are equal.
+  (a ^ b).trailing_zeros() as usize / 8
+}
+
+/// The first bytes of `key` from index `at` on, where there must be one still. Behind the
+/// end of the key there are zeros. It is 0 for components that are no bytes.
+#[inline]
+pub(super) fn word<C>(key: &[C], at: usize) -> u128 {
+  let Some(key) = as_bytes(key) else {
+    return 0;
+  };
+  let left = &key[at..];
+  if let Some(first) = left.first_chunk() {
+    return u128::from_le_bytes(*first);
+  }
+  match key.last_chunk() {
+    // The end of the key, without what lies before `at`.
+    Some(last) => u128::from_le_bytes(*last) >> (8 * (WORD - left.len())),
+    None => short_word(left),
+  }
+}
+
+/// How many components at the front are the same in both. `None` if they are no bytes.
+#[inline]
+pub(super) fn common_len<C>(a: &[C], b: &[C]) -> Option<usize> {
+  let most = a.len().min(b.len());
+  let (a, b) = (as_bytes(&a[..most])?, as_bytes(&b[..most])?);
+  // Behind the end both have the same zeros.
+  for at in (0..most).step_by(WORD) {
+    let equal = common(word(a, at), word(b, at));
+    if equal < WORD {
+      return Some(at + equal);
+    }
+  }
+  Some(most)
+}
+
+/// Fewer than 16 bytes, and zeros behind them.
+#[inline]
+fn short_word(bytes: &[u8]) -> u128 {
+  let len = bytes.len();
+  // Two pieces have the same bits where they overlap.
+  if let (Some(first), Some(last)) = (bytes.first_chunk(), bytes.last_chunk()) {
+    let (first, last) = (u64::from_le_bytes(*first), u64::from_le_bytes(*last));
+    u128::from(first) | u128::from(last) << (8 * (len - 8))
+  } else if let (Some(first), Some(last)) = (bytes.first_chunk(), bytes.last_chunk()) {
+    let (first, last) = (u32::from_le_bytes(*first), u32::from_le_bytes(*last));
+    u128::from(first) | u128::from(last) << (8 * (len - 4))
+  } else {
+    let bytes = bytes.iter().rev();
+    u128::from(bytes.fold(0, |word, byte| word << 8 | u32::from(*byte)))
+  }
 }
 
 /// The length of a list of bytes that [`find`] searches.

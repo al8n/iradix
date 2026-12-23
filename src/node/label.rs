@@ -7,7 +7,8 @@
 //!
 //! - **L1.** The first `len` components are initialized, and nothing behind them is
 //!   read. They lie in the edge itself exactly if `room` without its top bit is 0, else
-//!   in a buffer for so many components, and there is room for all of them.
+//!   in a buffer for so many components, and there is room for all of them. If they are
+//!   bytes and lie in the edge, all 16 bytes there are initialized.
 //! - **L2.** A buffer comes from the allocator of the trie. All allocators of a trie
 //!   are clones of one, so each can free what another one has given. The callers in
 //!   `trie/` have no other allocator than that of their `Root`.
@@ -23,7 +24,10 @@ use core::{
   slice,
 };
 
-use super::{bytes::is, room::NoRoom};
+use super::{
+  bytes::{self, is_byte},
+  room::NoRoom,
+};
 
 #[cfg(test)]
 mod tests;
@@ -78,6 +82,25 @@ impl<C> Parts<C> {
     }
   }
 
+  /// Copies of these components, if they are bytes and fit into the edge itself.
+  #[inline]
+  fn short(components: &[C]) -> Option<Self> {
+    if !is_byte::<C>() || components.len() > Self::INLINE {
+      return None;
+    }
+    let word = match components {
+      [] => 0,
+      _ => bytes::word(components, 0),
+    };
+    Some(Self {
+      len: components.len() as u32,
+      room: 0,
+      place: Place {
+        bytes: word.to_le_bytes().map(MaybeUninit::new),
+      },
+    })
+  }
+
   /// The room in the buffer. 0: there is none.
   #[inline]
   const fn buffer_room(&self) -> usize {
@@ -123,6 +146,19 @@ impl<C> Parts<C> {
     }
   }
 
+  /// The bytes in the edge, if the components are bytes and lie there. Those behind the
+  /// components can be anything.
+  #[inline]
+  pub(super) fn word(&self) -> Option<u128> {
+    if is_byte::<C>() && self.buffer_room() == 0 {
+      // SAFETY: L1.
+      let bytes = unsafe { (&raw const self.place).cast::<[u8; 16]>().read() };
+      Some(u128::from_le_bytes(bytes))
+    } else {
+      None
+    }
+  }
+
   #[inline]
   pub(super) fn as_slice(&self) -> &[C] {
     // SAFETY: L1: so many components are initialized there. The place in the edge is
@@ -136,7 +172,7 @@ impl<C> Parts<C> {
   pub(super) fn copy_short(&self) -> Option<Self> {
     // SAFETY: L1. A copy of bytes is a clone of them, and there is no buffer that would
     // get a second owner.
-    (is::<C, u8>() && self.buffer_room() == 0).then(|| unsafe { ptr::read(self) })
+    (is_byte::<C>() && self.buffer_room() == 0).then(|| unsafe { ptr::read(self) })
   }
 
   /// No components, and room for so many.
@@ -307,7 +343,7 @@ impl<C, A: Allocator> Label<C, A> {
     assert!(count <= self.parts.room() - len, "no room in the label");
     // SAFETY: L1: this is in the label or at its end.
     let end = unsafe { self.parts.start_mut().add(len) };
-    if is::<C, u8>() {
+    if is_byte::<C>() {
       // SAFETY: There is room for `count` bytes, and nobody else has a borrow of it. A
       // copy of a byte is a clone.
       unsafe { ptr::copy_nonoverlapping(components.as_ptr(), end, count) };
@@ -329,6 +365,9 @@ impl<C, A: Allocator> Label<C, A> {
   where
     C: Clone,
   {
+    if let Some(parts) = Parts::short(components) {
+      return Ok(Self { parts, alloc });
+    }
     let mut label = Self::with_room(components.len(), alloc)?;
     label.extend(components);
     Ok(label)

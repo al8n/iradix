@@ -9,7 +9,11 @@ use super::{bytes, count, room};
 mod block;
 #[path = "../trie/mod.rs"]
 #[allow(clippy::duplicate_mod, reason = "that is what this module is for")]
-#[allow(dead_code, reason = "the tests need only some of it here")]
+#[allow(
+  dead_code,
+  unused_imports,
+  reason = "the tests need only some of it here"
+)]
 mod trie;
 
-pub(super) use trie::Root;
+pub(super) use trie::{IterWalk, Root};

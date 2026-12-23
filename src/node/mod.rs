@@ -32,6 +32,6 @@ pub(crate) use block::Link;
 pub(crate) use count::{ArcKind, RcKind};
 pub(crate) use room::or_abort;
 pub(crate) use trie::{
-  DebugIter, ExactRevValueIter, ExactValueIter, RangeIter, RevRangeIter, RevValueIter, Root,
-  SliceIter, ValueIter, collect_in, materialize_bound,
+  DebugIter, ExactRevValueIter, ExactValueIter, IterWalk, RangeIter, RevRangeIter, RevValueIter,
+  Root, SliceIter, SliceWalk, ValueIter, collect_in, materialize_bound,
 };

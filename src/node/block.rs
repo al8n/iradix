@@ -58,12 +58,12 @@ use loom::cell::UnsafeCell;
 
 pub(super) use super::label::Label;
 use super::{
-  bytes::{self, LIST, copy_plain, is, is_plain},
+  bytes::{self, LIST, byte, copy_plain, is_byte, is_plain},
   count::{ArcKind, Counter},
   label::Parts,
   room::NoRoom,
 };
-use crate::RadixKey;
+use crate::{Component, RadixKey};
 
 #[cfg(test)]
 mod tests;
@@ -175,6 +175,13 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
   #[inline]
   pub(crate) fn label(&self) -> &[C] {
     self.parts.as_slice()
+  }
+
+  /// The first 16 bytes of the label, and more bytes behind it if it is shorter. Only for
+  /// a label of bytes that lies in the edge.
+  #[inline]
+  pub(crate) fn word(&self) -> Option<u128> {
+    self.parts.word()
   }
 
   #[inline]
@@ -406,7 +413,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     alloc: &'a A,
   ) -> Result<Self, NoRoom>
   where
-    C: Ord + Clone,
+    C: Component,
     A: Clone,
   {
     let Middle { mut link, edges } = Middle::new(edge, n, rest, value, alloc)?;
@@ -457,7 +464,7 @@ impl<'a, P: Counter, C: Clone, V, A: Allocator + Clone> Middle<'a, P, C, V, A> {
     alloc: &'a A,
   ) -> Result<Self, NoRoom>
   where
-    C: Ord,
+    C: Component,
   {
     let label = edge.label();
     assert!(0 < n && n < label.len());
@@ -471,7 +478,7 @@ impl<'a, P: Counter, C: Clone, V, A: Allocator + Clone> Middle<'a, P, C, V, A> {
         edges: MiddleEdges { old, new, new_at },
       });
     };
-    let new_at = usize::from(rest[0] >= label[n]);
+    let new_at = usize::from(rest[0].order(&label[n]).is_ge());
     let first = First::of(&rest[0]);
     let new = Some((Loose::leaf(rest, value, alloc)?, first));
     Ok(Self {
@@ -517,13 +524,6 @@ impl<C> First<C> {
       None => Self::Component(component.clone()),
     }
   }
-}
-
-/// The component, if it is a byte.
-#[inline(always)]
-fn byte<C>(component: &C) -> Option<u8> {
-  // SAFETY: `C` is `u8`.
-  is::<C, u8>().then(|| unsafe { *ptr::from_ref(component).cast::<u8>() })
 }
 
 // ----------------------------------------------------------------- blocks, links
@@ -647,7 +647,7 @@ impl<P: Counter, C, V, A: Allocator> Shape<P, C, V, A> {
   #[inline]
   fn edges(room: usize) -> usize {
     debug_assert!(room > 0);
-    if is::<C, u8>() {
+    if is_byte::<C>() {
       // One of two numbers that are known in advance.
       if room <= LIST {
         const { Self::behind(LIST) }
@@ -700,7 +700,7 @@ impl<P: Counter, C, V, A: Allocator> Shape<P, C, V, A> {
   /// The most edges that a node can have.
   #[inline]
   fn most() -> usize {
-    let most = if is::<C, u8>() { BYTES } else { MOST };
+    let most = if is_byte::<C>() { BYTES } else { MOST };
     most.min(Self::LIMIT)
   }
 }
@@ -846,9 +846,9 @@ impl<P: Counter, C, V, A: Allocator> Block<P, C, V, A> {
         room: room as u32,
       });
       let block = Self(ptr, PhantomData);
-      if is::<C, u8>() && room > LIST {
+      if is_byte::<C>() && room > LIST {
         block.table().write([0; BYTES]);
-      } else if is::<C, u8>() && room > 0 {
+      } else if is_byte::<C>() && room > 0 {
         block.list().write([0; LIST]);
       }
       Ok(block)
@@ -1104,7 +1104,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     if !behind.is_empty() {
       copy.push_copies(behind, alloc)?;
     }
-    if is::<C, u8>() && room > LIST {
+    if is_byte::<C>() && room > LIST {
       let (old, new) = (self.block(), copy.block());
       // SAFETY: Both nodes are alive, and the copy is ours. It has a table, and the old
       // one has one if it has the room.
@@ -1218,7 +1218,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
         new.set_has_value(true);
       }
       new.set_len(len);
-      if !is::<C, u8>() {
+      if !is_byte::<C>() {
         if !mem::needs_drop::<C>() {
           old.firsts().copy_to_nonoverlapping(new.firsts(), len);
         }
@@ -1248,7 +1248,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     alloc: &A,
   ) -> Result<(), NoRoom>
   where
-    C: Ord + Clone,
+    C: Component,
     A: Clone,
   {
     let edge = self.edge_mut(i);
@@ -1489,7 +1489,7 @@ impl<P: Counter, C, V, A: Allocator> Drop for Cleared<'_, P, C, V, A> {
     let len = unsafe {
       let len = block.len();
       block.set_len(0);
-      if is::<C, u8>() && block.room() > LIST {
+      if is_byte::<C>() && block.room() > LIST {
         block.table().write([0; BYTES]);
       }
       len
@@ -1586,8 +1586,8 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    if is::<C, u8>()
-      && let Some(byte) = byte(&K::to_owned(first.clone()))
+    if is_byte::<C>()
+      && let Some(byte) = bytes::byte(&K::to_owned(first.clone()))
     {
       return self.search_byte(byte);
     }
@@ -1599,11 +1599,11 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   #[inline]
   pub(crate) fn search_owned(self, first: &C) -> Result<usize, usize>
   where
-    C: Ord,
+    C: Component,
   {
     match byte(first) {
       Some(byte) => self.search_byte(byte),
-      None => self.search_by(|stored| stored.cmp(first)),
+      None => self.search_by(|stored| stored.order(first)),
     }
   }
 
@@ -1628,7 +1628,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
       // SAFETY: I3: there is a table, and all of it is initialized.
       let i = usize::from(unsafe { block.table().as_ref() }[usize::from(byte)]);
       let edge = self.edges().get(i);
-      if edge.is_some_and(|edge| self::byte(&edge.label()[0]) == Some(byte)) {
+      if edge.is_some_and(|edge| bytes::byte(&edge.label()[0]) == Some(byte)) {
         Ok(i)
       } else {
         Err(i)
@@ -1660,7 +1660,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
     let block = self.block();
     // SAFETY: I3, as in the searches.
     unsafe {
-      if !is::<C, u8>() {
+      if !is_byte::<C>() {
         mem::needs_drop::<C>()
           || slice::from_raw_parts(block.firsts().as_ptr(), self.len())
             .iter()

@@ -12,12 +12,61 @@ use core::{
 
 use super::Kind;
 use crate::{
-  RadixKey,
+  Component, RadixKey,
   node::{
-    DebugIter, ExactRevValueIter, ExactValueIter, RangeIter, RevRangeIter, RevValueIter, Root,
-    SliceIter, ValueIter, collect_in, materialize_bound, or_abort,
+    DebugIter, ExactRevValueIter, ExactValueIter, IterWalk, RangeIter, RevRangeIter, RevValueIter,
+    Root, SliceIter, SliceWalk, ValueIter, collect_in, materialize_bound, or_abort,
   },
 };
+
+/// Calls a function of the trie with the walk that fits the key.
+macro_rules! with_walk {
+  ($key:ident, |$walk:ident| $call:expr) => {
+    match $key.as_owned() {
+      Some(components) => {
+        let $walk = SliceWalk::new(components);
+        $call
+      }
+      None => {
+        let $walk = IterWalk::new($key);
+        $call
+      }
+    }
+  };
+}
+
+/// [`with_walk`] for a key that will be stored. Panics if a string trie could not give it
+/// back.
+macro_rules! with_new_key {
+  ($key:ident, |$walk:ident| $call:expr) => {
+    match $key.as_owned() {
+      Some(components) => {
+        if !K::IS_TEXT {
+          C::check(components);
+        }
+        let $walk = SliceWalk::new(components);
+        $call
+      }
+      None if C::IS_CHECKED => {
+        // What is checked is what is stored, also if the key is another one the next time.
+        let components: Vec<C> = $key.components().map(K::to_owned).collect();
+        C::check(&components);
+        let $walk = SliceWalk::new(&components);
+        $call
+      }
+      None => {
+        let $walk = IterWalk::new($key);
+        $call
+      }
+    }
+  };
+}
+
+/// An entry with its key as it is given back.
+#[inline]
+fn entry<C: Component, V, A: Allocator>((key, value): (Vec<C, A>, &V)) -> (C::Key<A>, &V) {
+  (C::into_key(key), value)
+}
 
 /// A generic, persistent (copy-on-write) radix trie.
 ///
@@ -35,10 +84,10 @@ use crate::{
 ///
 /// # Bounds
 ///
-/// The struct itself puts no bound on `C`. Reads add `C: Ord`; the ordered reads
-/// that rebuild a key (`iter` / `keys` / `minimum` / `maximum` / `range` /
-/// `seek_lower_bound`) also add `C: Clone`; edits add `C: Ord + Clone, V: Clone`.
-/// Reads are `V`-bound-free and return `&V`.
+/// The struct itself puts no bound on `C`. All functions with a key ask for
+/// `C: Component`, which every `Ord + Clone` type is, and edits for `V: Clone`. Reads
+/// return `&V`, and keys as `Vec<C, A>`, or as [`String`](std::string::String) where
+/// `C` is [`Utf8`](crate::Utf8).
 pub struct Radix<C, V, A: Allocator = Global> {
   inner: Root<Kind, C, V, A>,
 }
@@ -104,7 +153,7 @@ impl<C, V, A: Allocator> Radix<C, V, A> {
 
 impl<C, V, A: Allocator> Radix<C, V, A>
 where
-  C: Ord,
+  C: Component,
 {
   /// Returns a reference to the value stored at exactly `key`, if any.
   ///
@@ -115,7 +164,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.inner.get::<K, _>(key.components())
+    with_walk!(key, |walk| self.inner.get(walk))
   }
 
   /// Returns `true` if a value is stored at exactly `key`.
@@ -134,7 +183,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.inner.ancestor::<K, _>(key.components(), true)
+    with_walk!(key, |walk| self.inner.ancestor(walk, true))
   }
 
   /// Returns the value of the deepest stored key that is a *strict* prefix of
@@ -144,7 +193,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.inner.ancestor::<K, _>(key.components(), false)
+    with_walk!(key, |walk| self.inner.ancestor(walk, false))
   }
 
   /// Returns `true` if any stored key is a prefix of `key` (inclusive).
@@ -157,14 +206,11 @@ where
   }
 }
 
-impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
+impl<C: Component, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates `(key, value)` for every entry in the trie, in ascending key order,
   /// reconstructing each key as a `Vec` of its components.
   #[inline]
-  pub fn iter(&self) -> Range<'_, C, V, A>
-  where
-    C: Clone,
-  {
+  pub fn iter(&self) -> Range<'_, C, V, A> {
     Range {
       inner: self.inner.range(Bound::Unbounded, Bound::Unbounded),
     }
@@ -173,10 +219,7 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   /// Iterates every key in the trie, in ascending key order, reconstructing each
   /// key as a `Vec` of its components.
   #[inline]
-  pub fn keys(&self) -> Keys<'_, C, V, A>
-  where
-    C: Clone,
-  {
+  pub fn keys(&self) -> Keys<'_, C, V, A> {
     Keys { inner: self.iter() }
   }
 
@@ -196,7 +239,7 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
     K: RadixKey<Owned = C> + ?Sized,
   {
     Ancestors {
-      inner: self.inner.ancestors::<K, _>(key.components()),
+      inner: with_walk!(key, |walk| self.inner.ancestors(walk)),
     }
   }
 
@@ -208,28 +251,22 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
     K: RadixKey<Owned = C> + ?Sized,
   {
     Descendants {
-      inner: self.inner.descendants::<K, _>(key.components()),
+      inner: with_walk!(key, |walk| self.inner.descendants(walk)),
     }
   }
 
   /// Returns the smallest key (component lexicographic order) and its value, or
   /// `None` if the trie is empty.
   #[inline]
-  pub fn minimum(&self) -> Option<(Vec<C, A>, &V)>
-  where
-    C: Clone,
-  {
-    self.inner.minimum()
+  pub fn minimum(&self) -> Option<(C::Key<A>, &V)> {
+    self.inner.minimum().map(entry)
   }
 
   /// Returns the largest key (component lexicographic order) and its value, or
   /// `None` if the trie is empty.
   #[inline]
-  pub fn maximum(&self) -> Option<(Vec<C, A>, &V)>
-  where
-    C: Clone,
-  {
-    self.inner.maximum()
+  pub fn maximum(&self) -> Option<(C::Key<A>, &V)> {
+    self.inner.maximum().map(entry)
   }
 
   /// Iterates references to every value in the trie, in **reverse** key order
@@ -249,7 +286,7 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
     K: RadixKey<Owned = C> + ?Sized,
   {
     RevDescendants {
-      inner: self.inner.descendants_rev::<K, _>(key.components()),
+      inner: with_walk!(key, |walk| self.inner.descendants_rev(walk)),
     }
   }
 
@@ -263,7 +300,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   where
     K: RadixKey<Owned = C> + ?Sized,
     R: RangeBounds<K>,
-    C: Clone,
   {
     Range {
       inner: self.inner.range(
@@ -280,7 +316,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn seek_lower_bound<K>(&self, key: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
     let lower: Vec<C, A> = collect_in(key.components().map(K::to_owned), self.allocator().clone());
     Range {
@@ -297,7 +332,7 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
     K: RadixKey<Owned = C> + ?Sized,
   {
     Descendants {
-      inner: self.inner.descendants_inclusive::<K, _>(key.components()),
+      inner: with_walk!(key, |walk| self.inner.descendants_inclusive(walk)),
     }
   }
 
@@ -308,7 +343,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   where
     K: RadixKey<Owned = C> + ?Sized,
     R: RangeBounds<K>,
-    C: Clone,
   {
     RevRange {
       inner: self.inner.rev_range(
@@ -326,7 +360,6 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn seek_reverse_lower_bound<K>(&self, key: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
     let upper: Vec<C, A> = collect_in(key.components().map(K::to_owned), self.allocator().clone());
     RevRange {
@@ -343,10 +376,9 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn walk_prefix<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
     Range {
-      inner: self.inner.prefix_entries::<K, _>(prefix.components(), true),
+      inner: with_walk!(prefix, |walk| self.inner.prefix_entries(walk, true)),
     }
   }
 
@@ -355,12 +387,9 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn walk_prefix_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
     RevRange {
-      inner: self
-        .inner
-        .prefix_entries_rev::<K, _>(prefix.components(), true),
+      inner: with_walk!(prefix, |walk| self.inner.prefix_entries_rev(walk, true)),
     }
   }
 
@@ -370,12 +399,9 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn walk_prefix_strict<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
     Range {
-      inner: self
-        .inner
-        .prefix_entries::<K, _>(prefix.components(), false),
+      inner: with_walk!(prefix, |walk| self.inner.prefix_entries(walk, false)),
     }
   }
 
@@ -384,12 +410,9 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn walk_prefix_strict_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
     RevRange {
-      inner: self
-        .inner
-        .prefix_entries_rev::<K, _>(prefix.components(), false),
+      inner: with_walk!(prefix, |walk| self.inner.prefix_entries_rev(walk, false)),
     }
   }
 
@@ -400,9 +423,8 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
-    PathEntries::new(self.inner.ancestor_entries::<K, _>(key.components()))
+    PathEntries::new(with_walk!(key, |walk| self.inner.ancestor_entries(walk)))
   }
 
   /// The reverse (`key`-to-root) form of [`walk_path`](Radix::walk_path).
@@ -410,9 +432,8 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
   pub fn walk_path_rev<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
-    C: Clone,
   {
-    let mut entries = self.inner.ancestor_entries::<K, _>(key.components());
+    let mut entries = with_walk!(key, |walk| self.inner.ancestor_entries(walk));
     entries.reverse();
     PathEntries::new(entries)
   }
@@ -420,10 +441,10 @@ impl<C: Ord, V, A: Allocator + Clone> Radix<C, V, A> {
 
 impl<'a, C, V, A> IntoIterator for &'a Radix<C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   A: Allocator + Clone,
 {
-  type Item = (Vec<C, A>, &'a V);
+  type Item = (C::Key<A>, &'a V);
   type IntoIter = Range<'a, C, V, A>;
 
   #[inline]
@@ -436,7 +457,7 @@ where
 /// to name an associated type. [`insert`](Radix::insert) takes them all.
 impl<C, V> FromIterator<(Vec<C>, V)> for Radix<C, V, Global>
 where
-  C: Ord + Clone,
+  C: Component,
   V: Clone,
 {
   fn from_iter<T: IntoIterator<Item = (Vec<C>, V)>>(iter: T) -> Self {
@@ -450,7 +471,7 @@ where
 
 impl<C, V, A: Allocator + Clone> Radix<C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   V: Clone,
 {
   /// Inserts `value` at `key`, returning the previous value if the key was set.
@@ -458,7 +479,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.insert::<K, _>(key.components(), value))
+    or_abort(with_new_key!(key, |walk| self.inner.insert(walk, value)))
   }
 
   /// [`insert`](Self::insert) for an allocator that can be full.
@@ -470,7 +491,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.insert::<K, _>(key.components(), value)?)
+    Ok(with_new_key!(key, |walk| self.inner.insert(walk, value))?)
   }
 
   /// Removes and returns the value at exactly `key`, if any.
@@ -478,7 +499,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.remove::<K, _>(key.components()))
+    or_abort(with_walk!(key, |walk| self.inner.remove(walk)))
   }
 
   /// [`remove`](Self::remove) for an allocator that can be full. A removal
@@ -491,7 +512,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.remove::<K, _>(key.components())?)
+    Ok(with_walk!(key, |walk| self.inner.remove(walk))?)
   }
 
   /// Deletes the value at exactly `key`, preserving any surviving strict
@@ -506,7 +527,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.delete_exact::<K, _>(key.components()))
+    or_abort(with_walk!(key, |walk| self.inner.delete_exact(walk)))
   }
 
   /// [`delete_exact`](Self::delete_exact) for an allocator that can be full.
@@ -518,7 +539,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.delete_exact::<K, _>(key.components())?)
+    Ok(with_walk!(key, |walk| self.inner.delete_exact(walk))?)
   }
 
   /// Inserts, replaces in place, or removes the entry at `key` in a single lazy trie
@@ -547,7 +568,7 @@ where
     K: RadixKey<Owned = C> + ?Sized,
     F: FnOnce(Option<V>) -> Option<V>,
   {
-    or_abort(self.inner.upsert_with::<K, _, _>(key.components(), f));
+    or_abort(with_new_key!(key, |walk| self.inner.upsert_with(walk, f)));
   }
 
   /// [`upsert_with`](Self::upsert_with) for an allocator that can be full.
@@ -561,7 +582,7 @@ where
     K: RadixKey<Owned = C> + ?Sized,
     F: FnOnce(Option<V>) -> Option<V>,
   {
-    Ok(self.inner.upsert_with::<K, _, _>(key.components(), f)?)
+    Ok(with_new_key!(key, |walk| self.inner.upsert_with(walk, f))?)
   }
 
   /// Removes every *strict* descendant of `key` (the value at `key`, if any, is
@@ -571,7 +592,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.remove_descendants::<K, _>(key.components()))
+    or_abort(with_walk!(key, |walk| self.inner.remove_descendants(walk)))
   }
 
   /// [`remove_descendants`](Self::remove_descendants) for an allocator that can be full.
@@ -583,7 +604,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.remove_descendants::<K, _>(key.components())?)
+    Ok(with_walk!(key, |walk| self.inner.remove_descendants(walk))?)
   }
 
   /// Removes every *strict* descendant of `key` and returns their values (the
@@ -592,7 +613,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.drain_descendants::<K, _>(key.components()))
+    or_abort(with_walk!(key, |walk| self.inner.drain_descendants(walk)))
   }
 
   /// [`drain_descendants`](Self::drain_descendants) for an allocator that can be full.
@@ -604,7 +625,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.drain_descendants::<K, _>(key.components())?)
+    Ok(with_walk!(key, |walk| self.inner.drain_descendants(walk))?)
   }
 
   /// Removes the value at `key` **and** every strict descendant (node-inclusive;
@@ -618,7 +639,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.delete_prefix::<K, _>(key.components()))
+    or_abort(with_walk!(key, |walk| self.inner.delete_prefix(walk)))
   }
 
   /// [`delete_prefix`](Self::delete_prefix) for an allocator that can be full.
@@ -630,7 +651,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.delete_prefix::<K, _>(key.components())?)
+    Ok(with_walk!(key, |walk| self.inner.delete_prefix(walk))?)
   }
 
   /// Removes the value at `key` **and** every strict descendant (node-inclusive)
@@ -640,7 +661,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    or_abort(self.inner.drain_prefix::<K, _>(key.components()))
+    or_abort(with_walk!(key, |walk| self.inner.drain_prefix(walk)))
   }
 
   /// [`drain_prefix`](Self::drain_prefix) for an allocator that can be full.
@@ -652,7 +673,7 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Ok(self.inner.drain_prefix::<K, _>(key.components())?)
+    Ok(with_walk!(key, |walk| self.inner.drain_prefix(walk))?)
   }
 }
 
@@ -1012,8 +1033,9 @@ impl<C: Clone, V, A: Allocator + Clone> Clone for Range<'_, C, V, A> {
   }
 }
 
-impl<C: Ord + Clone + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debug
-  for Range<'_, C, V, A>
+impl<C: Component, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Range<'_, C, V, A>
+where
+  C::Key<A>: fmt::Debug,
 {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("Range").field(&DebugIter(self)).finish()
@@ -1022,13 +1044,13 @@ impl<C: Ord + Clone + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debu
 
 impl<'a, C, V, A: Allocator + Clone> Iterator for Range<'a, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
 {
-  type Item = (Vec<C, A>, &'a V);
+  type Item = (C::Key<A>, &'a V);
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
+    self.inner.next().map(entry)
   }
 
   #[inline]
@@ -1038,37 +1060,37 @@ where
 
   #[inline]
   fn last(self) -> Option<Self::Item> {
-    self.inner.last()
+    self.inner.last().map(entry)
   }
 
   #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
+  fn fold<B, F>(self, init: B, mut f: F) -> B
   where
     F: FnMut(B, Self::Item) -> B,
   {
-    self.inner.fold(init, f)
+    self.inner.fold(init, |acc, item| f(acc, entry(item)))
   }
 }
 
 impl<C, V, A: Allocator + Clone> DoubleEndedIterator for Range<'_, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
 {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
-    self.inner.next_back()
+    self.inner.next_back().map(entry)
   }
 
   #[inline]
-  fn rfold<B, F>(self, init: B, f: F) -> B
+  fn rfold<B, F>(self, init: B, mut f: F) -> B
   where
     F: FnMut(B, Self::Item) -> B,
   {
-    self.inner.rfold(init, f)
+    self.inner.rfold(init, |acc, item| f(acc, entry(item)))
   }
 }
 
-impl<C, V, A: Allocator + Clone> FusedIterator for Range<'_, C, V, A> where C: Ord + Clone {}
+impl<C, V, A: Allocator + Clone> FusedIterator for Range<'_, C, V, A> where C: Component {}
 
 /// Iterator over `(key, value)` entries within a range, in **descending** key order
 /// (the reverse of [`Range`]).
@@ -1089,8 +1111,9 @@ impl<C: Clone, V, A: Allocator + Clone> Clone for RevRange<'_, C, V, A> {
   }
 }
 
-impl<C: Ord + Clone + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debug
-  for RevRange<'_, C, V, A>
+impl<C: Component, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for RevRange<'_, C, V, A>
+where
+  C::Key<A>: fmt::Debug,
 {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("RevRange").field(&DebugIter(self)).finish()
@@ -1099,13 +1122,13 @@ impl<C: Ord + Clone + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debu
 
 impl<'a, C, V, A: Allocator + Clone> Iterator for RevRange<'a, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
 {
-  type Item = (Vec<C, A>, &'a V);
+  type Item = (C::Key<A>, &'a V);
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
+    self.inner.next().map(entry)
   }
 
   #[inline]
@@ -1114,15 +1137,15 @@ where
   }
 
   #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
+  fn fold<B, F>(self, init: B, mut f: F) -> B
   where
     F: FnMut(B, Self::Item) -> B,
   {
-    self.inner.fold(init, f)
+    self.inner.fold(init, |acc, item| f(acc, entry(item)))
   }
 }
 
-impl<C, V, A: Allocator + Clone> FusedIterator for RevRange<'_, C, V, A> where C: Ord + Clone {}
+impl<C, V, A: Allocator + Clone> FusedIterator for RevRange<'_, C, V, A> where C: Component {}
 
 /// Iterator over every key in a [`Radix`], in ascending key order.
 ///
@@ -1142,7 +1165,10 @@ impl<C: Clone, V, A: Allocator + Clone> Clone for Keys<'_, C, V, A> {
   }
 }
 
-impl<C: Ord + Clone + fmt::Debug, V, A: Allocator + Clone> fmt::Debug for Keys<'_, C, V, A> {
+impl<C: Component, V, A: Allocator + Clone> fmt::Debug for Keys<'_, C, V, A>
+where
+  C::Key<A>: fmt::Debug,
+{
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("Keys").field(&DebugIter(self)).finish()
   }
@@ -1150,9 +1176,9 @@ impl<C: Ord + Clone + fmt::Debug, V, A: Allocator + Clone> fmt::Debug for Keys<'
 
 impl<C, V, A: Allocator + Clone> Iterator for Keys<'_, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
 {
-  type Item = Vec<C, A>;
+  type Item = C::Key<A>;
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
@@ -1180,7 +1206,7 @@ where
 
 impl<C, V, A: Allocator + Clone> DoubleEndedIterator for Keys<'_, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
 {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
@@ -1196,10 +1222,10 @@ where
   }
 }
 
-impl<C, V, A: Allocator + Clone> FusedIterator for Keys<'_, C, V, A> where C: Ord + Clone {}
+impl<C, V, A: Allocator + Clone> FusedIterator for Keys<'_, C, V, A> where C: Component {}
 
 /// The owned `(key, value)` entry a [`PathEntries`] iterator yields.
-type PathEntry<'a, C, V, A> = (Vec<C, A>, &'a V);
+type PathEntry<'a, C, V, A> = (<C as Component>::Key<A>, &'a V);
 
 /// Iterator over `(key, value)` entries along a root-to-`key` path — the stored keys
 /// that are prefixes of the query key.
@@ -1207,27 +1233,34 @@ type PathEntry<'a, C, V, A> = (Vec<C, A>, &'a V);
 /// Created by [`Radix::walk_path`] (ascending) and [`Radix::walk_path_rev`]
 /// (descending).
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct PathEntries<'a, C, V, A: Allocator = Global> {
+pub struct PathEntries<'a, C: Component, V, A: Allocator = Global> {
   inner: <Vec<PathEntry<'a, C, V, A>, A> as IntoIterator>::IntoIter,
 }
 
-impl<'a, C, V, A: Allocator> PathEntries<'a, C, V, A> {
+impl<'a, C: Component, V, A: Allocator> PathEntries<'a, C, V, A> {
   #[inline]
-  fn new(entries: Vec<PathEntry<'a, C, V, A>, A>) -> Self {
+  fn new(entries: Vec<(Vec<C, A>, &'a V), A>) -> Self
+  where
+    A: Clone,
+  {
+    let alloc = entries.allocator().clone();
     Self {
-      inner: entries.into_iter(),
+      inner: collect_in(entries.into_iter().map(entry), alloc).into_iter(),
     }
   }
 
   /// Returns the remaining unyielded `(key, value)` entries in iteration order.
   #[inline]
   #[must_use]
-  pub fn as_slice(&self) -> &[(Vec<C, A>, &'a V)] {
+  pub fn as_slice(&self) -> &[(C::Key<A>, &'a V)] {
     self.inner.as_slice()
   }
 }
 
-impl<C: Clone, V, A: Allocator + Clone> Clone for PathEntries<'_, C, V, A> {
+impl<C: Component, V, A: Allocator + Clone> Clone for PathEntries<'_, C, V, A>
+where
+  C::Key<A>: Clone,
+{
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -1236,7 +1269,10 @@ impl<C: Clone, V, A: Allocator + Clone> Clone for PathEntries<'_, C, V, A> {
   }
 }
 
-impl<C: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for PathEntries<'_, C, V, A> {
+impl<C: Component, V: fmt::Debug, A: Allocator> fmt::Debug for PathEntries<'_, C, V, A>
+where
+  C::Key<A>: fmt::Debug,
+{
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("PathEntries")
       .field(&self.as_slice())
@@ -1244,7 +1280,7 @@ impl<C: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for PathEntries<'_, 
   }
 }
 
-impl<'a, C, V, A: Allocator> Iterator for PathEntries<'a, C, V, A> {
+impl<'a, C: Component, V, A: Allocator> Iterator for PathEntries<'a, C, V, A> {
   type Item = PathEntry<'a, C, V, A>;
 
   #[inline]
@@ -1281,7 +1317,7 @@ impl<'a, C, V, A: Allocator> Iterator for PathEntries<'a, C, V, A> {
   }
 }
 
-impl<C, V, A: Allocator> DoubleEndedIterator for PathEntries<'_, C, V, A> {
+impl<C: Component, V, A: Allocator> DoubleEndedIterator for PathEntries<'_, C, V, A> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
     self.inner.next_back()
@@ -1301,20 +1337,20 @@ impl<C, V, A: Allocator> DoubleEndedIterator for PathEntries<'_, C, V, A> {
   }
 }
 
-impl<C, V, A: Allocator> ExactSizeIterator for PathEntries<'_, C, V, A> {
+impl<C: Component, V, A: Allocator> ExactSizeIterator for PathEntries<'_, C, V, A> {
   #[inline]
   fn len(&self) -> usize {
     self.inner.len()
   }
 }
 
-impl<C, V, A: Allocator> FusedIterator for PathEntries<'_, C, V, A> {}
+impl<C: Component, V, A: Allocator> FusedIterator for PathEntries<'_, C, V, A> {}
 
 #[cfg(test)]
 #[allow(dead_code, reason = "the tests of each face need only some of it")]
 impl<C, V, A: Allocator> Radix<C, V, A>
 where
-  C: Ord,
+  C: Component,
 {
   /// Test-only: number of direct edges from the root.
   pub(crate) fn root_child_count(&self) -> usize {

@@ -31,7 +31,7 @@
 //! | no edge | has a plain value, is not the root, and keeps no edge | in G, the edge to P leads to P's value |
 //! | no edge | otherwise | P loses the edge to T |
 
-use core::{alloc::Allocator, iter::Peekable, mem};
+use core::{alloc::Allocator, mem};
 use std::vec::Vec;
 
 use super::{
@@ -42,9 +42,9 @@ use super::{
     room::{NoRoom, reserve, reserve_exact},
   },
   Root,
-  walk::{Off, Step, find, rest_of},
+  walk::{Off, Step, Walk, find},
 };
-use crate::RadixKey;
+use crate::Component;
 
 /// Room for the edges of a first node. A trie seldom stays at one edge.
 const FIRST_ROOM: usize = 4;
@@ -154,17 +154,13 @@ enum Gap<C, A: Allocator> {
   Split(usize, usize, Label<C, A>),
 }
 
-impl<C: Ord + Clone, A: Allocator + Clone> Gap<C, A> {
-  fn new<'k, K, I>(off: Off, key: &mut Peekable<I>, alloc: &A) -> Result<Self, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+impl<C: Component, A: Allocator + Clone> Gap<C, A> {
+  fn new(off: Off, key: &mut impl Walk<C>, alloc: &A) -> Result<Self, NoRoom> {
     Ok(match off {
-      Off::New(at) => Self::New(at, rest_of::<K, _, _>(key, alloc)?),
-      Off::Below(i) => Self::Below(i, rest_of::<K, _, _>(key, alloc)?),
+      Off::New(at) => Self::New(at, key.rest(alloc)?),
+      Off::Below(i) => Self::Below(i, key.rest(alloc)?),
       Off::Inside(i, n) => Self::Inside(i, n),
-      Off::Split(i, n) => Self::Split(i, n, rest_of::<K, _, _>(key, alloc)?),
+      Off::Split(i, n) => Self::Split(i, n, key.rest(alloc)?),
     })
   }
 
@@ -209,12 +205,16 @@ impl<C: Ord + Clone, A: Allocator + Clone> Gap<C, A> {
     let edges = node.edges();
     let is_right = match self {
       Self::New(at, rest) => {
-        let is_behind = |i: usize| edges[i].label()[0] < rest[0];
-        let is_before = |i: usize| edges.get(i).is_none_or(|edge| rest[0] < edge.label()[0]);
+        let is_behind = |i: usize| edges[i].label()[0].order(&rest[0]).is_lt();
+        let is_before = |i: usize| {
+          edges
+            .get(i)
+            .is_none_or(|edge| rest[0].order(&edge.label()[0]).is_lt())
+        };
         at.checked_sub(1).is_none_or(is_behind) && is_before(*at)
       }
       Self::Below(..) | Self::Inside(..) => true,
-      Self::Split(i, n, rest) => rest[0].cmp(&edges[*i].label()[*n]).is_ne(),
+      Self::Split(i, n, rest) => rest[0].order(&edges[*i].label()[*n]).is_ne(),
     };
     assert!(
       is_right,
@@ -552,33 +552,27 @@ impl<P: Counter, C: Clone, V: Clone, A: Allocator + Clone> Place<'_, P, C, V, A>
 }
 
 /// Finds the place of a key, for an edit that can take a node out.
-fn locate<'t, 'a, 'k, K, I, P, V, A>(
-  root: &'t mut Link<P, K::Owned, V, A>,
-  key: &mut Peekable<I>,
+fn locate<'t, 'a, P: Counter, C: Component, V, A: Allocator + Clone>(
+  root: &'t mut Link<P, C, V, A>,
+  key: &mut impl Walk<C>,
   alloc: &'a A,
-) -> Result<Spot<'t, 'a, P, K::Owned, V, A>, NoRoom>
-where
-  K: RadixKey + ?Sized + 'k,
-  I: Iterator<Item = K::Component<'k>>,
-  P: Counter,
-  A: Allocator + Clone,
-{
-  if key.peek().is_none() {
+) -> Result<Spot<'t, 'a, P, C, V, A>, NoRoom> {
+  if key.is_done() {
     return Ok(Spot::Here(Place::Root(root)));
   }
   if !root.is_ours() {
-    return read_on::<K, _, _, _, _>(Place::Root(root), key, alloc);
+    return read_on(Place::Root(root), key, alloc);
   }
   let mut at = At::Root(root);
   loop {
     let node = at.link().node();
-    match find::<K, _, _, _, _>(node, key) {
+    match find(node, key) {
       Step::Down(i) => {
-        if key.peek().is_none() {
+        if key.is_done() {
           return Ok(Spot::Here(Place::Below(at, i)));
         }
         if !node.edges()[i].child().is_some_and(Link::is_ours) {
-          return read_on::<K, _, _, _, _>(Place::Below(at, i), key, alloc);
+          return read_on(Place::Below(at, i), key, alloc);
         }
         at = at.down(i);
       }
@@ -590,21 +584,15 @@ where
 }
 
 /// Goes on below the first shared node. Changes nothing.
-fn read_on<'t, 'a, 'k, K, I, P, V, A>(
-  mut place: Place<'t, P, K::Owned, V, A>,
-  key: &mut Peekable<I>,
+fn read_on<'t, 'a, P: Counter, C: Component, V, A: Allocator + Clone>(
+  mut place: Place<'t, P, C, V, A>,
+  key: &mut impl Walk<C>,
   alloc: &'a A,
-) -> Result<Spot<'t, 'a, P, K::Owned, V, A>, NoRoom>
-where
-  K: RadixKey + ?Sized + 'k,
-  I: Iterator<Item = K::Component<'k>>,
-  P: Counter,
-  A: Allocator + Clone,
-{
+) -> Result<Spot<'t, 'a, P, C, V, A>, NoRoom> {
   let mut path = Path::new_in(alloc);
   let mut node = place.link().node();
   let off = loop {
-    match find::<K, _, _, _, _>(node, key) {
+    match find(node, key) {
       Step::Down(i) => {
         path.push(i)?;
         node = node.child(i);
@@ -674,28 +662,23 @@ impl<'n, P: Counter, C, V, A: Allocator> Doomed<'n, P, C, V, A> {
 
 impl<P, C, V, A> Root<P, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   V: Clone,
   P: Counter,
   A: Allocator + Clone,
 {
   /// Puts `value` at `key`, and gives back the value that was there. Of the key only
   /// the components are cloned that are stored.
-  pub(crate) fn insert<'k, K, I>(&mut self, key: I, value: V) -> Result<Option<V>, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  pub(crate) fn insert(&mut self, mut key: impl Walk<C>, value: V) -> Result<Option<V>, NoRoom> {
     let alloc = &self.alloc;
-    let mut key = key.peekable();
     let Some(mut link) = self.root.as_mut() else {
-      let rest = rest_of::<K, _, _>(&mut key, alloc)?;
+      let rest = key.rest(alloc)?;
       self.root = Some(first_node(rest, value, alloc)?);
       self.len = 1;
       return Ok(None);
     };
     while link.is_ours() {
-      match find::<K, _, _, _, _>(link.node(), &mut key) {
+      match find(link.node(), &mut key) {
         Step::Down(i) => link = link.child_mut(i),
         Step::Leaf(i) => return Ok(Some(link.replace_leaf(i, value))),
         Step::End => {
@@ -704,7 +687,7 @@ where
           return Ok(old);
         }
         Step::Off(off) => {
-          Gap::new::<K, _>(off, &mut key, alloc)?.fill(link, value, alloc)?;
+          Gap::new(off, &mut key, alloc)?.fill(link, value, alloc)?;
           self.len += 1;
           return Ok(None);
         }
@@ -715,7 +698,7 @@ where
     let mut path = Path::new_in(alloc);
     let mut node = link.node();
     let (old, new, change) = loop {
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => {
           path.push(i)?;
           node = node.child(i);
@@ -727,7 +710,7 @@ where
         }
         Step::End => break (node.value().cloned(), Some(value), Change::None),
         Step::Off(off) => {
-          let gap = Gap::new::<K, _>(off, &mut key, alloc)?;
+          let gap = Gap::new(off, &mut key, alloc)?;
           break (None, None, gap.change(node, value, alloc)?);
         }
       }
@@ -743,22 +726,18 @@ where
 
   /// Takes the value at `key` out. If a snapshot keeps it, `copy` makes what the
   /// caller gets. `None` says that there is no such entry; nothing is copied then.
-  fn take<'k, K, I>(
+  fn take(
     &mut self,
-    key: I,
+    mut key: impl Walk<C>,
     copy: impl FnOnce(&V) -> Option<V>,
-  ) -> Result<Option<Option<V>>, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  ) -> Result<Option<Option<V>>, NoRoom> {
     let edit = Edit(self);
     let Root { root, len, alloc } = &mut *edit.0;
     let alloc = &*alloc;
     let Some(root) = root.as_mut() else {
       return Ok(None);
     };
-    let (value, junk) = match locate::<K, _, _, _, _>(root, &mut key.peekable(), alloc)? {
+    let (value, junk) = match locate(root, &mut key, alloc)? {
       Spot::Here(mut place) => {
         // The one question to this node.
         let mine = place.is_ours();
@@ -786,23 +765,15 @@ where
 
   /// Takes the value at `key` out and gives it back. A value that a snapshot keeps
   /// is cloned.
-  pub(crate) fn remove<'k, K, I>(&mut self, key: I) -> Result<Option<V>, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    let value = self.take::<K, _>(key, |value| Some(value.clone()))?;
+  pub(crate) fn remove(&mut self, key: impl Walk<C>) -> Result<Option<V>, NoRoom> {
+    let value = self.take(key, |value| Some(value.clone()))?;
     Ok(value.flatten())
   }
 
   /// Takes the value at `key` out, and says whether there was one. A value that a
   /// snapshot keeps is not cloned.
-  pub(crate) fn delete_exact<'k, K, I>(&mut self, key: I) -> Result<bool, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    let value = self.take::<K, _>(key, |_| None)?;
+  pub(crate) fn delete_exact(&mut self, key: impl Walk<C>) -> Result<bool, NoRoom> {
+    let value = self.take(key, |_| None)?;
     Ok(value.is_some())
   }
 
@@ -812,26 +783,23 @@ where
   /// While `f` has the value itself the entry is out of the trie, and it stays out if `f`
   /// unwinds. The room for its removal is made before, so that this needs only moves. In
   /// all other cases nothing changes if something fails.
-  pub(crate) fn upsert_with<'k, K, I, F>(&mut self, key: I, f: F) -> Result<(), NoRoom>
+  pub(crate) fn upsert_with<F>(&mut self, mut key: impl Walk<C>, f: F) -> Result<(), NoRoom>
   where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
     F: FnOnce(Option<V>) -> Option<V>,
   {
     let edit = Edit(self);
     let Root { root, len, alloc } = &mut *edit.0;
     let alloc = &*alloc;
-    let mut key = key.peekable();
     let Some(top) = root.as_mut() else {
       // The key is read before `f` runs, as in a trie with entries.
-      let rest = rest_of::<K, _, _>(&mut key, alloc)?;
+      let rest = key.rest(alloc)?;
       if let Some(value) = f(None) {
         *root = Some(first_node(rest, value, alloc)?);
         *len = 1;
       }
       return Ok(());
     };
-    match locate::<K, _, _, _, _>(top, &mut key, alloc)? {
+    match locate(top, &mut key, alloc)? {
       Spot::Here(mut place) => {
         // The one question to this node.
         let mine = place.is_ours();
@@ -868,7 +836,7 @@ where
         }
       }
       Spot::Off(mut at, off) => {
-        let gap = Gap::new::<K, _>(off, &mut key, alloc)?;
+        let gap = Gap::new(off, &mut key, alloc)?;
         if let Some(value) = f(None) {
           let link = at.link();
           gap.assert_order(link.node());
@@ -904,7 +872,7 @@ where
         drop(junk);
       }
       Spot::Deep(mut place, path, Some(off)) => {
-        let gap = Gap::new::<K, _>(off, &mut key, alloc)?;
+        let gap = Gap::new(off, &mut key, alloc)?;
         if let Some(value) = f(None) {
           let node = node_at(place.link().node(), path.as_slice());
           gap.assert_order(node);
@@ -923,23 +891,19 @@ where
   /// Takes out all entries whose keys begin with `key`, without `with_key` only the
   /// longer ones. `each` sees them before anything has changed. Gives back their
   /// number.
-  fn unlink<'k, K, I>(
+  fn unlink(
     &mut self,
-    key: I,
+    mut key: impl Walk<C>,
     with_key: bool,
     each: impl FnOnce(Doomed<'_, P, C, V, A>, usize) -> Result<(), NoRoom>,
-  ) -> Result<usize, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  ) -> Result<usize, NoRoom> {
     let edit = Edit(self);
     let Root { root, len, alloc } = &mut *edit.0;
     let alloc = &*alloc;
     let Some(top) = root.as_mut() else {
       return Ok(0);
     };
-    let mut spot = locate::<K, _, _, _, _>(top, &mut key.peekable(), alloc)?;
+    let mut spot = locate(top, &mut key, alloc)?;
 
     // The top of what goes, and whether its value stays.
     let (top, keeps) = match &mut spot {
@@ -1029,48 +993,28 @@ where
 
   /// Takes out the entries below `key`, not that at `key` itself. Gives back their
   /// number.
-  pub(crate) fn remove_descendants<'k, K, I>(&mut self, key: I) -> Result<usize, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    self.unlink::<K, _>(key, false, |_, _| Ok(()))
+  pub(crate) fn remove_descendants(&mut self, key: impl Walk<C>) -> Result<usize, NoRoom> {
+    self.unlink(key, false, |_, _| Ok(()))
   }
 
   /// Takes out all entries whose keys begin with `key`. Gives back their number.
-  pub(crate) fn delete_prefix<'k, K, I>(&mut self, key: I) -> Result<usize, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    self.unlink::<K, _>(key, true, |_, _| Ok(()))
+  pub(crate) fn delete_prefix(&mut self, key: impl Walk<C>) -> Result<usize, NoRoom> {
+    self.unlink(key, true, |_, _| Ok(()))
   }
 
   /// [`remove_descendants`](Self::remove_descendants), with clones of the values.
-  pub(crate) fn drain_descendants<'k, K, I>(&mut self, key: I) -> Result<Vec<V, A>, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    self.drain::<K, _>(key, false)
+  pub(crate) fn drain_descendants(&mut self, key: impl Walk<C>) -> Result<Vec<V, A>, NoRoom> {
+    self.drain(key, false)
   }
 
   /// [`delete_prefix`](Self::delete_prefix), with clones of the values.
-  pub(crate) fn drain_prefix<'k, K, I>(&mut self, key: I) -> Result<Vec<V, A>, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    self.drain::<K, _>(key, true)
+  pub(crate) fn drain_prefix(&mut self, key: impl Walk<C>) -> Result<Vec<V, A>, NoRoom> {
+    self.drain(key, true)
   }
 
-  fn drain<'k, K, I>(&mut self, key: I, with_key: bool) -> Result<Vec<V, A>, NoRoom>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn drain(&mut self, key: impl Walk<C>, with_key: bool) -> Result<Vec<V, A>, NoRoom> {
     let mut out = Vec::new_in(self.alloc.clone());
-    self.unlink::<K, _>(key, with_key, |doomed, count| {
+    self.unlink(key, with_key, |doomed, count| {
       reserve_exact(&mut out, count)?;
       doomed.visit(|value| out.push(value.clone()))
     })?;

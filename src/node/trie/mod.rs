@@ -9,11 +9,12 @@ use super::{
   count::Counter,
   room::{NoRoom, reserve},
 };
-use crate::RadixKey;
+use crate::{Component, RadixKey};
 
 mod mutate;
 mod walk;
 
+pub(crate) use walk::{IterWalk, SliceWalk, Walk};
 use walk::{Off, Step, find};
 
 pub(crate) fn collect_in<T, A: Allocator>(
@@ -193,32 +194,22 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
 
 impl<'a, P, C, V, A> Node<'a, P, C, V, A>
 where
-  C: Ord,
+  C: Component,
   P: Counter,
   A: Allocator,
 {
   /// Returns a reference to the value stored at exactly the components yielded by
   /// `key`, if any. Zero allocation: `key` is walked lazily.
-  fn get<'k, K, I>(self, mut key: I) -> Option<&'a V>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn get(self, mut key: impl Walk<C>) -> Option<&'a V> {
     let mut node = self;
-    while let Some(first) = key.next() {
-      let i = node.search::<K>(first).ok()?;
-      let edge = &node.edges()[i];
-      // The child search already matched the first component.
-      let (_, rest) = edge.label().split_first()?;
-      for c in rest {
-        let item = key.next()?;
-        if K::compare(c, item) != Ordering::Equal {
-          return None;
-        }
+    while let Some(found) = key.search(node) {
+      let edge = &node.edges()[found.ok()?];
+      if key.follow(edge) < edge.label().len() {
+        return None;
       }
       match edge.target() {
         Target::Node(child) => node = child,
-        Target::Value(value) => return key.next().is_none().then_some(value),
+        Target::Value(value) => return key.is_done().then_some(value),
       }
     }
     node.value()
@@ -226,19 +217,14 @@ where
 
   /// Returns the value of the deepest stored key that is a prefix of `key`. When
   /// `inclusive`, an exact match counts as its own ancestor.
-  fn ancestor<'k, K, I>(self, key: I, inclusive: bool) -> Option<&'a V>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn ancestor(self, mut key: impl Walk<C>, inclusive: bool) -> Option<&'a V> {
     let mut node = self;
-    let mut key = key.peekable();
     let mut deepest = None;
     loop {
-      if inclusive || key.peek().is_some() {
+      if inclusive || !key.is_done() {
         deepest = node.value().or(deepest);
       }
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => node = node.child(i),
         // A value that the key goes on behind belongs to a shorter key.
         Step::Off(Off::Below(i)) => return node.edges()[i].target().value(),
@@ -249,15 +235,10 @@ where
   }
 
   /// The edges covering all strict descendants.
-  fn descendant_edges<'k, K, I>(self, key: I) -> &'a [Edge<P, C, V, A>]
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn descendant_edges(self, mut key: impl Walk<C>) -> &'a [Edge<P, C, V, A>] {
     let mut node = self;
-    let mut key = key.peekable();
     loop {
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => node = node.child(i),
         Step::End => return node.edges(),
         // The prefix ends mid-edge, so what the edge leads to is a strict descendant.
@@ -268,22 +249,17 @@ where
   }
 }
 
-impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
+impl<'a, P: Counter, C: Component, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// Collects references to the values of every stored key that is a prefix of
   /// `key`, inclusive of an exact match, in root-to-`key` order.
-  fn ancestors<'k, K, I>(self, key: I) -> Vec<&'a V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn ancestors(self, mut key: impl Walk<C>) -> Vec<&'a V, A> {
     let mut found = Vec::new_in(self.allocator().clone());
     let mut node = self;
-    let mut key = key.peekable();
     loop {
       if let Some(v) = node.value() {
         found.push(v);
       }
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => node = node.child(i),
         Step::Leaf(i) | Step::Off(Off::Below(i)) => {
           found.extend(node.edges()[i].target().value());
@@ -297,21 +273,15 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// Collects `(key, value)` for every stored key that is a prefix of `key`,
   /// inclusive of an exact match, in root-to-`key` (ascending) order — the
   /// key-carrying form of [`ancestors`](Self::ancestors).
-  fn ancestor_entries<'k, K, I>(self, key: I) -> PathEntries<'a, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
+  fn ancestor_entries(self, mut key: impl Walk<C>) -> PathEntries<'a, C, V, A> {
     let mut found = Vec::new_in(self.allocator().clone());
     let mut acc: Vec<C, A> = Vec::new_in(self.allocator().clone());
     let mut node = self;
-    let mut key = key.peekable();
     loop {
       if let Some(v) = node.value() {
         found.push((acc.clone(), v));
       }
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => {
           acc.extend_from_slice(node.edges()[i].label());
           node = node.child(i);
@@ -332,14 +302,10 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// Iterates references to the values of every *strict* descendant of `key`, in
   /// key order.
   #[inline]
-  fn descendant_iter<'k, K, I>(self, key: I, max_remaining: usize) -> ValueIter<'a, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn descendant_iter(self, key: impl Walk<C>, max_remaining: usize) -> ValueIter<'a, P, C, V, A> {
     // `ValueIter` pops from the back, so the seed roots (collected in ascending
     // first-component order) are reversed to make the smallest subtree pop first.
-    let mut roots = self.descendant_roots::<K, _>(key);
+    let mut roots = self.descendant_roots(key);
     if roots.is_empty() {
       return ValueIter::from_stack(roots, 0);
     }
@@ -349,12 +315,8 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
 
   /// Returns the subtree roots whose union is exactly the *strict* descendants of
   /// `key` (the value at `key` itself is excluded).
-  fn descendant_roots<'k, K, I>(self, key: I) -> Vec<Target<'a, P, C, V, A>, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    let edges = self.descendant_edges::<K, _>(key);
+  fn descendant_roots(self, key: impl Walk<C>) -> Vec<Target<'a, P, C, V, A>, A> {
+    let edges = self.descendant_edges(key);
     collect_in(edges.iter().map(Edge::target), self.allocator().clone())
   }
 
@@ -362,10 +324,7 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// its value. A node's own value precedes all its descendants, so the minimum is
   /// found by taking each node's value if present, else descending into its
   /// smallest (first) child.
-  fn minimum(self) -> Option<(Vec<C, A>, &'a V)>
-  where
-    C: Clone,
-  {
+  fn minimum(self) -> Option<(Vec<C, A>, &'a V)> {
     let mut node = self;
     let mut key: Vec<C, A> = Vec::new_in(self.allocator().clone());
     loop {
@@ -385,10 +344,7 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// its value. Every descendant outranks a node's own value, so the maximum lives
   /// in the largest (last) child whenever one exists, and is a node's own value
   /// only at a childless leaf.
-  fn maximum(self) -> Option<(Vec<C, A>, &'a V)>
-  where
-    C: Clone,
-  {
+  fn maximum(self) -> Option<(Vec<C, A>, &'a V)> {
     let mut node = self;
     let mut key: Vec<C, A> = Vec::new_in(self.allocator().clone());
     loop {
@@ -408,16 +364,12 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// Iterates references to the values of every *strict* descendant of `key`, in
   /// reverse key order.
   #[inline]
-  fn descendant_rev_iter<'k, K, I>(
+  fn descendant_rev_iter(
     self,
-    key: I,
+    key: impl Walk<C>,
     max_remaining: usize,
-  ) -> RevValueIter<'a, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    let roots = self.descendant_roots::<K, _>(key);
+  ) -> RevValueIter<'a, P, C, V, A> {
+    let roots = self.descendant_roots(key);
     let max_remaining = if roots.is_empty() { 0 } else { max_remaining };
     RevValueIter::from_nodes(roots, max_remaining)
   }
@@ -431,10 +383,7 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     lower: Bound<Vec<C, A>>,
     upper: Bound<Vec<C, A>>,
     max_remaining: usize,
-  ) -> RangeIter<'a, P, C, V, A>
-  where
-    C: Clone,
-  {
+  ) -> RangeIter<'a, P, C, V, A> {
     let mut front = Vec::new_in(self.allocator().clone());
     let key = Vec::new_in(self.allocator().clone());
     match &lower {
@@ -461,10 +410,7 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     lower: Bound<Vec<C, A>>,
     upper: Bound<Vec<C, A>>,
     max_remaining: usize,
-  ) -> RevRangeIter<'a, P, C, V, A>
-  where
-    C: Clone,
-  {
+  ) -> RevRangeIter<'a, P, C, V, A> {
     let mut stack = Vec::new_in(self.allocator().clone());
     let key = Vec::new_in(self.allocator().clone());
     match &upper {
@@ -485,15 +431,10 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// (inclusive of the key itself): the one reached when `key` is fully consumed at the
   /// end of an edge, or the end of the edge when `key` ends mid-edge. `None` if no key
   /// has `key` as a prefix.
-  fn prefix_top<'k, K, I>(self, key: I) -> Option<Target<'a, P, C, V, A>>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  fn prefix_top(self, mut key: impl Walk<C>) -> Option<Target<'a, P, C, V, A>> {
     let mut node = self;
-    let mut key = key.peekable();
     loop {
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => node = node.child(i),
         Step::End => return Some(Target::Node(node)),
         // `key` ends mid-edge: all that the edge leads to carries the prefix.
@@ -507,16 +448,12 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
   /// value at `key` itself**, in key order (the node-inclusive mirror of
   /// [`descendant_iter`](Self::descendant_iter)).
   #[inline]
-  fn descendant_iter_inclusive<'k, K, I>(
+  fn descendant_iter_inclusive(
     self,
-    key: I,
+    key: impl Walk<C>,
     max_remaining: usize,
-  ) -> ValueIter<'a, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    let Some(top) = self.prefix_top::<K, _>(key) else {
+  ) -> ValueIter<'a, P, C, V, A> {
+    let Some(top) = self.prefix_top(key) else {
       return ValueIter::empty(self.allocator().clone());
     };
     ValueIter::from_stack(collect_in([top], self.allocator().clone()), max_remaining)
@@ -524,17 +461,15 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
 
   /// Descends to the subtree root covering entries with `key` as a prefix.
   /// Returns `None` if no stored key has `key` as a prefix.
-  fn prefix_anchor<'k, K, I>(self, key: I, inclusive: bool) -> Option<PrefixAnchor<'a, P, C, V, A>>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
+  fn prefix_anchor(
+    self,
+    mut key: impl Walk<C>,
+    inclusive: bool,
+  ) -> Option<PrefixAnchor<'a, P, C, V, A>> {
     let mut node = self;
     let mut acc: Vec<C, A> = Vec::new_in(self.allocator().clone());
-    let mut key = key.peekable();
     loop {
-      match find::<K, _, _, _, _>(node, &mut key) {
+      match find(node, &mut key) {
         Step::Down(i) => {
           acc.extend_from_slice(node.edges()[i].label());
           node = node.child(i);
@@ -568,18 +503,13 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
 
   /// Forward `(key, value)` cursor over the entries having `key` as a prefix
   /// (node-`inclusive`, or strict), in ascending key order.
-  fn prefix_range_iter<'k, K, I>(
+  fn prefix_range_iter(
     self,
-    key: I,
+    key: impl Walk<C>,
     inclusive: bool,
     max_remaining: usize,
-  ) -> RangeIter<'a, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
-    let Some(anchor) = self.prefix_anchor::<K, _>(key, inclusive) else {
+  ) -> RangeIter<'a, P, C, V, A> {
+    let Some(anchor) = self.prefix_anchor(key, inclusive) else {
       return RangeIter::empty(self.allocator().clone());
     };
     let front = match anchor.top {
@@ -605,18 +535,13 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
 
   /// Reverse `(key, value)` cursor over the entries having `key` as a prefix
   /// (node-`inclusive`, or strict), in descending key order.
-  fn prefix_rev_range_iter<'k, K, I>(
+  fn prefix_rev_range_iter(
     self,
-    key: I,
+    key: impl Walk<C>,
     inclusive: bool,
     max_remaining: usize,
-  ) -> RevRangeIter<'a, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
-    let Some(anchor) = self.prefix_anchor::<K, _>(key, inclusive) else {
+  ) -> RevRangeIter<'a, P, C, V, A> {
+    let Some(anchor) = self.prefix_anchor(key, inclusive) else {
       return RevRangeIter::empty(self.allocator().clone());
     };
     let stack = match anchor.top {
@@ -721,33 +646,25 @@ where
 
 impl<P, C, V, A> Root<P, C, V, A>
 where
-  C: Ord,
+  C: Component,
   P: Counter,
   A: Allocator,
 {
   /// Returns a reference to the value stored at exactly `key`, if any.
   #[inline]
-  pub(crate) fn get<'k, K, I>(&self, key: I) -> Option<&V>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    self.top()?.get::<K, _>(key)
+  pub(crate) fn get(&self, key: impl Walk<C>) -> Option<&V> {
+    self.top()?.get(key)
   }
 
   /// Returns the value of the deepest stored prefix of `key`; `inclusive` decides
   /// whether an exact match is its own ancestor.
   #[inline]
-  pub(crate) fn ancestor<'k, K, I>(&self, key: I, inclusive: bool) -> Option<&V>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
-    self.top()?.ancestor::<K, _>(key, inclusive)
+  pub(crate) fn ancestor(&self, key: impl Walk<C>, inclusive: bool) -> Option<&V> {
+    self.top()?.ancestor(key, inclusive)
   }
 }
 
-impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
+impl<P: Counter, C: Component, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// Iterates references to every value in the trie, in key order.
   #[inline]
   pub(crate) fn values(&self) -> ExactValueIter<'_, P, C, V, A> {
@@ -759,45 +676,31 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
 
   /// Iterates references to the values of `key`'s ancestors (inclusive).
   #[inline]
-  pub(crate) fn ancestors<'a, 'k, K, I>(&'a self, key: I) -> SliceIter<'a, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  pub(crate) fn ancestors<'a>(&'a self, key: impl Walk<C>) -> SliceIter<'a, V, A> {
     match self.top() {
-      Some(root) => SliceIter::new(root.ancestors::<K, _>(key)),
+      Some(root) => SliceIter::new(root.ancestors(key)),
       None => SliceIter::new(Vec::new_in(self.alloc.clone())),
     }
   }
 
   /// Iterates references to the values of `key`'s strict descendants.
   #[inline]
-  pub(crate) fn descendants<'k, K, I>(&self, key: I) -> ValueIter<'_, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  pub(crate) fn descendants(&self, key: impl Walk<C>) -> ValueIter<'_, P, C, V, A> {
     match self.top() {
-      Some(root) => root.descendant_iter::<K, _>(key, self.len),
+      Some(root) => root.descendant_iter(key, self.len),
       None => ValueIter::empty(self.alloc.clone()),
     }
   }
 
   /// Returns the smallest key (component lexicographic order) and its value.
   #[inline]
-  pub(crate) fn minimum(&self) -> Option<(Vec<C, A>, &V)>
-  where
-    C: Clone,
-  {
+  pub(crate) fn minimum(&self) -> Option<(Vec<C, A>, &V)> {
     self.top()?.minimum()
   }
 
   /// Returns the largest key (component lexicographic order) and its value.
   #[inline]
-  pub(crate) fn maximum(&self) -> Option<(Vec<C, A>, &V)>
-  where
-    C: Clone,
-  {
+  pub(crate) fn maximum(&self) -> Option<(Vec<C, A>, &V)> {
     self.top()?.maximum()
   }
 
@@ -813,13 +716,9 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// Iterates references to the values of `key`'s strict descendants, in reverse
   /// key order.
   #[inline]
-  pub(crate) fn descendants_rev<'k, K, I>(&self, key: I) -> RevValueIter<'_, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  pub(crate) fn descendants_rev(&self, key: impl Walk<C>) -> RevValueIter<'_, P, C, V, A> {
     match self.top() {
-      Some(root) => root.descendant_rev_iter::<K, _>(key, self.len),
+      Some(root) => root.descendant_rev_iter(key, self.len),
       None => RevValueIter::empty(self.alloc.clone()),
     }
   }
@@ -831,10 +730,7 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     &self,
     lower: Bound<Vec<C, A>>,
     upper: Bound<Vec<C, A>>,
-  ) -> RangeIter<'_, P, C, V, A>
-  where
-    C: Clone,
-  {
+  ) -> RangeIter<'_, P, C, V, A> {
     match self.top() {
       Some(root) => root.range_iter(lower, upper, self.len),
       None => RangeIter::empty(self.alloc.clone()),
@@ -848,10 +744,7 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
     &self,
     lower: Bound<Vec<C, A>>,
     upper: Bound<Vec<C, A>>,
-  ) -> RevRangeIter<'_, P, C, V, A>
-  where
-    C: Clone,
-  {
+  ) -> RevRangeIter<'_, P, C, V, A> {
     match self.top() {
       Some(root) => root.rev_range_iter(lower, upper, self.len),
       None => RevRangeIter::empty(self.alloc.clone()),
@@ -862,13 +755,9 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// value at `key` itself** (the node-inclusive mirror of
   /// [`descendants`](Self::descendants)).
   #[inline]
-  pub(crate) fn descendants_inclusive<'k, K, I>(&self, key: I) -> ValueIter<'_, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-  {
+  pub(crate) fn descendants_inclusive(&self, key: impl Walk<C>) -> ValueIter<'_, P, C, V, A> {
     match self.top() {
-      Some(root) => root.descendant_iter_inclusive::<K, _>(key, self.len),
+      Some(root) => root.descendant_iter_inclusive(key, self.len),
       None => ValueIter::empty(self.alloc.clone()),
     }
   }
@@ -876,18 +765,13 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// Forward `(key, value)` cursor over the entries having `key` as a prefix
   /// (node-`inclusive`, or strict), ascending.
   #[inline]
-  pub(crate) fn prefix_entries<'k, K, I>(
+  pub(crate) fn prefix_entries(
     &self,
-    key: I,
+    key: impl Walk<C>,
     inclusive: bool,
-  ) -> RangeIter<'_, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
+  ) -> RangeIter<'_, P, C, V, A> {
     match self.top() {
-      Some(root) => root.prefix_range_iter::<K, _>(key, inclusive, self.len),
+      Some(root) => root.prefix_range_iter(key, inclusive, self.len),
       None => RangeIter::empty(self.alloc.clone()),
     }
   }
@@ -895,18 +779,13 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// Reverse `(key, value)` cursor over the entries having `key` as a prefix
   /// (node-`inclusive`, or strict), descending.
   #[inline]
-  pub(crate) fn prefix_entries_rev<'k, K, I>(
+  pub(crate) fn prefix_entries_rev(
     &self,
-    key: I,
+    key: impl Walk<C>,
     inclusive: bool,
-  ) -> RevRangeIter<'_, P, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
+  ) -> RevRangeIter<'_, P, C, V, A> {
     match self.top() {
-      Some(root) => root.prefix_rev_range_iter::<K, _>(key, inclusive, self.len),
+      Some(root) => root.prefix_rev_range_iter(key, inclusive, self.len),
       None => RevRangeIter::empty(self.alloc.clone()),
     }
   }
@@ -914,14 +793,9 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
   /// Collects `(key, value)` for every stored key that is a prefix of `key`
   /// (inclusive), in root-to-`key` order.
   #[inline]
-  pub(crate) fn ancestor_entries<'k, K, I>(&self, key: I) -> PathEntries<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized + 'k,
-    I: Iterator<Item = K::Component<'k>>,
-    C: Clone,
-  {
+  pub(crate) fn ancestor_entries(&self, key: impl Walk<C>) -> PathEntries<'_, C, V, A> {
     match self.top() {
-      Some(root) => root.ancestor_entries::<K, _>(key),
+      Some(root) => root.ancestor_entries(key),
       None => Vec::new_in(self.alloc.clone()),
     }
   }
@@ -931,7 +805,7 @@ impl<P: Counter, C: Ord, V, A: Allocator + Clone> Root<P, C, V, A> {
 #[cfg_attr(fuzzing, allow(dead_code, reason = "the fuzzer needs only some of it"))]
 impl<P, C, V, A> Root<P, C, V, A>
 where
-  C: Ord,
+  C: Component,
   P: Counter,
   A: Allocator,
 {
@@ -1446,6 +1320,15 @@ where
   a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// The order in which a trie has these two keys.
+fn order_keys<C: Component>(a: &[C], b: &[C]) -> Ordering {
+  let common = common_len(a, b);
+  match (a.get(common), b.get(common)) {
+    (Some(a), Some(b)) => a.order(b),
+    (a, b) => a.is_some().cmp(&b.is_some()),
+  }
+}
+
 /// Reserve the full path once, using the allocator carried by the parent key.
 fn key_with_label<C: Clone, A: Allocator + Clone>(prefix: &Vec<C, A>, label: &[C]) -> Vec<C, A> {
   let len = prefix
@@ -1786,20 +1669,20 @@ where
 }
 
 #[inline]
-fn within_upper<C: Ord, A: Allocator>(key: &[C], upper: &Bound<Vec<C, A>>) -> bool {
+fn within_upper<C: Component, A: Allocator>(key: &[C], upper: &Bound<Vec<C, A>>) -> bool {
   match upper {
     Bound::Unbounded => true,
-    Bound::Included(ub) => key.cmp(ub.as_slice()) != Ordering::Greater,
-    Bound::Excluded(ub) => key.cmp(ub.as_slice()) == Ordering::Less,
+    Bound::Included(ub) => order_keys(key, ub).is_le(),
+    Bound::Excluded(ub) => order_keys(key, ub).is_lt(),
   }
 }
 
 #[inline]
-fn within_lower<C: Ord, A: Allocator>(key: &[C], lower: &Bound<Vec<C, A>>) -> bool {
+fn within_lower<C: Component, A: Allocator>(key: &[C], lower: &Bound<Vec<C, A>>) -> bool {
   match lower {
     Bound::Unbounded => true,
-    Bound::Included(lb) => key.cmp(lb.as_slice()) != Ordering::Less,
-    Bound::Excluded(lb) => key.cmp(lb.as_slice()) == Ordering::Greater,
+    Bound::Included(lb) => order_keys(key, lb).is_ge(),
+    Bound::Excluded(lb) => order_keys(key, lb).is_gt(),
   }
 }
 
@@ -1811,7 +1694,7 @@ fn push_frame_to_back<'a, P, C, V, A>(
   upper: &Bound<Vec<C, A>>,
   frame: RangeFrame<'a, P, C, V, A>,
 ) where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -1832,7 +1715,7 @@ fn push_frame_to_back<'a, P, C, V, A>(
       };
       let shared = common_len(&key, ub);
       if shared < key.len() {
-        if shared < ub.len() && key[shared] < ub[shared] {
+        if shared < ub.len() && key[shared].order(&ub[shared]).is_lt() {
           back.push(RangeFrame::Node { node, key });
         }
         return;
@@ -1901,7 +1784,7 @@ where
 
 impl<'a, P, C, V, A> Iterator for RangeIter<'a, P, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -1992,7 +1875,7 @@ where
               let ub = ub.as_slice();
               let shared = common_len(key, ub);
               if shared < key.len() {
-                if shared < ub.len() && key[shared] < ub[shared] {
+                if shared < ub.len() && key[shared].order(&ub[shared]).is_lt() {
                   lower += own + children;
                   if children > 0 {
                     exact = false;
@@ -2093,7 +1976,7 @@ where
 
 impl<P, C, V, A> DoubleEndedIterator for RangeIter<'_, P, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -2180,7 +2063,7 @@ where
 
 impl<P, C, V, A> FusedIterator for RangeIter<'_, P, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -2201,7 +2084,7 @@ fn seed_lower<'a, P, C, V, A>(
   mut suffix: &[C],
   included: bool,
 ) where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -2260,7 +2143,7 @@ fn seed_lower<'a, P, C, V, A>(
       }
       continue;
     }
-    if shared == suffix.len() || suffix[shared] < edge.label()[shared] {
+    if shared == suffix.len() || suffix[shared].order(&edge.label()[shared]).is_lt() {
       // The bound ends mid-edge or diverges below it. Include the entire subtree.
       key.extend_from_slice(edge.label());
       stack.push(RangeFrame::new(edge.target(), key));
@@ -2283,7 +2166,7 @@ fn seed_upper<'a, P, C, V, A>(
   mut suffix: &[C],
   included: bool,
 ) where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -2340,7 +2223,7 @@ fn seed_upper<'a, P, C, V, A>(
       }
       continue;
     }
-    if shared < suffix.len() && suffix[shared] > edge.label()[shared] {
+    if shared < suffix.len() && suffix[shared].order(&edge.label()[shared]).is_gt() {
       // The edge diverges below `upper`: the whole subtree is below it — include it.
       key.extend_from_slice(edge.label());
       stack.push(RangeFrame::new(edge.target(), key));
@@ -2403,7 +2286,7 @@ where
 
 impl<'a, P, C, V, A> Iterator for RevRangeIter<'a, P, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
@@ -2479,7 +2362,7 @@ where
               let lb = lb.as_slice();
               let shared = common_len(key, lb);
               if shared < key.len() {
-                if shared == lb.len() || key[shared] > lb[shared] {
+                if shared == lb.len() || key[shared].order(&lb[shared]).is_gt() {
                   lower += own + children;
                   if children > 0 {
                     exact = false;
@@ -2552,7 +2435,7 @@ where
 
 impl<P, C, V, A> FusedIterator for RevRangeIter<'_, P, C, V, A>
 where
-  C: Ord + Clone,
+  C: Component,
   P: Counter,
   A: Allocator + Clone,
 {
