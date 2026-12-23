@@ -3,7 +3,8 @@
 
 Builds the `icount` bench target for `base` and `head` on one machine with one
 shared `Cargo.lock`, single codegen unit (`CARGO_PROFILE_BENCH_CODEGEN_UNITS=1`),
-and target-scoped 64-byte function alignment (`-C llvm-args=-align-all-functions=6`).
+target-scoped 64-byte function alignment (`-C llvm-args=-align-all-functions=6`), and
+the allocator in `icount_malloc.c`, for which every request costs the same.
 
 Captures BOTH:
   1. Valgrind Callgrind (`Ir`, `Dr`, `Dw`, `D1mr`, `DLmr`, `Bc`, `Bcm`) via
@@ -63,15 +64,6 @@ HOST_OPTIONS = (
     if platform.machine() in ("aarch64", "arm64")
     else []
 )
-
-# What a request costs in glibc depends on the chunks that lie around: a large one
-# first merges all small ones that wait outside of the thread cache. With room for
-# all of them in that cache, a small request or release costs the same whatever the
-# setup of a case has left behind.
-CALLGRIND_ENV = {
-    **os.environ,
-    "GLIBC_TUNABLES": "glibc.malloc.tcache_count=65535",
-}
 
 # Maximum allowed discrepancy between Callgrind's `summary:` and `totals:` lines
 # on any event before treating the dump as damaged or truncated.
@@ -674,6 +666,19 @@ def resolve_shared_lock(head_tree: str, base_tree: str, repo_root: str, host_tri
             die(f"failed to resolve lockfile on {side_name}: {proc.stderr.strip()}")
 
 
+def build_allocator(work_dir: str) -> str:
+    """Compile the allocator for both binaries. `icount_malloc.c` says what it is for."""
+    source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icount_malloc.c")
+    built = os.path.join(work_dir, "icount_malloc.o")
+    if " " in built:
+        die(f"`{built}` goes into RUSTFLAGS and must not contain a space")
+    cmd = ["cc", "-O2", "-fPIC", "-fno-builtin", "-c", source, "-o", built]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(f"`{' '.join(cmd)}` failed ({proc.returncode}): {proc.stderr.strip()}")
+    return built
+
+
 def build_icount_binary(
     side: str,
     tree: str,
@@ -868,9 +873,7 @@ def run_callgrind_case(
             k_str,
         ]
         try:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout, env=CALLGRIND_ENV
-            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             die(f"valgrind timed out after {timeout:g}s on `{side}` `{case}` k={k}")
         if proc.returncode != 0:
@@ -992,6 +995,7 @@ def run_icount(args: argparse.Namespace) -> int:
         host_triple = detect_host_triple()
         host_facts = collect_host_facts()
         resolve_shared_lock(head_tree, base_tree, repo_root, host_triple)
+        rustflags = f"{args.rustflags} -C link-arg={build_allocator(work_dir)}"
 
         base_built = build_icount_binary(
             "base",
@@ -999,7 +1003,7 @@ def run_icount(args: argparse.Namespace) -> int:
             base_pkg,
             os.path.join(work_dir, "target-base"),
             host_triple,
-            args.rustflags,
+            rustflags,
             args.cargo_features,
         )
         head_built = build_icount_binary(
@@ -1008,7 +1012,7 @@ def run_icount(args: argparse.Namespace) -> int:
             head_pkg,
             os.path.join(work_dir, "target-head"),
             host_triple,
-            args.rustflags,
+            rustflags,
             args.cargo_features,
         )
         if os.path.samefile(base_built, head_built):
@@ -1048,7 +1052,7 @@ def run_icount(args: argparse.Namespace) -> int:
                     head_pkg,
                     os.path.join(work_dir, "target-base"),
                     host_triple,
-                    args.rustflags,
+                    rustflags,
                     args.cargo_features,
                 )
                 if os.path.samefile(base_built, head_built):
