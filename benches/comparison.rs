@@ -29,7 +29,7 @@ use qp_trie::Trie as QpTrie;
 use radix_trie::{Trie as RadixTrie, TrieCommon};
 use rpds::RedBlackTreeMap;
 
-use iradix::{Utf8, unsync::Radix};
+use iradix::{Scratch, Utf8, unsync::Radix};
 
 /// The two key sizes every group is parameterized over.
 const SIZES: [usize; 2] = [1_000, 10_000];
@@ -582,6 +582,74 @@ fn bench_iter(c: &mut Criterion) {
   group.finish();
 }
 
+/// `range_10` — the first ten entries from each key on, with their keys. The other maps
+/// lend the keys that they hold. `iradix` puts each one together and gives it back as a
+/// `Vec`, and `iradix_scan` lends it.
+fn bench_range_10(c: &mut Criterion) {
+  /// Sums up ten entries from each key on.
+  macro_rules! from_each {
+    ($keys:ident, |$from:ident| $range:expr) => {{
+      let mut sum = 0u64;
+      for $from in $keys {
+        for (key, value) in $range.take(10) {
+          sum += black_box(key).len() as u64 + *value;
+        }
+      }
+      black_box(sum)
+    }};
+  }
+
+  let mut group = c.benchmark_group("range_10");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      let iradix = build_iradix(&keys);
+      group.bench_with_input(id("iradix"), &keys, |b, keys| {
+        b.iter(|| from_each!(keys, |from| iradix.range::<Vec<u8>, _>(from..)));
+      });
+      group.bench_with_input(id("iradix_scan"), &keys, |b, keys| {
+        let mut scratch = Scratch::new();
+        b.iter(|| {
+          let mut sum = 0u64;
+          for from in keys {
+            let mut scan = iradix.scan::<Vec<u8>, _, _>(from.., &mut scratch).unwrap();
+            for _ in 0..10 {
+              let Some((key, value)) = scan.try_next().unwrap() else {
+                break;
+              };
+              sum += black_box(key).len() as u64 + *value;
+            }
+          }
+          black_box(sum)
+        });
+      });
+
+      let im = build_im(&keys);
+      group.bench_with_input(id("im"), &keys, |b, keys| {
+        b.iter(|| from_each!(keys, |from| im.range::<_, Vec<u8>>(from..)));
+      });
+
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| from_each!(keys, |from| imbl.range::<_, Vec<u8>>(from..)));
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| from_each!(keys, |from| rpds.range::<Vec<u8>, _>(from..)));
+      });
+
+      let btree = build_btree(&keys);
+      group.bench_with_input(id("btreemap"), &keys, |b, keys| {
+        b.iter(|| from_each!(keys, |from| btree.range::<Vec<u8>, _>(from..)));
+      });
+    }
+  }
+  group.finish();
+}
+
 /// `remove` — remove all N keys from a pre-built map. For the persistent maps
 /// (`iradix`, `im`, `imbl`, `rpds`), each iteration clones a living populated
 /// map in O(1), so this measures removal under a living snapshot (copy-on-write
@@ -1058,6 +1126,7 @@ criterion::criterion_group!(
   bench_get_miss,
   bench_iter,
   bench_iter_arc,
+  bench_range_10,
   bench_remove,
   bench_remove_owned,
   bench_snapshot_insert,

@@ -23,7 +23,7 @@ mod driver {
     },
   };
 
-  use iradix::{BorrowedKey, Utf8, unsync::Radix};
+  use iradix::{BorrowedKey, Scratch, Utf8, unsync::Radix};
 
   const KEY_COUNT: usize = 256;
   const PATHS_PER_MODULE: usize = 16;
@@ -508,6 +508,48 @@ mod driver {
     range_10(&ctx.path_map, black_box(ctx.path_keys.as_slice()))
   }
 
+  /// [`range_10`] with lent keys, in the same memory for all ranges.
+  fn scan_10(map: &Radix<u8, u64>, keys: &[Vec<u8>]) -> u64 {
+    let mut scratch = Scratch::new();
+    let mut sum = 0u64;
+    for from in keys.iter().step_by(8) {
+      let mut scan = map.scan::<Vec<u8>, _, _>(from.., &mut scratch).unwrap();
+      for _ in 0..10 {
+        let Some((k, v)) = scan.try_next().unwrap() else {
+          break;
+        };
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_scan_10_random(ctx: &Context) -> u64 {
+    scan_10(&ctx.random_map, black_box(ctx.random_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_scan_10_paths(ctx: &Context) -> u64 {
+    scan_10(&ctx.path_map, black_box(ctx.path_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_prefix_walk_lent_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.path_prefixes.as_slice()) {
+      let mut walk = ctx.path_map.walk_prefix(prefix.as_slice());
+      while let Some((k, v)) = walk.next_ref() {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
   #[inline(never)]
   fn row_prefix_walk_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
@@ -660,6 +702,21 @@ mod driver {
       func: row_range_10_paths,
     },
     Case {
+      name: "scan_10/random",
+      expect_zero_alloc: false,
+      func: row_scan_10_random,
+    },
+    Case {
+      name: "scan_10/paths",
+      expect_zero_alloc: false,
+      func: row_scan_10_paths,
+    },
+    Case {
+      name: "prefix_walk_lent/paths",
+      expect_zero_alloc: false,
+      func: row_prefix_walk_lent_paths,
+    },
+    Case {
       name: "prefix_walk/paths",
       expect_zero_alloc: false,
       func: row_prefix_walk_paths,
@@ -719,9 +776,9 @@ mod driver {
       | "remove_owned/random"
       | "remove_owned/paths" => value_sum,
       "get_miss/random" | "get_miss/paths" => 0,
-      "range_10/random" => ten_from_every_eighth(&ctx.random_keys),
-      "range_10/paths" => ten_from_every_eighth(&ctx.path_keys),
-      "prefix_walk/paths" => value_sum.wrapping_add(path_len_sum),
+      "range_10/random" | "scan_10/random" => ten_from_every_eighth(&ctx.random_keys),
+      "range_10/paths" | "scan_10/paths" => ten_from_every_eighth(&ctx.path_keys),
+      "prefix_walk/paths" | "prefix_walk_lent/paths" => value_sum.wrapping_add(path_len_sum),
       "prefix_descendants/paths" => value_sum,
       "snapshot_insert/paths" | "snapshot_insert/segments" => {
         (SNAPSHOT_INNER * (KEY_COUNT + 1)) as u64

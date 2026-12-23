@@ -21,7 +21,8 @@ Contenders: `iradix`, [`radix_trie`](https://docs.rs/radix_trie),
 `std::collections::BTreeMap`.
 
 Groups: `insert` (build the map), `get_hit`, `get_miss`, `iter` (full ordered
-traversal), `remove`, and `snapshot_insert` (clone the map, then insert one key — the
+traversal), `range_10` (the first ten entries from each key on, only for the maps that
+have a range), `remove`, and `snapshot_insert` (clone the map, then insert one key — the
 persistent-structural-sharing angle; only the meaningfully-cloneable maps `iradix` /
 `im` / `BTreeMap` are included).
 
