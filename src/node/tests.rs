@@ -1,4 +1,8 @@
-use super::{ArcKind, Counter, Edge, Label, Link, Node, RcKind, Root, label::LABEL_INLINE};
+use super::{
+  ArcKind, Counter, Edge, Link, RcKind, Root,
+  label::{LABEL_INLINE, Label},
+  store::{Change, Loose},
+};
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::Cell,
@@ -10,6 +14,8 @@ use std::{
   rc::Rc,
 };
 
+mod edits;
+mod failures;
 #[cfg(loom)]
 mod interleavings;
 mod teardown;
@@ -119,7 +125,11 @@ fn compact_ownership_and_labels() {
 
 /// A link to a node that has only a value.
 fn owner<P: Counter, V, A: Allocator + Clone>(value: V, alloc: &A) -> Link<P, u8, V, A> {
-  Link::new_in(Node::leaf(value, alloc), alloc.clone())
+  Link::leaf(value, alloc).unwrap()
+}
+
+fn label_of<C, A: Allocator>(items: impl IntoIterator<Item = C>, alloc: A) -> Label<C, A> {
+  Label::from_iter_in(items, alloc).unwrap()
 }
 
 fn check_owners<P: Counter>() {
@@ -127,44 +137,24 @@ fn check_owners<P: Counter>() {
   let mut a = owner::<P, _, _>(11u64, &alloc);
   assert_eq!(a.strong_count(), 1);
   assert!(a.is_ours());
-  a.get_mut().unwrap().value = Some(12);
   let before = alloc.stats.clones.get();
-  a.make_mut_in(&alloc).value = Some(13);
+  assert_eq!(a.replace_value(Some(13)), Some(11));
   assert_eq!(alloc.stats.clones.get(), before);
-  let mut b = a.clone();
+
+  let b = a.clone();
   assert_eq!(a.strong_count(), 2);
   assert!(a.ptr_eq(&b));
   assert!(!a.is_ours());
-  assert!(a.get_mut().is_none());
-  b.make_mut_in(&alloc).value = Some(14);
-  assert_eq!((a.value, b.value), (Some(13), Some(14)));
-  assert!(!a.ptr_eq(&b));
-  assert_eq!(a.strong_count(), 1);
-  assert_eq!(b.strong_count(), 1);
-  assert_eq!(alloc.stats.live.get(), 2);
-  drop((a, b));
-  alloc.assert_empty();
+  // A shared node is never changed.
+  assert!(catch_unwind(AssertUnwindSafe(|| a.replace_value(None))).is_err());
+  assert_eq!(a.node().value(), Some(&13));
 
-  struct PanicClone;
-  impl Clone for PanicClone {
-    fn clone(&self) -> Self {
-      panic!("clone");
-    }
-  }
-  let mut original = owner::<P, _, _>(PanicClone, &alloc);
-  original.make_mut_in(&alloc);
-  let snapshot = original.clone();
-  assert!(
-    catch_unwind(AssertUnwindSafe(|| {
-      original.make_mut_in(&alloc);
-    }))
-    .is_err()
-  );
-  assert!(original.ptr_eq(&snapshot));
-  assert_eq!(original.strong_count(), 2);
-  drop(snapshot);
-  assert!(original.get_mut().is_some());
-  drop(original);
+  let c = a.copy(Some(14), Change::None, &alloc).unwrap();
+  assert_eq!((b.node().value(), c.node().value()), (Some(&13), Some(&14)));
+  assert!(!a.ptr_eq(&c));
+  assert_eq!((a.strong_count(), c.strong_count()), (2, 1));
+  assert_eq!(alloc.stats.live.get(), 2);
+  drop((a, b, c));
   alloc.assert_empty();
 
   let drops = Cell::new(0);
@@ -194,7 +184,7 @@ fn large_allocator_unwind_releases_owner_and_heap_label() {
   fn check<P: Counter>() {
     let alloc = LargeAlloc::default();
     let drops = Cell::new(0);
-    let label = Label::from_iter_in(
+    let label = label_of(
       (0..=LABEL_INLINE).map(|id| Tracked::new(id, &drops, Some(0))),
       alloc.clone(),
     );
@@ -211,28 +201,35 @@ fn large_allocator_unwind_releases_owner_and_heap_label() {
 }
 
 #[test]
-fn inserting_into_shrunk_indexed_node_grows_firsts_and_stays_synced() {
-  type TestNode = Node<RcKind, u8, u8, BigAlloc>;
+fn the_index_follows_every_edge() {
   let alloc = BigAlloc::default();
-  let mut node = TestNode::leaf(0, &alloc);
-  let edge = |i| Edge::<RcKind, u8, u8, _> {
-    label: Label::from_iter_in([i], alloc.clone()),
-    child: Link::new_in(TestNode::leaf(i, &alloc), alloc.clone()),
-  };
-  for i in 0..9 {
-    let update = node.firsts_with_inserted(i, i as u8);
-    node.insert_child_edge(i, edge(i as u8), update);
-  }
-  // Force the packed index to reallocate on the next splice while children fits.
-  node.children.reserve(1);
-  node.firsts.shrink_to_fit();
-  let next = edge(9);
-  let update = node.firsts_with_inserted(9, 9);
-  node.insert_child_edge(9, next, update);
-  assert!(node.firsts_synced());
-  assert_eq!(node.children.len(), 10);
-  for i in 0..10 {
-    assert_eq!(node.get::<[u8], _>([i].iter()), Some(&i));
+  let edge = |c| Loose::<RcKind, _, _, _>::leaf(label_of([c], alloc.clone()), c, &alloc).unwrap();
+  let mut node = Link::with_room(0, &alloc).unwrap();
+  // In at both ends and in the middle, past the border of the index and back, twice.
+  for _ in 0..2 {
+    for (len, c) in [0u8, 200, 100, 50, 150, 25, 75, 125, 175, 12, 37, 62]
+      .into_iter()
+      .enumerate()
+    {
+      let at = node.node().search_owned(&c).unwrap_err();
+      node.insert_edge(at, edge(c)).unwrap();
+      assert_eq!(node.node().len(), len + 1);
+      assert!(node.node().index_is_right());
+      assert_eq!(node.node().search::<[u8]>(&c), Ok(at));
+    }
+    let wide = node.copy(None, Change::None, &alloc).unwrap();
+    assert!(wide.node().index_is_right());
+    for (left, c) in [100u8, 0, 200, 37, 150, 12, 62, 25, 75, 125, 175, 50]
+      .into_iter()
+      .enumerate()
+    {
+      let at = node.node().search_owned(&c).unwrap();
+      drop(node.take_edge(at, &alloc));
+      assert_eq!(node.node().len(), 11 - left);
+      assert!(node.node().index_is_right());
+      assert_eq!(node.node().search_owned(&c), Err(at));
+    }
+    assert_eq!(wide.node().len(), 12);
   }
   drop(node);
   alloc.assert_empty();
@@ -267,29 +264,31 @@ fn last_allocator_clone_failure_preserves_root_identity_and_length() {
   let alloc = BigAlloc::default();
   let mut base = Tree::new_in(alloc.clone());
   check(&base, |work| {
-    work.insert::<[u8], _>(b"first".iter(), 1);
+    work.insert::<[u8], _>(b"first".iter(), 1).unwrap();
   });
-  base.insert::<[u8], _>(b"a".iter(), 1);
-  base.insert::<[u8], _>(b"abc".iter(), 2);
-  base.insert::<[u8], _>(b"abd".iter(), 3);
-  base.insert::<[u8], _>(b"xyz".iter(), 4);
+  base.insert::<[u8], _>(b"a".iter(), 1).unwrap();
+  base.insert::<[u8], _>(b"abc".iter(), 2).unwrap();
+  base.insert::<[u8], _>(b"abd".iter(), 3).unwrap();
+  base.insert::<[u8], _>(b"xyz".iter(), 4).unwrap();
   check(&base, |work| {
-    work.insert::<[u8], _>(b"abe".iter(), 5);
-  });
-  check(&base, |work| {
-    work.upsert_with::<[u8], _, _>(b"xz".iter(), |_| Some(5));
+    work.insert::<[u8], _>(b"abe".iter(), 5).unwrap();
   });
   check(&base, |work| {
-    work.remove_descendants::<[u8], _, _>(|| b"ab".iter());
+    work
+      .upsert_with::<[u8], _, _>(b"xz".iter(), |_| Some(5))
+      .unwrap();
   });
   check(&base, |work| {
-    work.delete_prefix::<[u8], _, _>(|| b"abc".iter());
+    work.remove_descendants::<[u8], _>(b"ab".iter()).unwrap();
   });
   check(&base, |work| {
-    drop(work.drain_descendants::<[u8], _, _>(|| b"ab".iter()));
+    work.delete_prefix::<[u8], _>(b"abc".iter()).unwrap();
   });
   check(&base, |work| {
-    drop(work.drain_prefix::<[u8], _, _>(|| b"abc".iter()));
+    drop(work.drain_descendants::<[u8], _>(b"ab".iter()).unwrap());
+  });
+  check(&base, |work| {
+    drop(work.drain_prefix::<[u8], _>(b"abc".iter()).unwrap());
   });
   drop(base);
   alloc.assert_empty();
@@ -301,14 +300,14 @@ fn labels_across_inline_boundary() {
   for n in 0..=64usize {
     let expected: Vec<_> = (0..n).collect();
     for label in [
-      Label::from_iter_in(0..n, alloc.clone()),
-      Label::from_iter_in((0..n).filter(|_| true), alloc.clone()),
-      Label::from_slice_cloned_in(&expected, alloc.clone()),
+      label_of(0..n, alloc.clone()),
+      label_of((0..n).filter(|_| true), alloc.clone()),
+      Label::from_slice_cloned_in(&expected, alloc.clone()).unwrap(),
     ] {
       assert_eq!(label.len(), n);
       assert_eq!(label.is_empty(), n == 0);
       assert_eq!(label.as_slice(), expected.as_slice());
-      let cloned = label.clone();
+      let cloned = label.try_clone().unwrap();
       assert_eq!(&*cloned, expected.as_slice());
       if n <= LABEL_INLINE {
         assert_eq!(alloc.stats.live.get(), 0);
@@ -326,13 +325,13 @@ fn reserve_keeps_inline_storage_spills_and_grows() {
     let alloc = BigAlloc::default();
     let drops = Cell::new(0);
     let parts = |range: core::ops::Range<usize>| {
-      Label::from_iter_in(range.map(|i| Tracked::new(i, &drops, None)), alloc.clone())
+      label_of(range.map(|i| Tracked::new(i, &drops, None)), alloc.clone())
     };
     let mut label = parts(0..len);
-    let tail = parts(len..len + additional);
+    let mut tail = parts(len..len + additional);
     let clones = alloc.stats.clones.get();
     assert_eq!(label.first_component().id, 0);
-    label.reserve(additional);
+    label.reserve(additional).unwrap();
     assert_eq!(alloc.stats.clones.get(), clones);
     assert_eq!(label.len(), len);
     assert_eq!(label.first_component().id, 0);
@@ -345,10 +344,10 @@ fn reserve_keeps_inline_storage_spills_and_grows() {
         (len + additional) * size_of::<Tracked<'_>>()
       );
     }
-    label.append_moved(tail);
+    label.append(&mut tail);
     assert!(label.iter().map(|item| item.id).eq(0..len + additional));
     assert_eq!(drops.get(), 0);
-    drop(label);
+    drop((label, tail));
     assert_eq!(drops.get(), len + additional);
     alloc.assert_empty();
   }
@@ -357,11 +356,11 @@ fn reserve_keeps_inline_storage_spills_and_grows() {
 #[test]
 fn reserve_reuses_heap_capacity_and_checks_overflow() {
   let alloc = BigAlloc::default();
-  let mut label = Label::with_capacity_in(32, alloc.clone());
-  label.append_moved(Label::from_iter_in(1u8..=12, alloc.clone()));
+  let mut label = Label::with_capacity_in(32, alloc.clone()).unwrap();
+  label.append(&mut label_of(1u8..=12, alloc.clone()));
   let ptr = label.as_ptr();
   let clones = alloc.stats.clones.get();
-  label.reserve(20);
+  label.reserve(20).unwrap();
   assert_eq!(alloc.stats.allocations.get(), 1);
   assert_eq!(alloc.stats.clones.get(), clones);
   assert_eq!(label.as_ptr(), ptr);
@@ -376,7 +375,7 @@ fn reserve_reuses_heap_capacity_and_checks_overflow() {
 fn reserve_overflow_preserves_the_initialized_prefix() {
   let alloc = BigAlloc::default();
   for len in [LABEL_INLINE, LABEL_INLINE + 1] {
-    let mut label = Label::from_iter_in(0..len, alloc.clone());
+    let mut label = label_of(0..len, alloc.clone());
     let live = alloc.stats.live.get();
     // Covers both usize addition overflow and Layout::array size overflow.
     assert!(catch_unwind(AssertUnwindSafe(|| label.reserve(usize::MAX))).is_err());
@@ -392,7 +391,7 @@ fn reserve_overflow_preserves_the_initialized_prefix() {
 fn first_component_rejects_empty_labels() {
   let alloc = BigAlloc::default();
   for capacity in [0, LABEL_INLINE + 1] {
-    let label = Label::<u8, _>::with_capacity_in(capacity, alloc.clone());
+    let label = Label::<u8, _>::with_capacity_in(capacity, alloc.clone()).unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| label.first_component())).is_err());
     drop(label);
     alloc.assert_empty();
@@ -407,25 +406,22 @@ fn reserve_zero_sized_and_overaligned_labels() {
   struct Aligned(usize);
 
   let alloc = BigAlloc::default();
-  let mut zst = Label::from_iter_in([Zst], alloc.clone());
-  zst.reserve(LABEL_INLINE);
-  zst.reserve(usize::MAX - 1);
-  zst.append_moved(Label::from_iter_in(
-    (0..LABEL_INLINE).map(|_| Zst),
-    alloc.clone(),
-  ));
+  let mut zst = label_of([Zst], alloc.clone());
+  zst.reserve(LABEL_INLINE).unwrap();
+  zst.reserve(usize::MAX - 1).unwrap();
+  zst.append(&mut label_of((0..LABEL_INLINE).map(|_| Zst), alloc.clone()));
   assert_eq!(zst.len(), LABEL_INLINE + 1);
   assert_eq!(zst.as_ptr().align_offset(128), 0);
   assert_eq!(alloc.stats.allocations.get(), 0);
   drop(zst);
   alloc.assert_empty();
 
-  let mut aligned = Label::from_iter_in((0..10).map(Aligned), alloc.clone());
+  let mut aligned = label_of((0..10).map(Aligned), alloc.clone());
   for start in [10, 20] {
-    aligned.reserve(10);
+    aligned.reserve(10).unwrap();
     assert_eq!(aligned.as_ptr().align_offset(128), 0);
     assert_eq!(aligned.first_component().0, 0);
-    aligned.append_moved(Label::from_iter_in(
+    aligned.append(&mut label_of(
       (start..start + 10).map(Aligned),
       alloc.clone(),
     ));
@@ -442,15 +438,22 @@ fn zero_sized_and_overaligned_labels() {
   struct Aligned(usize);
   let alloc = BigAlloc::default();
   for n in [0, 1, 16, 17, 33] {
-    let zst = Label::from_iter_in((0..n).map(|_| ()), alloc.clone());
-    let mut joined = Label::with_capacity_in(n * 2, alloc.clone());
-    joined.append_moved(zst.clone());
-    joined.append_moved(zst);
+    let mut zst = label_of((0..n).map(|_| ()), alloc.clone());
+    let mut joined = Label::with_capacity_in(n * 2, alloc.clone()).unwrap();
+    joined.append(&mut zst.try_clone().unwrap());
+    joined.append(&mut zst);
     assert_eq!(joined.len(), n * 2);
     assert_eq!(alloc.stats.live.get(), 0);
-    let aligned = Label::from_iter_in((0..n).filter(|_| true).map(Aligned), alloc.clone());
+    let aligned = label_of((0..n).filter(|_| true).map(Aligned), alloc.clone());
     assert_eq!(aligned.as_ptr().align_offset(128), 0);
-    assert!(aligned.clone().iter().map(|item| item.0).eq(0..n));
+    assert!(
+      aligned
+        .try_clone()
+        .unwrap()
+        .iter()
+        .map(|item| item.0)
+        .eq(0..n)
+    );
   }
   alloc.assert_empty();
 }
@@ -491,11 +494,11 @@ fn appending_moves_each_component_once() {
   for (left, right) in [(0, 0), (5, 6), (16, 1), (4, 20), (19, 5), (17, 21)] {
     let drops = Cell::new(0);
     let parts = |range: core::ops::Range<usize>| {
-      Label::from_iter_in(range.map(|i| Tracked::new(i, &drops, None)), alloc.clone())
+      label_of(range.map(|i| Tracked::new(i, &drops, None)), alloc.clone())
     };
-    let mut joined = Label::with_capacity_in(left + right, alloc.clone());
-    joined.append_moved(parts(0..left));
-    joined.append_moved(parts(left..left + right));
+    let mut joined = Label::with_capacity_in(left + right, alloc.clone()).unwrap();
+    joined.append(&mut parts(0..left));
+    joined.append(&mut parts(left..left + right));
     assert_eq!(drops.get(), 0);
     assert!(joined.iter().map(|item| item.id).eq(0..left + right));
     drop(joined);
@@ -507,10 +510,11 @@ fn appending_moves_each_component_once() {
 #[test]
 fn short_heap_label_can_move_back_inline() {
   let alloc = BigAlloc::default();
-  let mut heap = Label::with_capacity_in(LABEL_INLINE + 1, alloc.clone());
-  heap.append_moved(Label::from_slice_cloned_in(b"abc", alloc.clone()));
+  let mut heap = Label::with_capacity_in(LABEL_INLINE + 1, alloc.clone()).unwrap();
+  heap.append(&mut Label::from_slice_cloned_in(b"abc", alloc.clone()).unwrap());
   let mut inline = Label::new_in(alloc.clone());
-  inline.append_moved(heap);
+  inline.append(&mut heap);
+  drop(heap);
   assert_eq!(inline.as_slice(), b"abc");
   assert_eq!(alloc.stats.live.get(), 0);
   drop(inline);
@@ -535,9 +539,9 @@ fn iterator_and_spill_unwind_release_initialized_prefix() {
           Tracked::new(i, &drops, None)
         });
         if hide_hint {
-          Label::from_iter_in(items.filter(|_| true), alloc.clone())
+          label_of(items.filter(|_| true), alloc.clone())
         } else {
-          Label::from_iter_in(items, alloc.clone())
+          label_of(items, alloc.clone())
         }
       }))
       .is_err()
@@ -555,7 +559,7 @@ fn clone_and_drop_unwind_release_inline_and_heap_labels() {
     let source: Vec<_> = (0..len).map(|i| Tracked::new(i, &drops, None)).collect();
     assert!(
       catch_unwind(AssertUnwindSafe(|| {
-        Label::from_slice_cloned_in(&source, alloc.clone())
+        Label::from_slice_cloned_in(&source, alloc.clone()).unwrap()
       }))
       .is_err()
     );
@@ -565,7 +569,7 @@ fn clone_and_drop_unwind_release_inline_and_heap_labels() {
     assert_eq!(drops.get(), len + 3);
 
     let drops = Cell::new(0);
-    let label = Label::from_iter_in(
+    let label = label_of(
       (0..len).map(|i| Tracked::new(i, &drops, Some(3))),
       alloc.clone(),
     );
