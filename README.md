@@ -26,7 +26,7 @@ arbitrary sequence of *components*. Each mutation returns a logically new trie;
 unchanged subtrees are physically shared between versions, so a [`clone`] and a
 snapshot are O(1) and a write copies only the path it touches.
 
-Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
+Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
 `alloc`-only build have **zero external dependencies**.
 
 ## Highlights
@@ -96,14 +96,39 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
 
 ```toml
 [dependencies]
-iradix = "0.5"
+iradix = "0.6"
 ```
 
 For `no_std` (heap required):
 
 ```toml
 [dependencies]
-iradix = { version = "0.5", default-features = false, features = ["alloc"] }
+iradix = { version = "0.6", default-features = false, features = ["alloc"] }
+```
+
+## Strings
+
+A trie of strings is a `Radix<Utf8, V>`. It takes every `str`-like key and gives
+`String`s back. `next_ref` lends them instead, and `scan` does so in memory that you
+keep:
+
+```rust
+use iradix::{Scratch, Utf8, unsync::Radix};
+
+let mut users: Radix<Utf8, u32> = Radix::new();
+for (name, id) in [("ada", 1), ("adam", 2), ("bob", 3)] {
+  users.insert(name, id);
+}
+assert_eq!(users.minimum(), Some((String::from("ada"), &1)));
+
+let mut below = users.walk_prefix("ad");
+while let Some((name, id)) = below.next_ref() {
+  println!("{name} has the number {id}");
+}
+
+let mut scratch = Scratch::new();
+let mut scan = users.scan_prefix("b", &mut scratch).unwrap();
+assert_eq!(scan.try_next().unwrap(), Some(("bob", &3)));
 ```
 
 ## Borrowed component keys
@@ -182,6 +207,17 @@ cargo run --example sync
 `std` and `alloc` are independent (`std` does **not** imply `alloc`). The crate
 always needs the heap, so the bare no-feature configuration does not compile —
 build with at least `alloc`.
+
+## Limits
+
+- Keys can be nested to any depth. No operation takes more of the stack for a deep trie.
+- A node has its edges in one block. So an edit under a snapshot copies all edges of each
+  node on its way, 32 bytes for each, and counts one more link to each child. That is
+  little for most nodes, and about 8 KiB for one with an edge for every byte, such as the
+  root of a trie of random keys. A batch of edits pays it once.
+- A node does not give room back when it loses edges.
+- A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it.
+  Any other value, an `Arc` too, has a block of its own.
 
 ## Panic safety
 

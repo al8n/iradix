@@ -79,6 +79,17 @@ macro_rules! with_new_key {
 /// from the root to the place of the change. So a batch of edits is simply a sequence of
 /// calls. The cost of a snapshot includes cloning the allocator.
 ///
+/// [`shares_prefix`](Self::shares_prefix) says whether two versions still have the same
+/// entries below a key, by the nodes that they share.
+///
+/// # Limits
+///
+/// Keys can be nested to any depth: no operation takes more of the stack for a deep trie.
+/// A node has its edges in one block of memory, so an edit under a snapshot copies all
+/// edges of each node on its way, and a node does not give room back when it loses edges.
+/// A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it,
+/// and any other value has a block of its own.
+///
 /// # Bounds
 ///
 /// The struct itself puts no bound on `C`. All functions with a key ask for
