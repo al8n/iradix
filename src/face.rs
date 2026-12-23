@@ -1,22 +1,25 @@
 //! The trie as its users see it. This file is a module of [`crate::sync`] and once more of
 //! [`crate::unsync`], which say with `Kind` how the links to a node are counted.
 
-use std::{alloc::Global, vec::Vec};
+use std::{
+  alloc::Global,
+  vec::{IntoIter, Vec},
+};
 
 use core::{
   alloc::{AllocError, Allocator},
   fmt,
   iter::FusedIterator,
-  ops::{Bound, RangeBounds},
+  ops::{
+    Bound::{self, Included, Unbounded},
+    RangeBounds,
+  },
 };
 
 use super::Kind;
 use crate::{
-  Component, RadixKey,
-  node::{
-    DebugIter, ExactRevValueIter, ExactValueIter, IterWalk, RangeIter, RevRangeIter, RevValueIter,
-    Root, SliceIter, SliceWalk, ValueIter, collect_in, materialize_bound, or_abort,
-  },
+  Component, RadixKey, Scratch,
+  node::{AnyWalk, Cursor, IterWalk, NoRoom, Root, SliceWalk, or_abort},
 };
 
 /// Calls a function of the trie with the walk that fits the key.
@@ -62,19 +65,13 @@ macro_rules! with_new_key {
   };
 }
 
-/// An entry with its key as it is given back.
-#[inline]
-fn entry<C: Component, V, A: Allocator>((key, value): (Vec<C, A>, &V)) -> (C::Key<A>, &V) {
-  (C::into_key(key), value)
-}
-
 /// A generic, persistent (copy-on-write) radix trie.
 ///
 /// Keys decompose into stored components `C` via [`RadixKey`]. The allocator
 /// `A` defaults to `Global`. [`Radix::new_in`] selects the allocator for nodes,
-/// labels, traversal state, reconstructed keys and drained values. Cloning a
-/// snapshot or allocating a buffer requires `A: Clone`. Exact lookups and
-/// longest-prefix matches only borrow the trie.
+/// labels and drained values. Edits and snapshots require `A: Clone`. A read never asks
+/// that allocator for memory: exact lookups and longest-prefix matches need none, and an
+/// iterator and the keys that it gives back have theirs from the global allocator.
 ///
 /// A [`clone`](Clone::clone) is a snapshot: it is `O(1)`, shares all nodes with the
 /// original, and no later edit reaches it. An edit takes `&mut self`. It changes in place
@@ -86,8 +83,8 @@ fn entry<C: Component, V, A: Allocator>((key, value): (Vec<C, A>, &V)) -> (C::Ke
 ///
 /// The struct itself puts no bound on `C`. All functions with a key ask for
 /// `C: Component`, which every `Ord + Clone` type is, and edits for `V: Clone`. Reads
-/// return `&V`, and keys as `Vec<C, A>`, or as [`String`](std::string::String) where
-/// `C` is [`Utf8`](crate::Utf8).
+/// return `&V`, and keys as `Vec<C>`, or as [`String`](std::string::String) where `C` is
+/// [`Utf8`](crate::Utf8).
 pub struct Radix<C, V, A: Allocator = Global> {
   inner: Root<Kind, C, V, A>,
 }
@@ -206,246 +203,235 @@ where
   }
 }
 
-impl<C: Component, V, A: Allocator + Clone> Radix<C, V, A> {
-  /// Iterates `(key, value)` for every entry in the trie, in ascending key order,
-  /// reconstructing each key as a `Vec` of its components.
+/// Iterators give entries in the order of their keys, component by component, and from
+/// both ends: `.rev()` gives them in the opposite order.
+impl<C: Component, V, A: Allocator> Radix<C, V, A> {
+  /// Iterates over every entry.
   #[inline]
-  pub fn iter(&self) -> Range<'_, C, V, A> {
-    Range {
-      inner: self.inner.range(Bound::Unbounded, Bound::Unbounded),
-    }
+  pub fn iter(&self) -> Iter<'_, C, V, A> {
+    Iter::new(|cursor| cursor.start(&self.inner))
   }
 
-  /// Iterates every key in the trie, in ascending key order, reconstructing each
-  /// key as a `Vec` of its components.
+  /// Iterates over every key.
   #[inline]
   pub fn keys(&self) -> Keys<'_, C, V, A> {
-    Keys { inner: self.iter() }
+    Keys::new(|cursor| cursor.start(&self.inner))
   }
 
-  /// Iterates references to every value in the trie, in key order.
+  /// Iterates over every value, in the order of the keys. No key is put together.
   #[inline]
   pub fn values(&self) -> Values<'_, C, V, A> {
-    Values {
-      inner: self.inner.values(),
-    }
+    Values::new(|cursor| cursor.start(&self.inner))
   }
 
-  /// Iterates references to the values of every stored key that is a prefix of
-  /// `key`, **inclusive** of an exact match (root-to-`key` path).
-  #[inline]
-  pub fn ancestors<K>(&self, key: &K) -> Ancestors<'_, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    Ancestors {
-      inner: with_walk!(key, |walk| self.inner.ancestors(walk)),
-    }
-  }
-
-  /// Iterates references to the values of every *strict* descendant of `key`
-  /// (stored keys that strictly extend `key`; the value at `key` is excluded).
-  #[inline]
-  pub fn descendants<K>(&self, key: &K) -> Descendants<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    Descendants {
-      inner: with_walk!(key, |walk| self.inner.descendants(walk)),
-    }
-  }
-
-  /// Returns the smallest key (component lexicographic order) and its value, or
-  /// `None` if the trie is empty.
-  #[inline]
-  pub fn minimum(&self) -> Option<(C::Key<A>, &V)> {
-    self.inner.minimum().map(entry)
-  }
-
-  /// Returns the largest key (component lexicographic order) and its value, or
-  /// `None` if the trie is empty.
-  #[inline]
-  pub fn maximum(&self) -> Option<(C::Key<A>, &V)> {
-    self.inner.maximum().map(entry)
-  }
-
-  /// Iterates references to every value in the trie, in **reverse** key order
-  /// (the mirror of [`values`](Radix::values)).
-  #[inline]
-  pub fn values_rev(&self) -> RevValues<'_, C, V, A> {
-    RevValues {
-      inner: self.inner.values_rev(),
-    }
-  }
-
-  /// Iterates references to the values of every *strict* descendant of `key`, in
-  /// **reverse** key order (the mirror of [`descendants`](Radix::descendants)).
-  #[inline]
-  pub fn descendants_rev<K>(&self, key: &K) -> RevDescendants<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    RevDescendants {
-      inner: with_walk!(key, |walk| self.inner.descendants_rev(walk)),
-    }
-  }
-
-  /// Iterates `(key, value)` for every entry whose key lies within `range`, in
-  /// ascending key order, reconstructing each key as a `Vec` of its components.
+  /// Iterates over the entries whose keys lie within `range`.
   ///
-  /// Every [`Bound`] combination is honored on both ends:
-  /// `Included`/`Excluded`/`Unbounded`.
+  /// Each end can be included, excluded or open. If the lower bound is greater than the
+  /// upper one, or both are the same key and it is excluded, there are none.
   #[inline]
   pub fn range<K, R>(&self, range: R) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
     R: RangeBounds<K>,
   {
-    Range {
-      inner: self.inner.range(
-        materialize_bound(range.start_bound(), self.allocator()),
-        materialize_bound(range.end_bound(), self.allocator()),
-      ),
-    }
+    let (lower, upper) = bounds(&range);
+    Range::new(|cursor| or_abort(cursor.start_range(&self.inner, lower, upper)))
   }
 
-  /// Returns a forward cursor positioned at the first entry whose key is `>= key`,
-  /// then ascending (go-immutable-radix's `SeekLowerBound`). Equivalent to
-  /// [`range(key..)`](Radix::range), exposed under its own name for parity.
+  /// [`range`](Self::range) without the keys.
+  #[inline]
+  pub fn values_range<K, R>(&self, range: R) -> ValuesRange<'_, C, V, A>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    R: RangeBounds<K>,
+  {
+    let (lower, upper) = bounds(&range);
+    ValuesRange::new(|cursor| or_abort(cursor.start_range(&self.inner, lower, upper)))
+  }
+
+  /// Iterates over the entries whose keys are `>= key` (go-immutable-radix's
+  /// `SeekLowerBound`). The same as [`range(key..)`](Self::range).
   #[inline]
   pub fn seek_lower_bound<K>(&self, key: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    let lower: Vec<C, A> = collect_in(key.components().map(K::to_owned), self.allocator().clone());
-    Range {
-      inner: self.inner.range(Bound::Included(lower), Bound::Unbounded),
-    }
+    self.range::<K, _>((Included(key), Unbounded))
   }
 
-  /// Iterates references to the values of every descendant of `key`, **including
-  /// the value at `key` itself** — the node-inclusive form of
-  /// [`descendants`](Radix::descendants) (go-immutable-radix's `WalkPrefix`).
-  #[inline]
-  pub fn descendants_inclusive<K>(&self, key: &K) -> Descendants<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    Descendants {
-      inner: with_walk!(key, |walk| self.inner.descendants_inclusive(walk)),
-    }
-  }
-
-  /// Iterates `(key, value)` for every entry whose key lies within `range`, in
-  /// **descending** key order — the reverse of [`range`](Radix::range).
-  #[inline]
-  pub fn range_rev<K, R>(&self, range: R) -> RevRange<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-    R: RangeBounds<K>,
-  {
-    RevRange {
-      inner: self.inner.rev_range(
-        materialize_bound(range.start_bound(), self.allocator()),
-        materialize_bound(range.end_bound(), self.allocator()),
-      ),
-    }
-  }
-
-  /// Returns a **reverse** cursor positioned at the last entry whose key is
-  /// `<= key`, then descending (go-immutable-radix's `SeekReverseLowerBound`).
-  /// Equivalent to [`range_rev(..=key)`](Radix::range_rev), exposed under its own
-  /// name for parity with [`seek_lower_bound`](Radix::seek_lower_bound).
-  #[inline]
-  pub fn seek_reverse_lower_bound<K>(&self, key: &K) -> RevRange<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    let upper: Vec<C, A> = collect_in(key.components().map(K::to_owned), self.allocator().clone());
-    RevRange {
-      inner: self
-        .inner
-        .rev_range(Bound::Unbounded, Bound::Included(upper)),
-    }
-  }
-
-  /// Iterates `(key, value)` for every entry having `prefix` as a prefix, **including
-  /// the value at `prefix` itself**, ascending — go-immutable-radix's `WalkPrefix`;
-  /// the key-carrying form of [`descendants_inclusive`](Radix::descendants_inclusive).
+  /// Iterates over the entries whose keys begin with `prefix`, **including** `prefix`
+  /// itself (go-immutable-radix's `WalkPrefix`).
   #[inline]
   pub fn walk_prefix<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Range {
-      inner: with_walk!(prefix, |walk| self.inner.prefix_entries(walk, true)),
-    }
+    Range::new(|cursor| {
+      or_abort(with_walk!(prefix, |walk| cursor.start_prefix(
+        &self.inner,
+        walk,
+        true
+      )));
+    })
   }
 
-  /// The descending form of [`walk_prefix`](Radix::walk_prefix).
-  #[inline]
-  pub fn walk_prefix_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    RevRange {
-      inner: with_walk!(prefix, |walk| self.inner.prefix_entries_rev(walk, true)),
-    }
-  }
-
-  /// Iterates `(key, value)` for every *strict* descendant of `prefix`, ascending —
-  /// the key-carrying form of [`descendants`](Radix::descendants).
+  /// Iterates over the entries whose keys begin with `prefix` and are longer.
   #[inline]
   pub fn walk_prefix_strict<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    Range {
-      inner: with_walk!(prefix, |walk| self.inner.prefix_entries(walk, false)),
+    Range::new(|cursor| {
+      or_abort(with_walk!(prefix, |walk| cursor.start_prefix(
+        &self.inner,
+        walk,
+        false
+      )));
+    })
+  }
+
+  /// [`range`](Self::range) in memory that you keep for one scan after the other. It
+  /// lends the keys, and reports a full allocator.
+  ///
+  /// # Errors
+  ///
+  /// The allocator of `scratch` had no room.
+  #[inline]
+  pub fn scan<'s, K, R, B>(
+    &self,
+    range: R,
+    scratch: &'s mut Scratch<C, B>,
+  ) -> Result<Scan<'_, 's, C, V, A, B>, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    R: RangeBounds<K>,
+    B: Allocator + Clone,
+  {
+    let (lower, upper) = bounds(&range);
+    Scan::new(scratch, |cursor| {
+      cursor.start_range(&self.inner, lower, upper)
+    })
+  }
+
+  /// [`walk_prefix`](Self::walk_prefix) as a [`scan`](Self::scan).
+  ///
+  /// # Errors
+  ///
+  /// The allocator of `scratch` had no room.
+  #[inline]
+  pub fn scan_prefix<'s, K, B>(
+    &self,
+    prefix: &K,
+    scratch: &'s mut Scratch<C, B>,
+  ) -> Result<Scan<'_, 's, C, V, A, B>, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    B: Allocator + Clone,
+  {
+    Scan::new(scratch, |cursor| {
+      with_walk!(prefix, |walk| cursor.start_prefix(&self.inner, walk, true))
+    })
+  }
+
+  /// Iterates over the values of every *strict* descendant of `key`: of the keys that
+  /// begin with `key` and are longer.
+  #[inline]
+  pub fn descendants<K>(&self, key: &K) -> Descendants<'_, C, V, A>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Descendants::new(|cursor| {
+      or_abort(with_walk!(key, |walk| cursor.start_prefix(
+        &self.inner,
+        walk,
+        false
+      )));
+    })
+  }
+
+  /// Iterates over the values of every descendant of `key`, **including the value at
+  /// `key` itself**.
+  #[inline]
+  pub fn descendants_inclusive<K>(&self, key: &K) -> Descendants<'_, C, V, A>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Descendants::new(|cursor| {
+      or_abort(with_walk!(key, |walk| cursor.start_prefix(
+        &self.inner,
+        walk,
+        true
+      )));
+    })
+  }
+
+  /// Iterates over the values of every stored key that is a prefix of `key`,
+  /// **inclusive** of an exact match, from the shortest key on.
+  #[inline]
+  pub fn ancestors<K>(&self, key: &K) -> Ancestors<'_, V>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    let values = with_walk!(key, |walk| self.inner.ancestors(walk));
+    Ancestors {
+      inner: values.into_iter(),
     }
   }
 
-  /// The descending form of [`walk_prefix_strict`](Radix::walk_prefix_strict).
+  /// [`ancestors`](Self::ancestors) with their keys (go-immutable-radix's `WalkPath`).
   #[inline]
-  pub fn walk_prefix_strict_rev<K>(&self, prefix: &K) -> RevRange<'_, C, V, A>
+  pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V>
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    RevRange {
-      inner: with_walk!(prefix, |walk| self.inner.prefix_entries_rev(walk, false)),
+    let entries = with_walk!(key, |walk| self.inner.ancestor_entries(walk));
+    PathEntries {
+      inner: entries.into_iter(),
     }
   }
 
-  /// Iterates `(key, value)` for every stored key that is a prefix of `key`
-  /// (inclusive), in root-to-`key` order — go-immutable-radix's `WalkPath`; the
-  /// key-carrying form of [`ancestors`](Radix::ancestors).
+  /// Returns the smallest key and its value, or `None` if the trie is empty.
   #[inline]
-  pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    PathEntries::new(with_walk!(key, |walk| self.inner.ancestor_entries(walk)))
+  pub fn minimum(&self) -> Option<(C::Key, &V)> {
+    self.inner.minimum()
   }
 
-  /// The reverse (`key`-to-root) form of [`walk_path`](Radix::walk_path).
+  /// Returns the largest key and its value, or `None` if the trie is empty.
   #[inline]
-  pub fn walk_path_rev<K>(&self, key: &K) -> PathEntries<'_, C, V, A>
-  where
-    K: RadixKey<Owned = C> + ?Sized,
-  {
-    let mut entries = with_walk!(key, |walk| self.inner.ancestor_entries(walk));
-    entries.reverse();
-    PathEntries::new(entries)
+  pub fn maximum(&self) -> Option<(C::Key, &V)> {
+    self.inner.maximum()
   }
+
+  /// Returns the value of the smallest key. This allocates nothing.
+  #[inline]
+  pub fn first_value(&self) -> Option<&V> {
+    self.inner.first_value()
+  }
+
+  /// Returns the value of the largest key. This allocates nothing.
+  #[inline]
+  pub fn last_value(&self) -> Option<&V> {
+    self.inner.last_value()
+  }
+}
+
+/// The two ends of a range as walks.
+fn bounds<'k, K: RadixKey + ?Sized>(
+  range: &'k impl RangeBounds<K>,
+) -> (Bound<AnyWalk<'k, K>>, Bound<AnyWalk<'k, K>>) {
+  (
+    range.start_bound().map(AnyWalk::new),
+    range.end_bound().map(AnyWalk::new),
+  )
 }
 
 impl<'a, C, V, A> IntoIterator for &'a Radix<C, V, A>
 where
   C: Component,
-  A: Allocator + Clone,
+  A: Allocator,
 {
-  type Item = (C::Key<A>, &'a V);
-  type IntoIter = Range<'a, C, V, A>;
+  type Item = (C::Key, &'a V);
+  type IntoIter = Iter<'a, C, V, A>;
 
   #[inline]
   fn into_iter(self) -> Self::IntoIter {
@@ -677,674 +663,412 @@ where
   }
 }
 
-/// Iterator over references to every value in a [`Radix`], in key order.
-///
-/// Created by [`Radix::values`].
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct Values<'a, C, V, A: Allocator = Global> {
-  inner: ExactValueIter<'a, Kind, C, V, A>,
-}
+/// Shows what is left of an iterator as a list.
+struct List<I>(I);
 
-impl<C, V, A: Allocator + Clone> Clone for Values<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Values<'_, C, V, A> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("Values").field(&DebugIter(self)).finish()
-  }
-}
-
-impl<'a, C, V, A: Allocator> Iterator for Values<'a, C, V, A> {
-  type Item = &'a V;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn count(self) -> usize {
-    self.inner.count()
-  }
-
-  #[inline]
-  fn last(self) -> Option<Self::Item> {
-    self.inner.last()
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, f)
-  }
-}
-
-impl<C, V, A: Allocator> DoubleEndedIterator for Values<'_, C, V, A> {
-  #[inline]
-  fn next_back(&mut self) -> Option<Self::Item> {
-    self.inner.next_back()
-  }
-
-  #[inline]
-  fn rfold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.rfold(init, f)
-  }
-}
-
-impl<C, V, A: Allocator> ExactSizeIterator for Values<'_, C, V, A> {
-  #[inline]
-  fn len(&self) -> usize {
-    self.inner.len()
-  }
-}
-
-impl<C, V, A: Allocator> FusedIterator for Values<'_, C, V, A> {}
-
-/// Iterator over references to the values of `key`'s ancestors (inclusive).
-///
-/// Created by [`Radix::ancestors`].
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct Ancestors<'a, V, A: Allocator = Global> {
-  inner: SliceIter<'a, V, A>,
-}
-
-impl<'a, V, A: Allocator> Ancestors<'a, V, A> {
-  /// Returns the remaining unyielded value references in iteration order.
-  #[inline]
-  #[must_use]
-  pub fn as_slice(&self) -> &[&'a V] {
-    self.inner.as_slice()
-  }
-}
-
-impl<V, A: Allocator + Clone> Clone for Ancestors<'_, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<V: fmt::Debug, A: Allocator> fmt::Debug for Ancestors<'_, V, A> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("Ancestors").field(&self.as_slice()).finish()
-  }
-}
-
-impl<'a, V, A: Allocator> Iterator for Ancestors<'a, V, A> {
-  type Item = &'a V;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn count(self) -> usize {
-    self.inner.count()
-  }
-
-  #[inline]
-  fn last(self) -> Option<Self::Item> {
-    self.inner.last()
-  }
-
-  #[inline]
-  fn nth(&mut self, n: usize) -> Option<Self::Item> {
-    self.inner.nth(n)
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, f)
-  }
-}
-
-impl<V, A: Allocator> DoubleEndedIterator for Ancestors<'_, V, A> {
-  #[inline]
-  fn next_back(&mut self) -> Option<Self::Item> {
-    self.inner.next_back()
-  }
-
-  #[inline]
-  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-    self.inner.nth_back(n)
-  }
-
-  #[inline]
-  fn rfold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.rfold(init, f)
-  }
-}
-
-impl<V, A: Allocator> ExactSizeIterator for Ancestors<'_, V, A> {
-  #[inline]
-  fn len(&self) -> usize {
-    self.inner.len()
-  }
-}
-
-impl<V, A: Allocator> FusedIterator for Ancestors<'_, V, A> {}
-
-/// Iterator over references to the values of `key`'s descendants — strict, or
-/// node-inclusive.
-///
-/// Created by [`Radix::descendants`] (strict) and
-/// [`Radix::descendants_inclusive`] (node-inclusive).
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct Descendants<'a, C, V, A: Allocator = Global> {
-  inner: ValueIter<'a, Kind, C, V, A>,
-}
-
-impl<C, V, A: Allocator + Clone> Clone for Descendants<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Descendants<'_, C, V, A> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("Descendants")
-      .field(&DebugIter(self))
-      .finish()
-  }
-}
-
-impl<'a, C, V, A: Allocator> Iterator for Descendants<'a, C, V, A> {
-  type Item = &'a V;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, f)
-  }
-}
-
-impl<C, V, A: Allocator> FusedIterator for Descendants<'_, C, V, A> {}
-
-/// Iterator over references to every value in a [`Radix`], in reverse key order.
-///
-/// Created by [`Radix::values_rev`].
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct RevValues<'a, C, V, A: Allocator = Global> {
-  inner: ExactRevValueIter<'a, Kind, C, V, A>,
-}
-
-impl<C, V, A: Allocator + Clone> Clone for RevValues<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for RevValues<'_, C, V, A> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("RevValues").field(&DebugIter(self)).finish()
-  }
-}
-
-impl<'a, C, V, A: Allocator> Iterator for RevValues<'a, C, V, A> {
-  type Item = &'a V;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn count(self) -> usize {
-    self.inner.count()
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, f)
-  }
-}
-
-impl<C, V, A: Allocator> ExactSizeIterator for RevValues<'_, C, V, A> {
-  #[inline]
-  fn len(&self) -> usize {
-    self.inner.len()
-  }
-}
-
-impl<C, V, A: Allocator> FusedIterator for RevValues<'_, C, V, A> {}
-
-/// Iterator over references to `key`'s strict descendants, in reverse key order.
-///
-/// Created by [`Radix::descendants_rev`].
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct RevDescendants<'a, C, V, A: Allocator = Global> {
-  inner: RevValueIter<'a, Kind, C, V, A>,
-}
-
-impl<C, V, A: Allocator + Clone> Clone for RevDescendants<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for RevDescendants<'_, C, V, A> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("RevDescendants")
-      .field(&DebugIter(self))
-      .finish()
-  }
-}
-
-impl<'a, C, V, A: Allocator> Iterator for RevDescendants<'a, C, V, A> {
-  type Item = &'a V;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, f)
-  }
-}
-
-impl<C, V, A: Allocator> FusedIterator for RevDescendants<'_, C, V, A> {}
-
-/// Iterator over `(key, value)` entries within a range or prefix, ascending from
-/// the front and descending from the back.
-///
-/// Each item's key is reconstructed as a `Vec` of its components. Created by
-/// [`Radix::iter`], [`Radix::range`], [`Radix::seek_lower_bound`],
-/// [`Radix::walk_prefix`], and [`Radix::walk_prefix_strict`].
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct Range<'a, C, V, A: Allocator = Global> {
-  inner: RangeIter<'a, Kind, C, V, A>,
-}
-
-impl<C: Clone, V, A: Allocator + Clone> Clone for Range<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C: Component, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Range<'_, C, V, A>
+impl<I> fmt::Debug for List<I>
 where
-  C::Key<A>: fmt::Debug,
+  I: Iterator + Clone,
+  I::Item: fmt::Debug,
 {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("Range").field(&DebugIter(self)).finish()
+    f.debug_list().entries(self.0.clone()).finish()
   }
 }
 
-impl<'a, C, V, A: Allocator + Clone> Iterator for Range<'a, C, V, A>
-where
-  C: Component,
-{
-  type Item = (C::Key<A>, &'a V);
+/// An iterator over a [`Cursor`], and what it gives for a key and a value.
+macro_rules! cursor {
+  (
+    $(#[$doc:meta])*
+    $name:ident, keys: $keys:literal, exact: $exact:literal, $item:ty,
+    |$key:pat_param, $value:pat_param| $give:expr
+  ) => {
+    $(#[$doc])*
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
+    pub struct $name<'a, C, V, A: Allocator = Global> {
+      inner: Cursor<'a, Kind, C, V, A, Global, { $keys }>,
+    }
 
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next().map(entry)
-  }
+    impl<'a, C: Component, V, A: Allocator> $name<'a, C, V, A> {
+      #[inline]
+      fn new(start: impl FnOnce(&mut Cursor<'a, Kind, C, V, A, Global, { $keys }>)) -> Self {
+        let mut inner = Cursor::new_in(Global);
+        start(&mut inner);
+        Self { inner }
+      }
+    }
 
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
+    impl<C: Clone, V, A: Allocator> Clone for $name<'_, C, V, A> {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self {
+          inner: self.inner.clone(),
+        }
+      }
+    }
 
-  #[inline]
-  fn last(self) -> Option<Self::Item> {
-    self.inner.last().map(entry)
-  }
+    impl<'a, C: Component, V, A: Allocator> fmt::Debug for $name<'a, C, V, A>
+    where
+      $item: fmt::Debug,
+    {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(stringify!($name))
+          .field(&List(self.clone()))
+          .finish()
+      }
+    }
 
-  #[inline]
-  fn fold<B, F>(self, init: B, mut f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, |acc, item| f(acc, entry(item)))
-  }
+    impl<'a, C: Component, V, A: Allocator> Iterator for $name<'a, C, V, A> {
+      type Item = $item;
+
+      #[inline]
+      fn next(&mut self) -> Option<Self::Item> {
+        let $value = or_abort(self.inner.next())?;
+        let $key = self.inner.front_key();
+        Some($give)
+      }
+
+      #[inline]
+      fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.inner.left();
+        (if $exact { left } else { 0 }, Some(left))
+      }
+
+      #[inline]
+      fn count(self) -> usize {
+        if $exact {
+          self.inner.left()
+        } else {
+          self.inner.fold(0, |count, _, _| count + 1)
+        }
+      }
+
+      #[inline]
+      fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+      }
+
+      // No key is put together for what is left out.
+      #[inline]
+      fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        for _ in 0..n {
+          or_abort(self.inner.next())?;
+        }
+        self.next()
+      }
+
+      #[inline]
+      fn fold<B, F>(self, init: B, mut f: F) -> B
+      where
+        F: FnMut(B, Self::Item) -> B,
+      {
+        self.inner.fold(init, |acc, $key, $value| f(acc, $give))
+      }
+    }
+
+    impl<C: Component, V, A: Allocator> DoubleEndedIterator for $name<'_, C, V, A> {
+      #[inline]
+      fn next_back(&mut self) -> Option<Self::Item> {
+        let $value = or_abort(self.inner.next_back())?;
+        let $key = self.inner.back_key();
+        Some($give)
+      }
+
+      #[inline]
+      fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        for _ in 0..n {
+          or_abort(self.inner.next_back())?;
+        }
+        self.next_back()
+      }
+
+      #[inline]
+      fn rfold<B, F>(self, init: B, mut f: F) -> B
+      where
+        F: FnMut(B, Self::Item) -> B,
+      {
+        self.inner.rfold(init, |acc, $key, $value| f(acc, $give))
+      }
+    }
+
+    impl<C: Component, V, A: Allocator> FusedIterator for $name<'_, C, V, A> {}
+  };
 }
 
-impl<C, V, A: Allocator + Clone> DoubleEndedIterator for Range<'_, C, V, A>
-where
-  C: Component,
-{
-  #[inline]
-  fn next_back(&mut self) -> Option<Self::Item> {
-    self.inner.next_back().map(entry)
-  }
-
-  #[inline]
-  fn rfold<B, F>(self, init: B, mut f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.rfold(init, |acc, item| f(acc, entry(item)))
-  }
+/// An iterator that knows its length.
+macro_rules! exact {
+  ($name:ident) => {
+    impl<C: Component, V, A: Allocator> ExactSizeIterator for $name<'_, C, V, A> {
+      #[inline]
+      fn len(&self) -> usize {
+        self.inner.left()
+      }
+    }
+  };
 }
 
-impl<C, V, A: Allocator + Clone> FusedIterator for Range<'_, C, V, A> where C: Component {}
+/// An iterator that can lend its keys.
+macro_rules! lending {
+  ($name:ident) => {
+    impl<'a, C: Component, V, A: Allocator> $name<'a, C, V, A> {
+      /// The next entry, with its key as it lies in a buffer that is used for all keys.
+      /// So this makes no copy of it, unlike [`next`](Iterator::next).
+      #[inline]
+      pub fn next_ref(&mut self) -> Option<(&C::View, &'a V)> {
+        let value = or_abort(self.inner.next())?;
+        Some((C::view(self.inner.front_key()), value))
+      }
 
-/// Iterator over `(key, value)` entries within a range, in **descending** key order
-/// (the reverse of [`Range`]).
+      /// [`next_ref`](Self::next_ref) from the other end.
+      #[inline]
+      pub fn next_back_ref(&mut self) -> Option<(&C::View, &'a V)> {
+        let value = or_abort(self.inner.next_back())?;
+        Some((C::view(self.inner.back_key()), value))
+      }
+    }
+  };
+}
+
+cursor!(
+  /// Iterator over every entry of a [`Radix`], which [`Radix::iter`] makes.
+  Iter,
+  keys: true,
+  exact: true,
+  (C::Key, &'a V),
+  |key, value| (C::to_key(key), value)
+);
+exact!(Iter);
+lending!(Iter);
+
+cursor!(
+  /// Iterator over every key of a [`Radix`], which [`Radix::keys`] makes.
+  Keys,
+  keys: true,
+  exact: true,
+  C::Key,
+  |key, _| C::to_key(key)
+);
+exact!(Keys);
+
+cursor!(
+  /// Iterator over every value of a [`Radix`], which [`Radix::values`] makes.
+  Values,
+  keys: false,
+  exact: true,
+  &'a V,
+  |_, value| value
+);
+exact!(Values);
+
+cursor!(
+  /// Iterator over the entries with keys within a range or with a prefix.
+  ///
+  /// [`Radix::range`], [`Radix::seek_lower_bound`], [`Radix::walk_prefix`] and
+  /// [`Radix::walk_prefix_strict`] make one.
+  Range,
+  keys: true,
+  exact: false,
+  (C::Key, &'a V),
+  |key, value| (C::to_key(key), value)
+);
+lending!(Range);
+
+cursor!(
+  /// Iterator over the values with keys within a range, which [`Radix::values_range`]
+  /// makes.
+  ValuesRange,
+  keys: false,
+  exact: false,
+  &'a V,
+  |_, value| value
+);
+
+cursor!(
+  /// Iterator over the values of a key's descendants.
+  ///
+  /// [`Radix::descendants`] makes one without the key itself, and
+  /// [`Radix::descendants_inclusive`] one with it.
+  Descendants,
+  keys: false,
+  exact: false,
+  &'a V,
+  |_, value| value
+);
+
+/// The entries of a range or of a prefix, in the order of their keys and from both ends.
+/// [`Radix::scan`] and [`Radix::scan_prefix`] make one.
 ///
-/// Created by [`Radix::range_rev`], [`Radix::seek_reverse_lower_bound`],
-/// [`Radix::walk_prefix_rev`], and [`Radix::walk_prefix_strict_rev`].
+/// Its memory is that of a [`Scratch`], which gets it back when the scan is dropped.
+#[must_use = "a scan is lazy and does nothing unless consumed"]
+pub struct Scan<'a, 's, C, V, A: Allocator = Global, B: Allocator = Global> {
+  /// `None` only in `drop`.
+  cursor: Option<Cursor<'a, Kind, C, V, A, B, true>>,
+  scratch: &'s mut Scratch<C, B>,
+}
+
+impl<'a, 's, C: Component, V, A: Allocator, B: Allocator> Scan<'a, 's, C, V, A, B> {
+  fn new(
+    scratch: &'s mut Scratch<C, B>,
+    start: impl FnOnce(&mut Cursor<'a, Kind, C, V, A, B, true>) -> Result<(), NoRoom>,
+  ) -> Result<Self, AllocError>
+  where
+    B: Clone,
+  {
+    let mut cursor = Cursor::over(scratch.take());
+    let started = start(&mut cursor);
+    // This gives the memory back, also after an error.
+    let scan = Self {
+      cursor: Some(cursor),
+      scratch,
+    };
+    started?;
+    Ok(scan)
+  }
+
+  /// The next entry from the front, or `None` at the end.
+  ///
+  /// # Errors
+  ///
+  /// The allocator of the scratch had no room. No entry is lost: the next call tries to
+  /// give the same one.
+  #[inline]
+  pub fn try_next(&mut self) -> Result<Option<(&C::View, &'a V)>, AllocError> {
+    let Some(cursor) = &mut self.cursor else {
+      return Ok(None);
+    };
+    let value = cursor.next()?;
+    Ok(value.map(|value| (C::view(cursor.front_key()), value)))
+  }
+
+  /// [`try_next`](Self::try_next) from the back.
+  ///
+  /// # Errors
+  ///
+  /// As for `try_next`.
+  #[inline]
+  pub fn try_next_back(&mut self) -> Result<Option<(&C::View, &'a V)>, AllocError> {
+    let Some(cursor) = &mut self.cursor else {
+      return Ok(None);
+    };
+    let value = cursor.next_back()?;
+    Ok(value.map(|value| (C::view(cursor.back_key()), value)))
+  }
+}
+
+impl<C, V, A: Allocator, B: Allocator> Drop for Scan<'_, '_, C, V, A, B> {
+  #[inline]
+  fn drop(&mut self) {
+    let cursor = self.cursor.take();
+    self.scratch.put_back(cursor.map(Cursor::into_memory));
+  }
+}
+
+/// An iterator over a list that was made at once.
+macro_rules! list {
+  ($name:ident<$($parameter:ident $(: $bound:path)?),+>, $item:ty) => {
+    impl<'a, $($parameter $(: $bound)?),+> $name<'a, $($parameter),+> {
+      /// Returns what is left, in the order in which it comes.
+      #[inline]
+      #[must_use]
+      pub fn as_slice(&self) -> &[$item] {
+        self.inner.as_slice()
+      }
+    }
+
+    impl<'a, $($parameter $(: $bound)?),+> Clone for $name<'a, $($parameter),+>
+    where
+      $item: Clone,
+    {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self {
+          inner: self.inner.clone(),
+        }
+      }
+    }
+
+    impl<'a, $($parameter $(: $bound)?),+> fmt::Debug for $name<'a, $($parameter),+>
+    where
+      $item: fmt::Debug,
+    {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(stringify!($name))
+          .field(&self.as_slice())
+          .finish()
+      }
+    }
+
+    impl<'a, $($parameter $(: $bound)?),+> Iterator for $name<'a, $($parameter),+> {
+      type Item = $item;
+
+      #[inline]
+      fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+      }
+
+      #[inline]
+      fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+      }
+
+      #[inline]
+      fn count(self) -> usize {
+        self.inner.len()
+      }
+
+      #[inline]
+      fn last(mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+      }
+
+      #[inline]
+      fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.inner.nth(n)
+      }
+
+      #[inline]
+      fn fold<B, F>(self, init: B, f: F) -> B
+      where
+        F: FnMut(B, Self::Item) -> B,
+      {
+        self.inner.fold(init, f)
+      }
+    }
+
+    impl<$($parameter $(: $bound)?),+> DoubleEndedIterator for $name<'_, $($parameter),+> {
+      #[inline]
+      fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+      }
+
+      #[inline]
+      fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        self.inner.nth_back(n)
+      }
+    }
+
+    impl<$($parameter $(: $bound)?),+> ExactSizeIterator for $name<'_, $($parameter),+> {}
+    impl<$($parameter $(: $bound)?),+> FusedIterator for $name<'_, $($parameter),+> {}
+  };
+}
+
+/// Iterator over the values of the stored keys that are a prefix of a key, which
+/// [`Radix::ancestors`] makes.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct RevRange<'a, C, V, A: Allocator = Global> {
-  inner: RevRangeIter<'a, Kind, C, V, A>,
+pub struct Ancestors<'a, V> {
+  inner: IntoIter<&'a V>,
 }
 
-impl<C: Clone, V, A: Allocator + Clone> Clone for RevRange<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
+list!(Ancestors<V>, &'a V);
 
-impl<C: Component, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for RevRange<'_, C, V, A>
-where
-  C::Key<A>: fmt::Debug,
-{
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("RevRange").field(&DebugIter(self)).finish()
-  }
-}
-
-impl<'a, C, V, A: Allocator + Clone> Iterator for RevRange<'a, C, V, A>
-where
-  C: Component,
-{
-  type Item = (C::Key<A>, &'a V);
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next().map(entry)
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, mut f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, |acc, item| f(acc, entry(item)))
-  }
-}
-
-impl<C, V, A: Allocator + Clone> FusedIterator for RevRange<'_, C, V, A> where C: Component {}
-
-/// Iterator over every key in a [`Radix`], in ascending key order.
-///
-/// Each key is reconstructed as a `Vec` of its components. Created by
-/// [`Radix::keys`].
+/// Iterator over the entries whose keys are a prefix of a key, which
+/// [`Radix::walk_path`] makes.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct Keys<'a, C, V, A: Allocator = Global> {
-  inner: Range<'a, C, V, A>,
+pub struct PathEntries<'a, C: Component, V> {
+  inner: IntoIter<(C::Key, &'a V)>,
 }
 
-impl<C: Clone, V, A: Allocator + Clone> Clone for Keys<'_, C, V, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C: Component, V, A: Allocator + Clone> fmt::Debug for Keys<'_, C, V, A>
-where
-  C::Key<A>: fmt::Debug,
-{
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("Keys").field(&DebugIter(self)).finish()
-  }
-}
-
-impl<C, V, A: Allocator + Clone> Iterator for Keys<'_, C, V, A>
-where
-  C: Component,
-{
-  type Item = C::Key<A>;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next().map(|(k, _)| k)
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn last(mut self) -> Option<Self::Item> {
-    self.next_back()
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, mut f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, move |acc, (k, _)| f(acc, k))
-  }
-}
-
-impl<C, V, A: Allocator + Clone> DoubleEndedIterator for Keys<'_, C, V, A>
-where
-  C: Component,
-{
-  #[inline]
-  fn next_back(&mut self) -> Option<Self::Item> {
-    self.inner.next_back().map(|(k, _)| k)
-  }
-
-  #[inline]
-  fn rfold<B, F>(self, init: B, mut f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.rfold(init, move |acc, (k, _)| f(acc, k))
-  }
-}
-
-impl<C, V, A: Allocator + Clone> FusedIterator for Keys<'_, C, V, A> where C: Component {}
-
-/// The owned `(key, value)` entry a [`PathEntries`] iterator yields.
-type PathEntry<'a, C, V, A> = (<C as Component>::Key<A>, &'a V);
-
-/// Iterator over `(key, value)` entries along a root-to-`key` path — the stored keys
-/// that are prefixes of the query key.
-///
-/// Created by [`Radix::walk_path`] (ascending) and [`Radix::walk_path_rev`]
-/// (descending).
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct PathEntries<'a, C: Component, V, A: Allocator = Global> {
-  inner: <Vec<PathEntry<'a, C, V, A>, A> as IntoIterator>::IntoIter,
-}
-
-impl<'a, C: Component, V, A: Allocator> PathEntries<'a, C, V, A> {
-  #[inline]
-  fn new(entries: Vec<(Vec<C, A>, &'a V), A>) -> Self
-  where
-    A: Clone,
-  {
-    let alloc = entries.allocator().clone();
-    Self {
-      inner: collect_in(entries.into_iter().map(entry), alloc).into_iter(),
-    }
-  }
-
-  /// Returns the remaining unyielded `(key, value)` entries in iteration order.
-  #[inline]
-  #[must_use]
-  pub fn as_slice(&self) -> &[(C::Key<A>, &'a V)] {
-    self.inner.as_slice()
-  }
-}
-
-impl<C: Component, V, A: Allocator + Clone> Clone for PathEntries<'_, C, V, A>
-where
-  C::Key<A>: Clone,
-{
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-    }
-  }
-}
-
-impl<C: Component, V: fmt::Debug, A: Allocator> fmt::Debug for PathEntries<'_, C, V, A>
-where
-  C::Key<A>: fmt::Debug,
-{
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("PathEntries")
-      .field(&self.as_slice())
-      .finish()
-  }
-}
-
-impl<'a, C: Component, V, A: Allocator> Iterator for PathEntries<'a, C, V, A> {
-  type Item = PathEntry<'a, C, V, A>;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    self.inner.next()
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    self.inner.size_hint()
-  }
-
-  #[inline]
-  fn count(self) -> usize {
-    self.inner.count()
-  }
-
-  #[inline]
-  fn last(self) -> Option<Self::Item> {
-    self.inner.last()
-  }
-
-  #[inline]
-  fn nth(&mut self, n: usize) -> Option<Self::Item> {
-    self.inner.nth(n)
-  }
-
-  #[inline]
-  fn fold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.fold(init, f)
-  }
-}
-
-impl<C: Component, V, A: Allocator> DoubleEndedIterator for PathEntries<'_, C, V, A> {
-  #[inline]
-  fn next_back(&mut self) -> Option<Self::Item> {
-    self.inner.next_back()
-  }
-
-  #[inline]
-  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-    self.inner.nth_back(n)
-  }
-
-  #[inline]
-  fn rfold<B, F>(self, init: B, f: F) -> B
-  where
-    F: FnMut(B, Self::Item) -> B,
-  {
-    self.inner.rfold(init, f)
-  }
-}
-
-impl<C: Component, V, A: Allocator> ExactSizeIterator for PathEntries<'_, C, V, A> {
-  #[inline]
-  fn len(&self) -> usize {
-    self.inner.len()
-  }
-}
-
-impl<C: Component, V, A: Allocator> FusedIterator for PathEntries<'_, C, V, A> {}
+list!(PathEntries<C: Component, V>, (C::Key, &'a V));
 
 #[cfg(test)]
 #[allow(dead_code, reason = "the tests of each face need only some of it")]
