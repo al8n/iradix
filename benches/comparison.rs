@@ -86,6 +86,13 @@ fn path_keys(n: usize) -> Vec<Vec<u8>> {
     .collect()
 }
 
+/// Same `paths` key set as UTF-8 strings, for the `str`-keyed `iradix` baseline.
+fn path_str_keys(n: usize) -> Vec<String> {
+  (0..n)
+    .map(|i| format!("/usr/local/share/app/module_{}/file_{}.rs", i / 100, i))
+    .collect()
+}
+
 /// The absent keys for the `get_miss` group: structurally like the present keys
 /// of the same dataset, but guaranteed disjoint from them (a distinct tag byte
 /// prefix for `random`, and a `_miss` filename suffix / out-of-range index for
@@ -149,6 +156,14 @@ fn build_iradix(keys: &[Vec<u8>]) -> Radix<u8, u64> {
   let mut map = Radix::new();
   for (i, k) in keys.iter().enumerate() {
     map.insert(k.as_slice(), i as u64);
+  }
+  map
+}
+
+fn build_iradix_str(keys: &[String]) -> Radix<char, u64> {
+  let mut map = Radix::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.as_str(), i as u64);
   }
   map
 }
@@ -1010,11 +1025,36 @@ fn bench_iter_arc(c: &mut Criterion) {
   group.finish();
 }
 
+/// `get_hit_str` — look up all N present `&str` keys from the `paths` set in
+/// `iradix` (`Radix<char, u64>`).
+fn bench_get_hit_str(c: &mut Criterion) {
+  let mut group = c.benchmark_group("get_hit_str");
+  for &size in &SIZES {
+    let keys = path_str_keys(size);
+    let iradix = build_iradix_str(&keys);
+    group.bench_with_input(
+      BenchmarkId::new("iradix", format!("paths/{size}")),
+      &keys,
+      |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(*black_box(iradix.get(k.as_str())).unwrap());
+          }
+          black_box(sum)
+        });
+      },
+    );
+  }
+  group.finish();
+}
+
 criterion::criterion_group!(
   benches,
   bench_insert,
   bench_get_hit,
   bench_get_hit_arc,
+  bench_get_hit_str,
   bench_get_miss,
   bench_iter,
   bench_iter_arc,
