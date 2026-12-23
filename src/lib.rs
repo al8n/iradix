@@ -17,6 +17,11 @@ mod key;
 // Both public tries share the allocator-aware copy-on-write implementation.
 mod node;
 
+/// Edits for the fuzzer, on this trie and on a model of it.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub use node::side_by_side;
+
 pub mod sync;
 pub mod unsync;
 
