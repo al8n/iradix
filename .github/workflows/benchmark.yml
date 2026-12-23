@@ -586,8 +586,10 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run Criterion A/B on ${{ matrix.label }}
+        id: run
         run: |
           set -euo pipefail
+          source ci/bench/cargo_artifacts.sh
           args=(--rounds "$AB_ROUNDS")
           if [ -n "$AB_FILTER" ]; then
             args+=(--filter "$AB_FILTER")
@@ -600,20 +602,67 @@ jobs:
           fi
           args+=("$AB_BASE_REV" "$RUNNER_TEMP/matrix-work")
           bash ci/bench/ab_bench.sh "${args[@]}"
-          cp "$RUNNER_TEMP/matrix-work/ab-meta.json" "$RUNNER_TEMP/matrix-out/ab-meta.json"
-          cp -R "$RUNNER_TEMP/matrix-work/criterion" "$RUNNER_TEMP/matrix-out/criterion"
+          py="$(detect_python)"
+          "$py" -B - <<'PY'
+          import os
+          import shutil
+          import sys
+
+          runner_temp = os.environ["RUNNER_TEMP"]
+          work_dir = os.path.join(runner_temp, "matrix-work")
+          out_dir = os.path.join(runner_temp, "matrix-out")
+          src_crit = os.path.join(work_dir, "criterion")
+          dst_crit = os.path.join(out_dir, "criterion")
+
+          os.makedirs(out_dir, exist_ok=True)
+          shutil.copy2(os.path.join(work_dir, "ab-meta.json"), os.path.join(out_dir, "ab-meta.json"))
+          if os.path.isdir(dst_crit):
+              shutil.rmtree(dst_crit)
+
+          est_count = 0
+          meta_count = 0
+          sample = []
+          if os.path.isdir(src_crit):
+              for dirpath, _dirnames, filenames in os.walk(src_crit):
+                  for name in sorted(filenames):
+                      if name not in ("estimates.json", "benchmark.json"):
+                          continue
+                      src_file = os.path.join(dirpath, name)
+                      rel = os.path.relpath(src_file, src_crit)
+                      dst_file = os.path.join(dst_crit, rel)
+                      os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+                      shutil.copy2(src_file, dst_file)
+                      if name == "estimates.json":
+                          est_count += 1
+                      else:
+                          meta_count += 1
+                      if len(sample) < 5:
+                          sample.append(rel.replace("\\", "/"))
+
+          print(f"staged estimates.json={est_count} benchmark.json={meta_count}")
+          for rel in sample:
+              print(f"  sample: criterion/{rel}")
+
+          if est_count == 0 or meta_count == 0:
+              src_entries = os.listdir(src_crit) if os.path.isdir(src_crit) else []
+              print(
+                  f"::error::missing Criterion results in {src_crit} "
+                  f"(estimates.json={est_count}, benchmark.json={meta_count}, top={src_entries})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("out_dir=" + out_dir.replace("\\", "/") + "\n")
+          PY
 
       - name: Upload matrix leg results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: matrix-bench-${{ matrix.label }}
-          path: |
-            ${{ runner.temp }}/matrix-out/machine.txt
-            ${{ runner.temp }}/matrix-out/ab-meta.json
-            ${{ runner.temp }}/matrix-out/criterion/**/estimates.json
-            ${{ runner.temp }}/matrix-out/criterion/**/benchmark.json
-          if-no-files-found: warn
+          path: ${{ steps.run.outputs.out_dir || format('{0}/matrix-out', runner.temp) }}
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload matrix timed binaries and disassembly
