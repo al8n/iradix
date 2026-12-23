@@ -1,9 +1,12 @@
 //! Deterministic instruction-count and zero-noise allocation benchmark driver for `iradix`.
 //!
 //! Exercises core `iradix::unsync::Radix<u8, u64>` operations (`insert`, `get_hit`, `get_miss`,
-//! `remove`, `prefix_walk`, `prefix_descendants`, and `snapshot_insert`) over deterministic
-//! `random` and `paths` keysets for `ci/bench/icount_run.py` under Valgrind Callgrind (two-point
-//! `k1`/`k2` iteration differencing) and for exact zero-noise allocation counting.
+//! `remove`, `iter`, `range_10`, `prefix_walk`, `prefix_descendants`, and `snapshot_insert`) over
+//! deterministic `random` and `paths` keysets for `ci/bench/icount_run.py` under Valgrind Callgrind
+//! (two-point `k1`/`k2` iteration differencing) and for exact zero-noise allocation counting.
+//!
+//! The rows `segments`, `str` and `arc` take the same paths as a sequence of `String`s, as a `str`,
+//! and with an `Arc` for a value.
 
 #[cfg(not(miri))]
 mod driver {
@@ -14,10 +17,13 @@ mod driver {
     env,
     hint::black_box,
     process,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
   };
 
-  use iradix::unsync::Radix;
+  use iradix::{BorrowedKey, unsync::Radix};
 
   const KEY_COUNT: usize = 256;
   const PATHS_PER_MODULE: usize = 16;
@@ -25,6 +31,7 @@ mod driver {
   const SNAPSHOT_INNER: usize = 32;
   const WARMUP_ITERS: usize = 8;
   const SNAPSHOT_PROBE_KEY: &[u8] = b"/snapshot/insert/probe/key";
+  const SNAPSHOT_PROBE_SEGMENTS: &[&str] = &["", "snapshot", "insert", "probe", "key"];
 
   /// Disables thread-local bookkeeping outside `--alloc` measurement windows so Callgrind runs pay
   /// only a single relaxed atomic load on allocations and never touch TLS.
@@ -245,6 +252,30 @@ mod driver {
     map
   }
 
+  fn build_segments(keys: &[Vec<String>]) -> Radix<String, u64> {
+    let mut map = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(BorrowedKey::new(k.as_slice()), i as u64);
+    }
+    map
+  }
+
+  fn build_str(keys: &[String]) -> Radix<char, u64> {
+    let mut map = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(k.as_str(), i as u64);
+    }
+    map
+  }
+
+  fn build_arc(keys: &[Vec<u8>]) -> Radix<u8, Arc<u64>> {
+    let mut map = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(k.as_slice(), Arc::new(i as u64));
+    }
+    map
+  }
+
   struct Context {
     random_keys: Vec<Vec<u8>>,
     random_misses: Vec<Vec<u8>>,
@@ -253,6 +284,11 @@ mod driver {
     path_misses: Vec<Vec<u8>>,
     path_prefixes: Vec<Vec<u8>>,
     path_map: Radix<u8, u64>,
+    path_segments: Vec<Vec<String>>,
+    segment_map: Radix<String, u64>,
+    path_strings: Vec<String>,
+    str_map: Radix<char, u64>,
+    arc_map: Radix<u8, Arc<u64>>,
   }
 
   impl Context {
@@ -266,6 +302,18 @@ mod driver {
       let path_prefixes = path_prefixes();
       let path_map = build_radix(&path_keys);
 
+      let path_strings: Vec<String> = path_keys
+        .iter()
+        .map(|k| String::from_utf8(k.clone()).unwrap())
+        .collect();
+      let path_segments: Vec<Vec<String>> = path_strings
+        .iter()
+        .map(|k| k.split('/').map(String::from).collect())
+        .collect();
+      let segment_map = build_segments(&path_segments);
+      let str_map = build_str(&path_strings);
+      let arc_map = build_arc(&path_keys);
+
       Self {
         random_keys,
         random_misses,
@@ -274,6 +322,11 @@ mod driver {
         path_misses,
         path_prefixes,
         path_map,
+        path_segments,
+        segment_map,
+        path_strings,
+        str_map,
+        arc_map,
       }
     }
   }
@@ -295,6 +348,14 @@ mod driver {
   }
 
   #[inline(never)]
+  fn row_insert_segments(ctx: &Context) -> u64 {
+    let map = build_segments(black_box(ctx.path_segments.as_slice()));
+    let len = map.len() as u64;
+    black_box(map);
+    len
+  }
+
+  #[inline(never)]
   fn row_get_hit_random(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for k in black_box(ctx.random_keys.as_slice()) {
@@ -308,6 +369,34 @@ mod driver {
     let mut sum = 0u64;
     for k in black_box(ctx.path_keys.as_slice()) {
       sum = sum.wrapping_add(*black_box(ctx.path_map.get(k.as_slice())).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_get_hit_segments(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.path_segments.as_slice()) {
+      let key = BorrowedKey::new(k.as_slice());
+      sum = sum.wrapping_add(*black_box(ctx.segment_map.get(key)).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_get_hit_str(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.path_strings.as_slice()) {
+      sum = sum.wrapping_add(*black_box(ctx.str_map.get(k.as_str())).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_get_hit_arc(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.path_keys.as_slice()) {
+      sum = sum.wrapping_add(**black_box(ctx.arc_map.get(k.as_slice())).unwrap());
     }
     black_box(sum)
   }
@@ -356,6 +445,69 @@ mod driver {
     black_box(sum)
   }
 
+  /// Builds a trie of its own, which no snapshot shares, and empties it. What this has
+  /// more than `insert/*` is the cost of the removals.
+  fn insert_and_remove(keys: &[Vec<u8>]) -> u64 {
+    let mut map: Radix<u8, u64> = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(k.as_slice(), i as u64);
+    }
+    let mut sum = 0u64;
+    for k in keys {
+      sum = sum.wrapping_add(black_box(map.remove(k.as_slice())).unwrap());
+    }
+    black_box(map);
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_remove_owned_random(ctx: &Context) -> u64 {
+    insert_and_remove(black_box(ctx.random_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_remove_owned_paths(ctx: &Context) -> u64 {
+    insert_and_remove(black_box(ctx.path_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_iter_random(ctx: &Context) -> u64 {
+    black_box(black_box(&ctx.random_map).values().sum())
+  }
+
+  #[inline(never)]
+  fn row_iter_paths(ctx: &Context) -> u64 {
+    black_box(black_box(&ctx.path_map).values().sum())
+  }
+
+  #[inline(never)]
+  fn row_iter_arc(ctx: &Context) -> u64 {
+    black_box(black_box(&ctx.arc_map).values().map(|v| **v).sum())
+  }
+
+  /// The first ten entries from every eighth key on.
+  fn range_10(map: &Radix<u8, u64>, keys: &[Vec<u8>]) -> u64 {
+    let mut sum = 0u64;
+    for from in keys.iter().step_by(8) {
+      for (k, v) in map.seek_lower_bound(from.as_slice()).take(10) {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_range_10_random(ctx: &Context) -> u64 {
+    range_10(&ctx.random_map, black_box(ctx.random_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_range_10_paths(ctx: &Context) -> u64 {
+    range_10(&ctx.path_map, black_box(ctx.path_keys.as_slice()))
+  }
+
   #[inline(never)]
   fn row_prefix_walk_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
@@ -392,6 +544,19 @@ mod driver {
     black_box(sum)
   }
 
+  #[inline(never)]
+  fn row_snapshot_insert_segments(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for _ in 0..SNAPSHOT_INNER {
+      let mut snap = black_box(&ctx.segment_map).clone();
+      let key = BorrowedKey::new(black_box(SNAPSHOT_PROBE_SEGMENTS));
+      let _ = black_box(snap.insert(key, black_box(42u64)));
+      sum = sum.wrapping_add(snap.len() as u64);
+      black_box(snap);
+    }
+    black_box(sum)
+  }
+
   struct Case {
     name: &'static str,
     expect_zero_alloc: bool,
@@ -410,6 +575,11 @@ mod driver {
       func: row_insert_paths,
     },
     Case {
+      name: "insert/segments",
+      expect_zero_alloc: false,
+      func: row_insert_segments,
+    },
+    Case {
       name: "get_hit/random",
       expect_zero_alloc: true,
       func: row_get_hit_random,
@@ -418,6 +588,21 @@ mod driver {
       name: "get_hit/paths",
       expect_zero_alloc: true,
       func: row_get_hit_paths,
+    },
+    Case {
+      name: "get_hit/segments",
+      expect_zero_alloc: true,
+      func: row_get_hit_segments,
+    },
+    Case {
+      name: "get_hit/str",
+      expect_zero_alloc: true,
+      func: row_get_hit_str,
+    },
+    Case {
+      name: "get_hit/arc",
+      expect_zero_alloc: true,
+      func: row_get_hit_arc,
     },
     Case {
       name: "get_miss/random",
@@ -440,6 +625,41 @@ mod driver {
       func: row_remove_paths,
     },
     Case {
+      name: "remove_owned/random",
+      expect_zero_alloc: false,
+      func: row_remove_owned_random,
+    },
+    Case {
+      name: "remove_owned/paths",
+      expect_zero_alloc: false,
+      func: row_remove_owned_paths,
+    },
+    Case {
+      name: "iter/random",
+      expect_zero_alloc: false,
+      func: row_iter_random,
+    },
+    Case {
+      name: "iter/paths",
+      expect_zero_alloc: false,
+      func: row_iter_paths,
+    },
+    Case {
+      name: "iter/arc",
+      expect_zero_alloc: false,
+      func: row_iter_arc,
+    },
+    Case {
+      name: "range_10/random",
+      expect_zero_alloc: false,
+      func: row_range_10_random,
+    },
+    Case {
+      name: "range_10/paths",
+      expect_zero_alloc: false,
+      func: row_range_10_paths,
+    },
+    Case {
       name: "prefix_walk/paths",
       expect_zero_alloc: false,
       func: row_prefix_walk_paths,
@@ -454,6 +674,11 @@ mod driver {
       expect_zero_alloc: false,
       func: row_snapshot_insert_paths,
     },
+    Case {
+      name: "snapshot_insert/segments",
+      expect_zero_alloc: false,
+      func: row_snapshot_insert_segments,
+    },
   ];
 
   fn find_case(name: &str) -> &'static Case {
@@ -463,16 +688,44 @@ mod driver {
     })
   }
 
+  /// What `range_10` has to add up to, from a sorted list.
+  fn ten_from_every_eighth(keys: &[Vec<u8>]) -> u64 {
+    let mut sorted: Vec<_> = keys.iter().zip(0u64..).collect();
+    sorted.sort();
+    let mut sum = 0;
+    for from in keys.iter().step_by(8) {
+      let at = sorted.partition_point(|(key, _)| *key < from);
+      let ten = sorted[at..].iter().take(10);
+      sum += ten.map(|(key, i)| key.len() as u64 + i).sum::<u64>();
+    }
+    sum
+  }
+
   fn expected_checksum(ctx: &Context, name: &str) -> u64 {
     let value_sum = ((KEY_COUNT - 1) * KEY_COUNT / 2) as u64;
     let path_len_sum: u64 = ctx.path_keys.iter().map(|k| k.len() as u64).sum();
     match name {
-      "insert/random" | "insert/paths" => KEY_COUNT as u64,
-      "get_hit/random" | "get_hit/paths" | "remove/random" | "remove/paths" => value_sum,
+      "insert/random" | "insert/paths" | "insert/segments" => KEY_COUNT as u64,
+      "get_hit/random"
+      | "get_hit/paths"
+      | "get_hit/segments"
+      | "get_hit/str"
+      | "get_hit/arc"
+      | "iter/random"
+      | "iter/paths"
+      | "iter/arc"
+      | "remove/random"
+      | "remove/paths"
+      | "remove_owned/random"
+      | "remove_owned/paths" => value_sum,
       "get_miss/random" | "get_miss/paths" => 0,
+      "range_10/random" => ten_from_every_eighth(&ctx.random_keys),
+      "range_10/paths" => ten_from_every_eighth(&ctx.path_keys),
       "prefix_walk/paths" => value_sum.wrapping_add(path_len_sum),
       "prefix_descendants/paths" => value_sum,
-      "snapshot_insert/paths" => (SNAPSHOT_INNER * (KEY_COUNT + 1)) as u64,
+      "snapshot_insert/paths" | "snapshot_insert/segments" => {
+        (SNAPSHOT_INNER * (KEY_COUNT + 1)) as u64
+      }
       other => panic!("missing expected checksum for case `{other}`"),
     }
   }
