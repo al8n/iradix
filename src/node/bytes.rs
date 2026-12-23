@@ -93,6 +93,19 @@ pub(super) fn copy_plain<V>(value: &V) -> V {
   unsafe { ptr::from_ref(value).read() }
 }
 
+/// Whether two plain values are the same bit for bit. So a NaN is the same as itself.
+#[inline]
+pub(super) fn same_bits<V>(a: &V, b: &V) -> bool {
+  fn bytes<V>(value: &V) -> &[u8] {
+    assert!(is_plain::<V>());
+    // SAFETY: The type is on the list, so it has no padding, and all its bytes are
+    // initialized.
+    unsafe { slice::from_raw_parts(ptr::from_ref(value).cast(), size_of::<V>()) }
+  }
+
+  bytes(a) == bytes(b)
+}
+
 /// The number of bytes in a word that is compared at once.
 const WORD: usize = 16;
 

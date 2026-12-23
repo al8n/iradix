@@ -1,5 +1,6 @@
 //! The trie: safe code over the functions of a node. The reads are here, the cursors in
-//! `cursor.rs`, the edits in `mutate.rs`, and one step down in `walk.rs`.
+//! `cursor.rs`, the edits in `mutate.rs`, what two versions have in common in
+//! `versions.rs`, and one step down in `walk.rs`.
 
 use core::alloc::Allocator;
 use std::vec::Vec;
@@ -13,6 +14,7 @@ use crate::Component;
 
 mod cursor;
 mod mutate;
+mod versions;
 mod walk;
 
 pub(crate) use cursor::Cursor;

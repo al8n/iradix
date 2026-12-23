@@ -448,6 +448,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
     &self.0.edges
   }
 
+  pub(crate) fn ptr_eq(self, other: Self) -> bool {
+    core::ptr::eq(self.0, other.0)
+  }
+
   pub(crate) fn len(self) -> usize {
     self.0.edges.len()
   }

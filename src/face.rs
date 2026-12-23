@@ -415,6 +415,79 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   }
 }
 
+/// What two versions have in common.
+impl<C: Component, V, A: Allocator> Radix<C, V, A> {
+  /// Whether both tries have the very same nodes, as a trie and its clone have until one
+  /// of them is edited. All empty tries are the same in this sense.
+  #[inline]
+  pub fn ptr_eq(&self, other: &Self) -> bool {
+    self.inner.ptr_eq(&other.inner)
+  }
+
+  /// Whether both tries share everything at `prefix` and below. It takes two lookups and
+  /// no allocation.
+  ///
+  /// `true` means that both have the same entries there, or none. `false` means that
+  /// something was written there since one was a clone of the other. The entries can still
+  /// be equal: when a value was written once more, or when the entry at `prefix` is as it
+  /// was and one below it was written.
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use iradix::sync::Radix;
+  ///
+  /// let mut old = Radix::new();
+  /// old.insert("jobs/1", 1);
+  /// old.insert("users/1", 2);
+  /// let mut new = old.clone();
+  /// new.insert("jobs/2", 3);
+  /// assert!(new.shares_prefix(&old, "users/"));
+  /// assert!(!new.shares_prefix(&old, "jobs/"));
+  /// assert!(new.shares_prefix(&old, "jobs/1"));
+  /// ```
+  #[inline]
+  pub fn shares_prefix<K>(&self, other: &Self, prefix: &K) -> bool
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    self.ptr_eq(other) || {
+      let ours = with_walk!(prefix, |walk| self.inner.place(walk));
+      ours.is_same(with_walk!(prefix, |walk| other.inner.place(walk)))
+    }
+  }
+
+  /// Calls `f` for each entry of `marks` whose key is a prefix that this trie does not
+  /// [share](Self::shares_prefix) with `base`. It is called once for an entry, in no
+  /// particular order.
+  ///
+  /// So somebody who waits for a change below a key can leave a mark there. This takes
+  /// time for what was written since `base`, and not for what is marked.
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use iradix::sync::Radix;
+  ///
+  /// let mut waiting = Radix::new();
+  /// waiting.insert("jobs/", "a worker");
+  /// waiting.insert("users/", "a login");
+  ///
+  /// let old = Radix::new();
+  /// let mut new = old.clone();
+  /// new.insert("jobs/1", 1);
+  /// let mut called = Vec::new();
+  /// new.for_each_changed(&old, &waiting, |who| called.push(*who));
+  /// assert_eq!(called, ["a worker"]);
+  /// ```
+  pub fn for_each_changed<M, B>(&self, base: &Self, marks: &Radix<C, M, B>, f: impl FnMut(&M))
+  where
+    B: Allocator,
+  {
+    self.inner.for_each_changed(&base.inner, &marks.inner, f);
+  }
+}
+
 /// The two ends of a range as walks.
 fn bounds<'k, K: RadixKey + ?Sized>(
   range: &'k impl RangeBounds<K>,

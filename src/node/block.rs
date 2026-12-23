@@ -1563,6 +1563,12 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
     }
   }
 
+  /// Whether it is this very node.
+  #[inline]
+  pub(crate) fn ptr_eq(self, other: Self) -> bool {
+    self.block == other.block
+  }
+
   /// The number of edges.
   #[inline]
   pub(crate) fn len(self) -> usize {
