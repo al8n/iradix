@@ -33,6 +33,8 @@ rustup toolchain install nightly --component miri
 rustup override set nightly
 cargo miri setup
 
+# A backtrace for each panic that a test expects would take most of the time here.
+export RUST_BACKTRACE=0
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check"
 
 cargo miri test --all-targets --target "$TARGET"
