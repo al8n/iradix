@@ -5,10 +5,8 @@ use core::{
   alloc::{Allocator, Layout},
   cell::Cell,
   mem::ManuallyDrop,
-  ops::Deref,
   ptr::{self, NonNull},
 };
-use std::alloc::handle_alloc_error;
 
 #[cfg(not(all(test, loom)))]
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +16,7 @@ use loom::{
   sync::atomic::{AtomicUsize, Ordering},
 };
 
-use super::Node;
+use super::store::{Body, NoRoom};
 
 /// How the links to a node are counted.
 pub(crate) trait Counter {
@@ -124,7 +122,7 @@ impl Counter for RcKind {
 struct Block<P: Counter, C, V, A: Allocator> {
   word: Word<P, C, V, A>,
   alloc: A,
-  node: Node<P, C, V, A>,
+  body: Body<P, C, V, A>,
 }
 
 type BlockPtr<P, C, V, A> = NonNull<Block<P, C, V, A>>;
@@ -220,23 +218,27 @@ where
 }
 
 impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
-  #[inline]
-  pub(crate) fn new_in(node: Node<P, C, V, A>, alloc: A) -> Self {
+  /// A block of its own for `body`, which is dropped if there is no room for it.
+  pub(super) fn try_new(body: Body<P, C, V, A>, alloc: &A) -> Result<Self, NoRoom>
+  where
+    A: Clone,
+  {
+    let alloc = alloc.clone();
     let layout = Layout::new::<Block<P, C, V, A>>();
-    let ptr = alloc
-      .allocate(layout)
-      .unwrap_or_else(|_| handle_alloc_error(layout))
-      .cast::<Block<P, C, V, A>>();
+    let ptr = match alloc.allocate(layout) {
+      Ok(ptr) => ptr.cast::<Block<P, C, V, A>>(),
+      Err(_) => return Err(NoRoom::new(layout)),
+    };
     // SAFETY: The count makes the layout nonzero. We own the entire aligned
     // block and initialize all fields before there is a link to it.
     unsafe {
       ptr.write(Block {
         word: Word::new(),
         alloc,
-        node,
+        body,
       });
     }
-    Self { ptr }
+    Ok(Self { ptr })
   }
 
   #[inline]
@@ -254,32 +256,21 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   }
 
   #[inline]
-  pub(crate) fn get_mut(&mut self) -> Option<&mut Node<P, C, V, A>> {
-    if !self.is_ours() {
-      return None;
-    }
+  pub(super) fn body(&self) -> &Body<P, C, V, A> {
+    // SAFETY: This owner keeps the node alive and prevents exclusive access.
+    unsafe { &(*self.ptr.as_ptr()).body }
+  }
+
+  /// The way to change a node. It must be ours, which is checked once more here.
+  #[inline]
+  pub(super) fn body_mut(&mut self) -> &mut Body<P, C, V, A> {
+    assert!(self.is_ours(), "a shared node is never changed");
     // SAFETY: No weak links can create new owners. The sole link is borrowed
     // exclusively and the count observes prior owners' releases.
-    Some(unsafe { &mut (*self.ptr.as_ptr()).node })
+    unsafe { &mut (*self.ptr.as_ptr()).body }
   }
 
-  #[inline]
-  pub(crate) fn make_mut_in(&mut self, alloc: &A) -> &mut Node<P, C, V, A>
-  where
-    C: Clone,
-    V: Clone,
-    A: Clone,
-  {
-    if !self.is_ours() {
-      let copy = (**self).clone();
-      *self = Self::new_in(copy, alloc.clone());
-    }
-    // SAFETY: Either the uniqueness check succeeded or we just created the only
-    // link to a fresh block.
-    unsafe { &mut (*self.ptr.as_ptr()).node }
-  }
-
-  #[inline]
+  #[cfg(test)]
   pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
     self.ptr == other.ptr
   }
@@ -294,16 +285,6 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   fn let_go(self) -> Option<BlockPtr<P, C, V, A>> {
     let link = ManuallyDrop::new(self);
     P::lower(link.strong()).then_some(link.ptr)
-  }
-}
-
-impl<P: Counter, C, V, A: Allocator> Deref for Link<P, C, V, A> {
-  type Target = Node<P, C, V, A>;
-
-  #[inline]
-  fn deref(&self) -> &Node<P, C, V, A> {
-    // SAFETY: This owner keeps the node alive and prevents exclusive access.
-    unsafe { &(*self.ptr.as_ptr()).node }
   }
 }
 
@@ -352,7 +333,7 @@ impl<P: Counter, C, V, A: Allocator> Drop for Link<P, C, V, A> {
 #[inline(never)]
 unsafe fn free<P: Counter, C, V, A: Allocator>(block: BlockPtr<P, C, V, A>) {
   // SAFETY: Points 1 and 2: the block is ours alone, and its node is whole.
-  if unsafe { &(*block.as_ptr()).node }.children.is_empty() {
+  if unsafe { &(*block.as_ptr()).body }.has_no_edges() {
     // Nothing goes with it, so it needs no list.
     return drop(Dead(block));
   }
@@ -371,15 +352,16 @@ impl<P: Counter, C, V, A: Allocator> Rest<P, C, V, A> {
     while let Some(block) = self.head {
       // SAFETY: Point 3. The word is another field and is reached through `block`
       // only, so it may be written while this borrow lives.
-      let (word, node) = unsafe { (&raw mut (*block.as_ptr()).word, &mut (*block.as_ptr()).node) };
-      while let Some(last) = node.children.len().checked_sub(1) {
+      let (word, body) = unsafe { (&raw mut (*block.as_ptr()).word, &mut (*block.as_ptr()).body) };
+      let edges = body.dying_edges();
+      while let Some(last) = edges.len().checked_sub(1) {
         // The edge stays where it is while its two parts go: moving it would cost more
         // than everything else here.
         // SAFETY: It is the last edge, and the vector forgets it first. So its label goes
         // once, with the guard, and its link once, with `child`.
         let (label, child) = unsafe {
-          let edge = node.children.as_mut_ptr().add(last);
-          node.children.set_len(last);
+          let edge = edges.as_mut_ptr().add(last);
+          edges.set_len(last);
           (
             InPlace(&raw mut (*edge).label),
             ptr::read(&raw const (*edge).child),
@@ -387,7 +369,7 @@ impl<P: Counter, C, V, A: Allocator> Rest<P, C, V, A> {
         };
         if let Some(dead) = child.let_go() {
           // SAFETY: Points 1 and 2: the block is ours alone, and its node is whole.
-          let is_leaf = unsafe { &(*dead.as_ptr()).node }.children.is_empty();
+          let is_leaf = unsafe { &(*dead.as_ptr()).body }.has_no_edges();
           if is_leaf {
             drop(Dead(dead));
           } else {
@@ -438,7 +420,7 @@ impl<P: Counter, C, V, A: Allocator> Drop for Dead<P, C, V, A> {
     let _memory = Memory(self.0);
     // SAFETY: Whoever makes a `Dead` hands over the block with a whole node.
     // Without edges this does not go down the trie.
-    unsafe { ptr::drop_in_place(&raw mut (*self.0.as_ptr()).node) }
+    unsafe { ptr::drop_in_place(&raw mut (*self.0.as_ptr()).body) }
   }
 }
 
@@ -489,8 +471,7 @@ unsafe fn deallocate_apart<P: Counter, C, V, A: Allocator>(block: BlockPtr<P, C,
 #[cfg_attr(miri, ignore = "requires a subprocess to observe an abort")]
 fn arc_clone_refcount_ceiling() {
   const CHILD: &str = "IRADIX_TEST_ARC_OVERFLOW";
-  let alloc = std::alloc::Global;
-  let owner = Link::<ArcKind, u8, (), _>::new_in(Node::leaf((), &alloc), alloc);
+  let owner = Link::<ArcKind, u8, (), _>::leaf((), &std::alloc::Global).unwrap();
   let ceiling = isize::MAX as usize;
   if std::env::var_os(CHILD).is_some() {
     owner.strong().store(ceiling, Ordering::Relaxed);

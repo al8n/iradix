@@ -178,23 +178,25 @@ build with at least `alloc`.
 
 ## Panic safety
 
-`iradix` upholds the strong exception guarantee for the recoverable panic a
-generic container can actually encounter: a panicking user `Clone`, `Ord`, or
-`PartialEq`. If `insert`, `remove`, `remove_descendants`, or `drain_descendants`
-unwinds because user code panicked, the trie is left exactly as it was — `len`
-stays accurate, every previously stored key still resolves, and no stored value is
-dropped or lost (a value-returning call either returns its value or leaves it in
-place).
+An edit does everything that can fail before it changes anything: it compares and
+clones components, clones values, and allocates. If user code panics on the way, or
+the allocator has no room, the entries, `len` and every snapshot are as they were.
+This holds for `insert`, `remove`, `delete_exact`, `delete_prefix`,
+`remove_descendants` and the `drain_` functions.
 
-These guarantees assume that destructors and allocator operations, including
-cloning the allocator, do not panic. A panicking destructor may leave a
-mutation partially committed. A second panic during unwinding aborts the
-process. Allocation requests use infallible collection APIs, so an allocation
-error invokes the allocation error handler.
+`upsert_with` has one exception. If no snapshot shares the entry, the closure gets the
+value itself, without a clone. If the closure panics then, that one entry is gone, and
+the rest of the trie is right.
 
-Dropping a trie takes a constant part of the stack and allocates nothing, however
-deep the trie is. If a destructor panics on the way, every other value is still
-dropped once and all memory is freed.
+What leaves the trie is dropped last. So a destructor that panics finds the trie
+right, without the entries that were removed. Dropping a trie takes a constant part of
+the stack and allocates nothing, however deep the trie is. If a destructor or the
+allocator panics on the way, every other value is still dropped once and every other
+block is freed. A second panic during unwinding aborts the process.
+
+`insert` and the other edits call the allocation error handler if the allocator has no
+room. Each of them has a form that returns an `AllocError` instead, such as
+`try_insert`: for a trie in an arena that can be full.
 
 ## Benchmarks
 

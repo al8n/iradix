@@ -220,6 +220,35 @@ jobs:
           LOOM_MAX_PREEMPTIONS: 3
         run: cargo test --release --lib interleavings
 
+  # Ten minutes of random edits against a model, when the node changes.
+  fuzz:
+    name: fuzz
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Look whether the node changes
+        id: node
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git diff --quiet "origin/$BASE...HEAD" -- src/node fuzz; then
+            echo "changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changes=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install Rust
+        if: steps.node.outputs.changes == 'true'
+        run: rustup update nightly && rustup default nightly
+      - name: Install cargo-fuzz
+        if: steps.node.outputs.changes == 'true'
+        run: cargo install cargo-fuzz
+      - name: Fuzz
+        if: steps.node.outputs.changes == 'true'
+        run: cargo fuzz run ops -- -max_total_time=600 -max_len=4096
+
   miri-tb:
     name: miri-tb-${{ matrix.target }}
     strategy:

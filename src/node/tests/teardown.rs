@@ -1,7 +1,7 @@
 //! What happens when the last link to a node goes.
 
 use super::BigAlloc;
-use crate::node::{ArcKind, Edge, Label, Link, Node, RcKind, Root, ptr::Counter};
+use crate::node::{ArcKind, Link, RcKind, Root, label::Label, ptr::Counter, store::Loose};
 use core::{
   alloc::Allocator,
   cell::{Cell, RefCell},
@@ -62,7 +62,7 @@ impl Drop for Noted<'_> {
   }
 }
 
-type NotedLink<'a, P> = Link<P, Noted<'a>, Noted<'a>, BigAlloc>;
+type NotedLink<'a, P, C> = Link<P, C, Noted<'a>, BigAlloc>;
 
 /// Builds a node with these edges, and with an index if there are enough of them.
 fn node<P, C, V, A>(
@@ -75,43 +75,39 @@ where
   C: Clone,
   A: Allocator + Clone,
 {
-  let mut node = Node::<P, C, V, A>::with_children(value, Vec::new_in(alloc.clone()));
+  let mut node = Link::with_room(0, alloc).unwrap();
+  node.replace_value(value);
   for (i, (label, child)) in edges.into_iter().enumerate() {
-    let update = node.firsts_with_inserted(i, label[0].clone());
-    node.insert_child_edge(i, Edge { label, child }, update);
+    node.insert_edge(i, Loose::to(label, child, alloc)).unwrap();
   }
-  Link::new_in(node, alloc.clone())
+  node
 }
 
-fn noted_label<'a>(log: &'a Log, len: usize, alloc: &BigAlloc) -> Label<Noted<'a>, BigAlloc> {
-  Label::from_iter_in((0..len).map(|_| log.note()), alloc.clone())
+fn label_of<C>(len: usize, component: impl Fn() -> C, alloc: &BigAlloc) -> Label<C, BigAlloc> {
+  Label::from_iter_in((0..len).map(|_| component()), alloc.clone()).unwrap()
 }
 
-/// Every kind of place that a destructor can stand in: a wide node with an index,
-/// inner nodes with and without a value, leaves, short labels and long ones.
-fn sample<'a, P: Counter>(log: &'a Log, alloc: &BigAlloc) -> NotedLink<'a, P> {
+/// Every kind of place that a destructor can stand in: a wide node, inner nodes with
+/// and without a value, leaves, short labels and long ones.
+fn sample<'a, P: Counter, C: Clone>(
+  log: &'a Log,
+  component: impl Fn() -> C,
+  alloc: &BigAlloc,
+) -> NotedLink<'a, P, C> {
+  let label = |len| label_of(len, &component, alloc);
   let leaf = || node(Some(log.note()), [], alloc);
-  let pair = |value| {
-    let edges = [
-      (noted_label(log, 1, alloc), leaf()),
-      (noted_label(log, 20, alloc), leaf()),
-    ];
-    node(value, edges, alloc)
-  };
-  let mut edges = vec![
-    (noted_label(log, 2, alloc), pair(None)),
-    (noted_label(log, 17, alloc), pair(Some(log.note()))),
-  ];
-  edges.extend((0..8).map(|_| (noted_label(log, 1, alloc), leaf())));
+  let pair = |value| node(value, [(label(1), leaf()), (label(20), leaf())], alloc);
+  let mut edges = vec![(label(2), pair(None)), (label(17), pair(Some(log.note())))];
+  edges.extend((0..8).map(|_| (label(1), leaf())));
   let wide = node(Some(log.note()), edges, alloc);
-  node(None, [(noted_label(log, 3, alloc), wide)], alloc)
+  node(None, [(label(3), wide)], alloc)
 }
 
 fn check_every_unwind<P: Counter>() {
   // Destructors of values and components: the first one unwinds, then the second ...
   for at in 1.. {
     let (log, alloc) = (Log::default(), BigAlloc::default());
-    let trie = sample::<P>(&log, &alloc);
+    let trie = sample::<P, _>(&log, || log.note(), &alloc);
     log.dropped.set(0);
     log.unwind_at.set(Some(at));
     let unwound = catch_unwind(AssertUnwindSafe(|| drop(trie))).is_err();
@@ -122,10 +118,11 @@ fn check_every_unwind<P: Counter>() {
       break;
     }
   }
-  // Deallocations of blocks, child lists, indexes and long labels.
+  // Deallocations of blocks, edges, long labels, and of an index, which only components
+  // without a destructor have.
   for at in 1.. {
     let (log, alloc) = (Log::default(), BigAlloc::default());
-    let trie = sample::<P>(&log, &alloc);
+    let trie = sample::<P, _>(&log, || 7u8, &alloc);
     alloc.stats.deallocations.set(0);
     alloc.stats.fail_deallocation_at.set(Some(at));
     let unwound = catch_unwind(AssertUnwindSafe(|| drop(trie))).is_err();
@@ -149,10 +146,10 @@ fn shared_nodes_go_with_their_last_owner() {
   fn check<P: Counter>() {
     for first_goes_first in [true, false] {
       let (log, alloc) = (Log::default(), BigAlloc::default());
-      let shared = sample::<P>(&log, &alloc);
+      let shared = sample::<P, _>(&log, || log.note(), &alloc);
       let before = log.drops.borrow().clone();
       let owner = |shared| {
-        let edge = (noted_label(&log, 1, &alloc), shared);
+        let edge = (label_of(1, || log.note(), &alloc), shared);
         node(Some(log.note()), [edge], &alloc)
       };
       let (first, second) = (owner(shared.clone()), owner(shared.clone()));
@@ -165,7 +162,7 @@ fn shared_nodes_go_with_their_last_owner() {
       };
       drop(goes);
       assert!(log.drops.borrow().starts_with(&before));
-      assert_eq!(stays.count(), 15);
+      assert_eq!(stays.node().count(), 15);
       drop(stays);
       log.assert_each_dropped_once();
       alloc.assert_empty();
@@ -191,7 +188,9 @@ fn a_value_can_hold_a_snapshot_of_its_own_trie() {
     let mut trie = Root::<P, u8, Holder<P>, _>::new_in(alloc.clone());
     for key in [b"a".as_slice(), b"ab", b"abc", b"abd", b"b"] {
       let snapshot = trie.clone();
-      trie.insert::<[u8], _>(key.iter(), Holder(Some(snapshot)));
+      trie
+        .insert::<[u8], _>(key.iter(), Holder(Some(snapshot)))
+        .unwrap();
     }
     let last = trie.clone();
     drop(trie);
@@ -211,8 +210,13 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
     let mut trie = Tree::<P>::new_in(alloc.clone());
     // Wide enough for an index, before and after the removal of one.
     for key in 0..12u8 {
-      trie.insert::<[u8], _>([key].iter(), log.note());
+      trie.insert::<[u8], _>([key].iter(), log.note()).unwrap();
     }
+    trie.insert::<[u8], _>([5, 0].iter(), log.note()).unwrap();
+    trie.insert::<[u8], _>([5, 1].iter(), log.note()).unwrap();
+    trie
+      .insert::<[u8], _>([5, 1, 0].iter(), log.note())
+      .unwrap();
     log.unwind_at.set(Some(log.dropped.get() + 1));
     assert!(catch_unwind(AssertUnwindSafe(|| edit(&mut trie))).is_err());
     assert_eq!(trie.len(), left);
@@ -223,11 +227,20 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
     alloc.assert_empty();
   }
   fn check_both<P: Counter>() {
-    check::<P>(11, |trie| {
-      trie.delete_prefix::<[u8], _, _>(|| b"\x03".iter());
+    check::<P>(14, |trie| {
+      trie.delete_prefix::<[u8], _>(b"\x03".iter()).unwrap();
+    });
+    check::<P>(14, |trie| {
+      trie.delete_exact::<[u8], _>(b"\x05\x01".iter()).unwrap();
+    });
+    check::<P>(13, |trie| {
+      trie.delete_prefix::<[u8], _>(b"\x05\x01".iter()).unwrap();
+    });
+    check::<P>(12, |trie| {
+      trie.remove_descendants::<[u8], _>(b"\x05".iter()).unwrap();
     });
     check::<P>(0, |trie| {
-      trie.remove_descendants::<[u8], _, _>(|| b"".iter());
+      trie.remove_descendants::<[u8], _>(b"".iter()).unwrap();
     });
   }
   check_both::<ArcKind>();
@@ -238,13 +251,13 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
 fn teardown_allocates_nothing() {
   fn check<P: Counter>() {
     let (log, alloc) = (Log::default(), BigAlloc::default());
-    let mut trie = sample::<P>(&log, &alloc);
+    let mut trie = sample::<P, _>(&log, || log.note(), &alloc);
     // More levels than the count can keep without an allocation.
     for _ in 0..40 {
       let leaf = node(Some(log.note()), [], &alloc);
       let edges = [
-        (noted_label(&log, 1, &alloc), trie),
-        (noted_label(&log, 1, &alloc), leaf),
+        (label_of(1, || log.note(), &alloc), trie),
+        (label_of(1, || log.note(), &alloc), leaf),
       ];
       trie = node(None, edges, &alloc);
     }
@@ -260,8 +273,8 @@ fn teardown_allocates_nothing() {
 /// A trie of `depth` nodes below each other, built from the last one up, because
 /// a mutator takes the whole way down for each key. Each node has a value, and with
 /// `bushy` also a leaf that comes after the way down.
-fn deep<P: Counter>(depth: usize, bushy: bool) -> Root<P, u8, usize, Global> {
-  let label = |c| Label::from_iter_in([c], Global);
+pub(super) fn deep<P: Counter>(depth: usize, bushy: bool) -> Root<P, u8, usize, Global> {
+  let label = |c| Label::from_iter_in([c], Global).unwrap();
   let leaf = |value| node(Some(value), [], &Global);
   let mut top = leaf(depth);
   for value in (0..depth).rev() {
@@ -276,6 +289,15 @@ fn deep<P: Counter>(depth: usize, bushy: bool) -> Root<P, u8, usize, Global> {
     len: if bushy { 2 * depth + 1 } else { depth + 1 },
     alloc: Global,
   }
+}
+
+pub(super) fn on_a_small_stack(run: fn()) {
+  thread::Builder::new()
+    .stack_size(256 * 1024)
+    .spawn(run)
+    .unwrap()
+    .join()
+    .unwrap();
 }
 
 #[test]
@@ -297,15 +319,10 @@ fn depth_does_not_need_stack() {
     }
     drop(deep::<P>(depth, true));
   }
-  thread::Builder::new()
-    .stack_size(256 * 1024)
-    .spawn(|| {
-      check::<ArcKind>();
-      check::<RcKind>();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+  on_a_small_stack(|| {
+    check::<ArcKind>();
+    check::<RcKind>();
+  });
 }
 
 /// Two owners in two threads, which have some nodes in common and some not. Miri
