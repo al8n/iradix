@@ -33,11 +33,13 @@ use core::{alloc::Allocator, iter::Peekable, mem};
 use std::vec::Vec;
 
 use super::{
+  super::{
+    block::{Change, Label, Link, Loose, Node},
+    count::Counter,
+    room::{NoRoom, reserve, reserve_exact},
+  },
   Root,
-  label::Label,
-  ptr::{Counter, Link},
-  store::{Change, Loose, NoRoom, Node, reserve, reserve_exact, rest_of},
-  walk::{Off, Step, find},
+  walk::{Off, Step, find, rest_of},
 };
 use crate::RadixKey;
 
