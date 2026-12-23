@@ -3,7 +3,7 @@
 use core::{alloc::Allocator, cmp::Ordering, iter::Peekable};
 
 use super::super::{
-  block::{Label, Node},
+  block::{Label, Node, Target},
   count::Counter,
   room::NoRoom,
 };
@@ -15,6 +15,8 @@ pub(super) enum Step {
   End,
   /// It takes this edge to its end, and goes on from the node below or ends there.
   Down(usize),
+  /// It ends at the value in this edge.
+  Leaf(usize),
   /// It leaves the trie.
   Off(Off),
 }
@@ -24,6 +26,8 @@ pub(super) enum Step {
 pub(super) enum Off {
   /// No edge begins with its next component. One that does belongs at this index.
   New(usize),
+  /// It goes on behind the value in this edge.
+  Below(usize),
   /// It ends inside this edge, after so many components of the label.
   Inside(usize, usize),
   /// It takes another way inside this edge, after so many components of the label.
@@ -53,10 +57,15 @@ where
     Err(at) => return Step::Off(Off::New(at)),
   };
   key.next();
-  let label = node.edges()[i].label();
+  let edge = &node.edges()[i];
+  let label = edge.label();
   let matched = 1 + match_prefix::<K, _>(&label[1..], key);
   if matched == label.len() {
-    Step::Down(i)
+    match edge.target() {
+      Target::Node(_) => Step::Down(i),
+      Target::Value(_) if key.peek().is_none() => Step::Leaf(i),
+      Target::Value(_) => Step::Off(Off::Below(i)),
+    }
   } else if key.peek().is_none() {
     Step::Off(Off::Inside(i, matched))
   } else {

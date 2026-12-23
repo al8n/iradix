@@ -31,7 +31,9 @@
 //! - **I3.** In a block with room for edges, a list or table of bytes is initialized
 //!   as a whole, and a list of other components below `len`. A block without room has
 //!   none, and no place for edges, and nobody looks for them.
-//! - **I4.** The value is there exactly if its bit is set.
+//! - **I4.** The value is there exactly if its bit is set. An edge leads to a value, and
+//!   not to a node, exactly if its label is marked. That happens only if `V` is one of
+//!   the plain types, and those are always there.
 //! - **I5.** All allocators of a trie are clones of one, so each can free what another
 //!   one has given. Where a function takes an allocator, `trie/` gives it that of its
 //!   `Root`.
@@ -46,7 +48,7 @@ use core::{
   alloc::{Allocator, Layout},
   cmp::Ordering,
   marker::PhantomData,
-  mem::{self, ManuallyDrop},
+  mem::{self, ManuallyDrop, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
@@ -56,7 +58,7 @@ use loom::cell::UnsafeCell;
 
 pub(super) use super::label::Label;
 use super::{
-  bytes::{self, LIST, is},
+  bytes::{self, LIST, copy_plain, is, is_plain},
   count::{ArcKind, Counter},
   label::Parts,
   room::NoRoom,
@@ -76,13 +78,97 @@ const HAS_VALUE: u32 = 1 << 31;
 
 // ------------------------------------------------------------------------- edges
 
-/// The way from a node to one below it.
+/// The way from a node to what is below it: another node, or a plain value, which lies
+/// in the edge itself.
 ///
 /// It has no allocator, so it cannot free itself: in hand it is a [`Loose`].
 #[repr(C)]
 pub(crate) struct Edge<P: Counter, C, V, A: Allocator> {
   parts: Parts<C>,
-  child: ManuallyDrop<Link<P, C, V, A>>,
+  end: RawEnd<P, C, V, A>,
+}
+
+/// See I4.
+#[repr(C)]
+union RawEnd<P: Counter, C, V, A: Allocator> {
+  node: ManuallyDrop<Link<P, C, V, A>>,
+  value: Bits,
+}
+
+/// The place of a plain value. A copy of it is a clone of the value.
+type Bits = MaybeUninit<u64>;
+
+/// The bits of a plain value.
+#[inline]
+fn to_bits<V>(value: V) -> Bits {
+  assert!(is_plain::<V>());
+  let mut bits = Bits::uninit();
+  // SAFETY: A plain value has no more than the size and the alignment of a `u64`.
+  unsafe { bits.as_mut_ptr().cast::<V>().write(value) };
+  bits
+}
+
+/// The value with these bits.
+///
+/// # Safety
+///
+/// They are those of a plain `V`.
+#[inline]
+unsafe fn from_bits<V>(bits: Bits) -> V {
+  // SAFETY: By the contract.
+  unsafe { bits.as_ptr().cast::<V>().read() }
+}
+
+/// What an edge leads to, to read.
+pub(crate) enum Target<'a, P: Counter, C, V, A: Allocator> {
+  Node(Node<'a, P, C, V, A>),
+  Value(&'a V),
+}
+
+/// What an edge leads to, in hand.
+enum End<P: Counter, C, V, A: Allocator> {
+  Node(Link<P, C, V, A>),
+  /// See I4.
+  Value(Bits),
+}
+
+impl<P: Counter, C, V, A: Allocator> Clone for Target<'_, P, C, V, A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<P: Counter, C, V, A: Allocator> Copy for Target<'_, P, C, V, A> {}
+
+impl<'a, P: Counter, C, V, A: Allocator> Target<'a, P, C, V, A> {
+  /// The value of the key that ends here.
+  #[inline]
+  pub(crate) fn value(self) -> Option<&'a V> {
+    match self {
+      Self::Node(node) => node.value(),
+      Self::Value(value) => Some(value),
+    }
+  }
+
+  /// A copy of the value, if there is one and it is plain.
+  #[inline]
+  pub(crate) fn copy_value(self) -> Option<V> {
+    if is_plain::<V>() {
+      self.value().map(copy_plain)
+    } else {
+      None
+    }
+  }
+
+  /// The number of edges below.
+  #[inline]
+  pub(crate) fn len(self) -> usize {
+    match self {
+      Self::Node(node) => node.len(),
+      Self::Value(_) => 0,
+    }
+  }
 }
 
 impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
@@ -92,17 +178,101 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
   }
 
   #[inline]
-  pub(crate) fn child(&self) -> &Link<P, C, V, A> {
-    &self.child
+  pub(crate) fn target(&self) -> Target<'_, P, C, V, A> {
+    match self.child() {
+      Some(link) => Target::Node(link.node()),
+      // SAFETY: I4: the bits are those of a `V`.
+      None => Target::Value(unsafe { &*(&raw const self.end.value).cast::<V>() }),
+    }
   }
 
-  /// A copy that shares the child, if the label is of bytes and lies in the edge itself.
+  /// The link to the node, if the edge leads to one.
+  #[inline]
+  pub(crate) fn child(&self) -> Option<&Link<P, C, V, A>> {
+    // SAFETY: I4.
+    (!self.has_value()).then(|| unsafe { &*self.end.node })
+  }
+
+  #[inline]
+  fn child_mut(&mut self) -> Option<&mut Link<P, C, V, A>> {
+    if self.has_value() {
+      None
+    } else {
+      // SAFETY: I4.
+      Some(unsafe { &mut *self.end.node })
+    }
+  }
+
+  #[inline]
+  fn has_value(&self) -> bool {
+    is_plain::<V>() && self.parts.mark()
+  }
+
+  /// The end once more: another link to the node, or the same plain value.
+  #[inline]
+  fn share_end(&self) -> End<P, C, V, A> {
+    match self.child() {
+      Some(link) => End::Node(link.clone()),
+      // SAFETY: I4.
+      None => End::Value(unsafe { self.end.value }),
+    }
+  }
+
+  /// Takes the end out.
+  ///
+  /// # Safety
+  ///
+  /// Nobody looks at it again before there is another one.
+  #[inline]
+  unsafe fn take_end(&mut self) -> End<P, C, V, A> {
+    // SAFETY: I4, and by the contract a link moves out once.
+    unsafe {
+      if self.has_value() {
+        End::Value(self.end.value)
+      } else {
+        End::Node(ManuallyDrop::take(&mut self.end.node))
+      }
+    }
+  }
+
+  /// Puts an end where there is none.
+  #[inline]
+  fn put_end(&mut self, end: End<P, C, V, A>) {
+    let (is_value, end) = match end {
+      End::Node(link) => (
+        false,
+        RawEnd {
+          node: ManuallyDrop::new(link),
+        },
+      ),
+      End::Value(value) => (true, RawEnd { value }),
+    };
+    self.parts.set_mark(is_value);
+    self.end = end;
+  }
+
+  /// Leads to `end` from here on. Gives back what it has led to. Only moves.
+  #[inline]
+  fn replace_end(&mut self, end: End<P, C, V, A>) -> End<P, C, V, A> {
+    // SAFETY: The new one follows at once.
+    let old = unsafe { self.take_end() };
+    self.put_end(end);
+    old
+  }
+
+  /// A copy that leads to the same, if the label is of bytes and lies in the edge itself.
   /// It needs no room, and nothing here is foreign code.
   #[inline]
   fn copy_short(&self) -> Option<Self> {
     let parts = self.parts.copy_short()?;
-    let child = ManuallyDrop::new(self.child().clone());
-    Some(Self { parts, child })
+    if let Some(link) = self.child() {
+      // The copy is one more link.
+      P::raise(link.strong());
+    }
+    // SAFETY: I4, and the label has its mark. The link is counted, and a copy of the bits
+    // of a plain value is a clone.
+    let end = unsafe { ptr::read(&self.end) };
+    Some(Self { parts, end })
   }
 }
 
@@ -114,11 +284,30 @@ pub(crate) struct Loose<'a, P: Counter, C, V, A: Allocator> {
 
 impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
   #[inline]
-  fn new(label: Label<C, &'a A>, child: Link<P, C, V, A>) -> Self {
+  fn new(label: Label<C, &'a A>, end: End<P, C, V, A>) -> Self {
     let (parts, alloc) = label.into_parts();
-    let child = ManuallyDrop::new(child);
-    let edge = ManuallyDrop::new(Edge { parts, child });
+    let value = Bits::uninit();
+    let end_to_come = RawEnd { value };
+    let mut edge = Edge {
+      parts,
+      end: end_to_come,
+    };
+    edge.put_end(end);
+    let edge = ManuallyDrop::new(edge);
     Self { edge, alloc }
+  }
+
+  /// # Safety
+  ///
+  /// The edge is not used any more after this.
+  #[inline]
+  unsafe fn take_parts(&mut self) -> (Label<C, &'a A>, End<P, C, V, A>) {
+    // SAFETY: By the contract both move out once. I5 for the parts.
+    unsafe {
+      let end = self.edge.take_end();
+      let parts = ptr::read(&self.edge.parts);
+      (Label::from_parts(parts, self.alloc), end)
+    }
   }
 
   /// The edge, for a node. Whoever takes it has to free it.
@@ -134,34 +323,64 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     self.edge.label()
   }
 
-  /// To a new node that has only a value.
+  /// To a value: in the edge itself if it is plain, else in a node of its own.
   #[inline]
   pub(crate) fn leaf(label: Label<C, A>, value: V, alloc: &'a A) -> Result<Self, NoRoom>
   where
     A: Clone,
   {
     let label = label.lend(alloc);
-    let child = Link::leaf(value, alloc)?;
-    Ok(Self::new(label, child))
+    let end = if is_plain::<V>() {
+      End::Value(to_bits(value))
+    } else {
+      End::Node(Link::leaf(value, alloc)?)
+    };
+    Ok(Self::new(label, end))
   }
 
   /// To this node.
   #[cfg(test)]
   pub(super) fn to(label: Label<C, A>, child: Link<P, C, V, A>, alloc: &'a A) -> Self {
-    Self::new(label.lend(alloc), child)
+    Self::new(label.lend(alloc), End::Node(child))
   }
 
-  /// A copy that shares the child.
+  /// A copy that leads to the same.
   #[inline]
   pub(crate) fn copy_of(edge: &Edge<P, C, V, A>, alloc: &'a A) -> Result<Self, NoRoom>
   where
     C: Clone,
   {
     let label = Label::copy_of_parts(&edge.parts, alloc)?;
-    Ok(Self::new(label, edge.child().clone()))
+    Ok(Self::new(label, edge.share_end()))
   }
 
-  /// A copy of `up` and `low` in one, which shares the child of `low`.
+  /// A copy of `edge` that leads to this plain value.
+  pub(crate) fn to_value(edge: &Edge<P, C, V, A>, value: V, alloc: &'a A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+  {
+    let label = Label::copy_of_parts(&edge.parts, alloc)?;
+    Ok(Self::new(label, End::Value(to_bits(value))))
+  }
+
+  /// A copy of `edge`, which leads to a value. The copy leads to a node with that value,
+  /// and with a leaf with `value` behind `rest`.
+  pub(crate) fn below(
+    edge: &Edge<P, C, V, A>,
+    rest: Label<C, A>,
+    value: V,
+    alloc: &'a A,
+  ) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+    A: Clone,
+  {
+    let link = Link::above(edge, rest, value, alloc)?;
+    let label = Label::copy_of_parts(&edge.parts, alloc)?;
+    Ok(Self::new(label, End::Node(link)))
+  }
+
+  /// A copy of `up` and `low` in one, which leads to where `low` does.
   pub(crate) fn joined(
     up: &Edge<P, C, V, A>,
     low: &Edge<P, C, V, A>,
@@ -174,11 +393,11 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     let mut label = Label::with_room(first.len() + second.len(), alloc)?;
     label.extend(first);
     label.extend(second);
-    Ok(Self::new(label, low.child().clone()))
+    Ok(Self::new(label, low.share_end()))
   }
 
   /// A copy of `edge` with a new node after `n` components. That node gets
-  /// `value`, or a leaf with `value` behind `rest`, and shares the old child.
+  /// `value`, or a leaf with `value` behind `rest`, and leads on to where `edge` does.
   pub(crate) fn middle(
     edge: &Edge<P, C, V, A>,
     n: usize,
@@ -194,21 +413,18 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     let (head, tail) = edge.label().split_at(n);
     let head = Label::copy_of(head, alloc)?;
     let tail = Label::copy_of(tail, alloc)?;
-    edges.fill(&mut link, Loose::new(tail, edge.child().clone()));
-    Ok(Self::new(head, link))
+    edges.fill(&mut link, Loose::new(tail, edge.share_end()));
+    Ok(Self::new(head, End::Node(link)))
   }
 }
 
 impl<P: Counter, C, V, A: Allocator> Drop for Loose<'_, P, C, V, A> {
   #[inline]
   fn drop(&mut self) {
-    // SAFETY: The edge is in no node and is moved out once, here. I5 for the parts.
-    let (label, child) = unsafe {
-      let Edge { parts, child } = ManuallyDrop::take(&mut self.edge);
-      (Label::from_parts(parts, self.alloc), child)
-    };
+    // SAFETY: This is the last use of the edge.
+    let (label, end) = unsafe { self.take_parts() };
     // The label is freed also if this unwinds.
-    drop(ManuallyDrop::into_inner(child));
+    drop(end);
     drop(label);
   }
 }
@@ -832,8 +1048,25 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     Ok(link)
   }
 
-  /// A copy with this value and this change. It has exactly the room that it
-  /// needs, and it shares the children.
+  /// A node with the plain value that `edge` leads to, and with a leaf with `value`
+  /// behind `rest`.
+  fn above(edge: &Edge<P, C, V, A>, rest: Label<C, A>, value: V, alloc: &A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+    A: Clone,
+  {
+    let End::Value(above) = edge.share_end() else {
+      panic!("a value");
+    };
+    let mut link = Self::with_room(2, alloc)?;
+    // SAFETY: I4.
+    link.replace_value(Some(unsafe { from_bits(above) }));
+    link.insert_edge(0, Loose::leaf(rest, value, alloc)?)?;
+    Ok(link)
+  }
+
+  /// A copy with this value and this change. It has exactly the room that it needs, and
+  /// its edges lead to the same nodes.
   pub(crate) fn copy(
     &self,
     value: Option<V>,
@@ -1024,8 +1257,28 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
 
     // From here on it only moves.
     tail.append(&mut edge.parts, n);
-    let child = mem::replace(&mut *edge.child, link);
-    edges.fill(&mut edge.child, Loose::new(tail, child));
+    let old = edge.replace_end(End::Node(link));
+    let middle = edge.child_mut().expect("it was put there");
+    edges.fill(middle, Loose::new(tail, old));
+    Ok(())
+  }
+
+  /// Puts a node behind edge `i`, which leads to a value. The node gets that value, and
+  /// a leaf with `value` behind `rest`.
+  pub(crate) fn split_leaf(
+    &mut self,
+    i: usize,
+    rest: Label<C, A>,
+    value: V,
+    alloc: &A,
+  ) -> Result<(), NoRoom>
+  where
+    C: Clone,
+    A: Clone,
+  {
+    let edge = self.edge_mut(i);
+    let link = Self::above(edge, rest, value, alloc)?;
+    edge.replace_end(End::Node(link));
     Ok(())
   }
 
@@ -1041,9 +1294,32 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     }
   }
 
+  /// The link behind edge `i`, which leads to a node.
   #[inline]
   pub(crate) fn child_mut(&mut self, i: usize) -> &mut Self {
-    &mut self.edge_mut(i).child
+    self.edge_mut(i).child_mut().expect("a node")
+  }
+
+  /// Puts another value behind edge `i`, which leads to one. Gives back the old one.
+  #[inline]
+  pub(crate) fn replace_leaf(&mut self, i: usize, value: V) -> V {
+    let edge = self.edge_mut(i);
+    assert!(edge.has_value(), "a value");
+    let End::Value(old) = edge.replace_end(End::Value(to_bits(value))) else {
+      unreachable!("a value");
+    };
+    // SAFETY: I4.
+    unsafe { from_bits(old) }
+  }
+
+  /// Edge `i` leads to a node with a plain value, and to nothing else that stays. From
+  /// here on it leads to that value itself. Gives back an edge to the node.
+  pub(crate) fn fold_node<'a>(&mut self, i: usize, alloc: &'a A) -> Loose<'a, P, C, V, A> {
+    let edge = self.edge_mut(i);
+    let node = Target::Node(edge.child().expect("a node").node());
+    let value = node.copy_value().expect("a plain value");
+    let old = edge.replace_end(End::Value(to_bits(value)));
+    Loose::new(Label::empty(alloc), old)
   }
 
   #[inline]
@@ -1117,9 +1393,9 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     }
   }
 
-  /// Edge `i` takes over the components and the child of `low`, for which
-  /// [`reserve_label`](Self::reserve_label) has made the room. Gives back what is
-  /// left: an empty label, and the old child.
+  /// Edge `i` takes over the components of `low`, for which
+  /// [`reserve_label`](Self::reserve_label) has made the room, and leads to where `low`
+  /// has led. Gives back what is left: an empty label, and where the edge has led.
   pub(crate) fn join_edge<'a>(
     &mut self,
     i: usize,
@@ -1127,7 +1403,11 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   ) -> Loose<'a, P, C, V, A> {
     let edge = self.edge_mut(i);
     edge.parts.append(&mut low.edge.parts, 0);
-    mem::swap(&mut edge.child, &mut low.edge.child);
+    // The marks, and then the ends.
+    let (mark, low_mark) = (edge.parts.mark(), low.edge.parts.mark());
+    edge.parts.set_mark(low_mark);
+    low.edge.parts.set_mark(mark);
+    mem::swap(&mut edge.end, &mut low.edge.end);
     low
   }
 
@@ -1286,10 +1566,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
     unsafe { self.block().room() }
   }
 
-  /// The node behind edge `i`.
+  /// The node behind edge `i`, which leads to one.
   #[inline]
   pub(crate) fn child(self, i: usize) -> Self {
-    self.edges()[i].child().node()
+    self.edges()[i].child().expect("a node").node()
   }
 
   /// The allocator of this trie.
@@ -1423,8 +1703,8 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
 ///    the block is private memory, and nobody reads its word as a count.
 /// 3. A block enters the list once, from the hands of that owner, with a whole
 ///    node. It leaves the list before it is freed.
-/// 4. Foreign code runs only while the list is whole: a child is settled before its
-///    label is dropped, and a block that is freed is out of the list. If a
+/// 4. Foreign code runs only while the list is whole: a link is settled before the
+///    label of its edge is dropped, and a block that is freed is out of the list. If a
 ///    destructor unwinds, `Rest::drop` goes on where it stopped. A second one
 ///    aborts, as everywhere.
 /// 5. A value that lets go of another trie starts a list of its own. It cannot
@@ -1463,14 +1743,17 @@ impl<P: Counter, C, V, A: Allocator> Rest<P, C, V, A> {
         // The edge stays where it is while its two parts go: moving it would cost more
         // than everything else here.
         // SAFETY: I2, and the node forgets the edge first. So its label goes once, with
-        // the guard, and its link once, with `child`.
-        let (label, child) = unsafe {
+        // the guard, and what it leads to once, with `end`.
+        let (label, end) = unsafe {
           block.set_len(last);
           let edge = edges.add(last).as_mut();
-          let child = ManuallyDrop::take(&mut edge.child);
-          (Dying(&mut edge.parts, alloc), child)
+          let end = edge.take_end();
+          (Dying(&mut edge.parts, alloc), end)
         };
-        if let Some(dead) = child.let_go() {
+        // A plain value needs no drop.
+        if let End::Node(link) = end
+          && let Some(dead) = link.let_go()
+        {
           // SAFETY: Points 1 and 2: the block is ours alone, and its node is whole.
           if unsafe { dead.len() } == 0 {
             drop(Dead(dead));

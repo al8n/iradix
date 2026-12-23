@@ -806,7 +806,8 @@ where
   /// On a uniquely owned target node (refcount 1), `old` is moved into `f(Some(old))`
   /// without cloning so in-place copy-on-write values preserve refcount 1; if `f` panics
   /// after taking `old`, the entry is cleanly removed and the working copy remains
-  /// canonical with an accurate `len` (basic exception guarantee). Panics before
+  /// canonical with an accurate `len` (basic exception guarantee). A number, a `bool`, a
+  /// `char` or `()` is always copied, so there nothing has changed. Panics before
   /// mutating the working copy if `f(None)` mutates an aliased interior-mutable key
   /// component in a way that invalidates the insertion or split order.
   pub fn upsert_with<K, F>(&mut self, key: &K, f: F)

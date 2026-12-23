@@ -1,7 +1,7 @@
 //! What is known about types and bytes only when a generic function is compiled for
 //! them.
 
-use core::{any::TypeId, marker::PhantomData, mem};
+use core::{any::TypeId, marker::PhantomData, mem, ptr};
 
 /// Whether `T` is the type `U`. The compiler decides it: nothing is left at run time.
 ///
@@ -38,14 +38,100 @@ pub(super) fn is<T, U: 'static>() -> bool {
   phantom.id() == TypeId::of::<U>()
 }
 
+/// Whether a value of this type lies in the edge that leads to it, and not in a node of
+/// its own.
+///
+/// The list is closed. A type on it has no more than the 8 bytes and the alignment of a
+/// `u64`, no destructor, no lifetime and no padding, and a copy of its bits is a clone.
+#[inline(always)]
+pub(super) fn is_plain<V>() -> bool {
+  is::<V, u64>()
+    || is::<V, u32>()
+    || is::<V, usize>()
+    || is::<V, ()>()
+    || is::<V, bool>()
+    || is::<V, char>()
+    || is::<V, u8>()
+    || is::<V, u16>()
+    || is::<V, i8>()
+    || is::<V, i16>()
+    || is::<V, i32>()
+    || is::<V, i64>()
+    || is::<V, isize>()
+    || is::<V, f32>()
+    || is::<V, f64>()
+}
+
+/// A copy of a plain value.
+#[inline(always)]
+pub(super) fn copy_plain<V>(value: &V) -> V {
+  assert!(is_plain::<V>());
+  // SAFETY: The type is on the list: a copy of the bits is a clone.
+  unsafe { ptr::from_ref(value).read() }
+}
+
 /// The length of a list of bytes that [`find`] searches.
 pub(super) const LIST: usize = 16;
 
-/// The place of the first `byte` in `list`, or [`LIST`] if it is not there.
-///
-/// No loop and no branch, whatever is found.
+cfg_select! {
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ) => {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64 as arch;
+
+    /// The place of the first `byte` in `list`, or [`LIST`] if it is not there.
+    ///
+    /// No loop and no branch, whatever is found.
+    #[inline(always)]
+    pub(super) fn find(list: &[u8; LIST], byte: u8) -> usize {
+      // SAFETY: The whole build may use SSE2. The load reads the 16 bytes of `list`, and
+      // asks for no alignment.
+      let marks = unsafe {
+        let list = arch::_mm_loadu_si128(list.as_ptr().cast());
+        let is_equal = arch::_mm_cmpeq_epi8(list, arch::_mm_set1_epi8(byte.cast_signed()));
+        // One bit for each byte.
+        arch::_mm_movemask_epi8(is_equal).cast_unsigned()
+      };
+      (marks | 1 << LIST).trailing_zeros() as usize
+    }
+  }
+  all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+  ) => {
+    use core::arch::aarch64 as arch;
+
+    /// The place of the first `byte` in `list`, or [`LIST`] if it is not there.
+    ///
+    /// No loop and no branch, whatever is found.
+    #[inline(always)]
+    pub(super) fn find(list: &[u8; LIST], byte: u8) -> usize {
+      // SAFETY: The whole build may use NEON. The load reads the 16 bytes of `list`, and
+      // asks for no alignment.
+      let marks = unsafe {
+        let is_equal = arch::vceqq_u8(arch::vld1q_u8(list.as_ptr()), arch::vdupq_n_u8(byte));
+        // Four bits for each byte.
+        let nibbles = arch::vshrn_n_u16::<4>(arch::vreinterpretq_u16_u8(is_equal));
+        arch::vget_lane_u64::<0>(arch::vreinterpret_u64_u8(nibbles))
+      };
+      // 64 / 4 without a mark.
+      marks.trailing_zeros() as usize / 4
+    }
+  }
+  _ => {
+    pub(super) use find_in_words as find;
+  }
+}
+
+/// `find` for a target without vectors.
+#[allow(dead_code, reason = "with vectors only the tests need it")]
 #[inline(always)]
-pub(super) fn find(list: &[u8; LIST], byte: u8) -> usize {
+pub(super) fn find_in_words(list: &[u8; LIST], byte: u8) -> usize {
   const LOW: u64 = 0x0101_0101_0101_0101;
   let (low, high) = list.split_at(8);
   // The lowest set bit of a word marks its first byte that is equal. Marks above it
