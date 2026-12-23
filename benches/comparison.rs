@@ -29,7 +29,7 @@ use qp_trie::Trie as QpTrie;
 use radix_trie::{Trie as RadixTrie, TrieCommon};
 use rpds::RedBlackTreeMap;
 
-use iradix::unsync::Radix;
+use iradix::{Utf8, unsync::Radix};
 
 /// The two key sizes every group is parameterized over.
 const SIZES: [usize; 2] = [1_000, 10_000];
@@ -160,7 +160,7 @@ fn build_iradix(keys: &[Vec<u8>]) -> Radix<u8, u64> {
   map
 }
 
-fn build_iradix_str(keys: &[String]) -> Radix<char, u64> {
+fn build_iradix_str(keys: &[String]) -> Radix<Utf8, u64> {
   let mut map = Radix::new();
   for (i, k) in keys.iter().enumerate() {
     map.insert(k.as_str(), i as u64);
@@ -1026,7 +1026,7 @@ fn bench_iter_arc(c: &mut Criterion) {
 }
 
 /// `get_hit_str` — look up all N present `&str` keys from the `paths` set in
-/// `iradix` (`Radix<char, u64>`).
+/// `iradix` (`Radix<Utf8, u64>`).
 fn bench_get_hit_str(c: &mut Criterion) {
   let mut group = c.benchmark_group("get_hit_str");
   for &size in &SIZES {

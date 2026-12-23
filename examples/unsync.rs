@@ -7,7 +7,7 @@
 
 use std::ops::Bound;
 
-use iradix::unsync::Radix;
+use iradix::{Utf8, unsync::Radix};
 
 fn main() {
   insert_and_query();
@@ -17,11 +17,11 @@ fn main() {
   println!("\nunsync example: ok");
 }
 
-/// A `str` key is addressed by `char`, so the component type is `char`. (For
-/// path-*segment* rather than per-character semantics, bring an owned segment
-/// component — see `RadixKey` in the crate docs.)
+/// A trie of `str` keys has `Utf8` components, the bytes of a string. (For path-*segment*
+/// rather than per-byte semantics, bring an owned segment component — see `RadixKey` in
+/// the crate docs.)
 fn insert_and_query() {
-  let mut config: Radix<char, &str> = Radix::new();
+  let mut config: Radix<Utf8, &str> = Radix::new();
   config.insert("app", "root");
   config.insert("app.db", "database");
   config.insert("app.db.pool", "connection pool");
@@ -38,7 +38,7 @@ fn insert_and_query() {
 
 /// The query a plain map cannot answer: the nearest stored prefix of a key.
 fn longest_covered_prefix() {
-  let mut config: Radix<char, &str> = Radix::new();
+  let mut config: Radix<Utf8, &str> = Radix::new();
   config.insert("app", "root");
   config.insert("app.db", "database");
   config.insert("app.db.pool", "connection pool");
@@ -64,23 +64,23 @@ fn longest_covered_prefix() {
 }
 
 fn ordered_queries() {
-  let mut t: Radix<char, u32> = Radix::new();
+  let mut t: Radix<Utf8, u32> = Radix::new();
   for (k, v) in [("a", 1), ("ab", 2), ("b", 3), ("c", 4)] {
     t.insert(k, v);
   }
 
-  // `minimum` / `maximum` reconstruct the key as a `Vec<C>` (here `Vec<char>`).
+  // `minimum` / `maximum` give the key back: a trie of strings gives `String`s.
   let (min_key, min_val) = t.minimum().unwrap();
   let (max_key, max_val) = t.maximum().unwrap();
-  assert_eq!((min_key.as_slice(), min_val), (['a'].as_slice(), &1));
-  assert_eq!((max_key.as_slice(), max_val), (['c'].as_slice(), &4));
+  assert_eq!((min_key.as_str(), min_val), ("a", &1));
+  assert_eq!((max_key.as_str(), max_val), ("c", &4));
 
   // `range` yields reconstructed `(key, value)` pairs in ascending key order.
   // For an unsized key like `str`, bounds are given as `(Bound, Bound)` of
   // borrows (a range expression `a..b` would be `RangeBounds<&str>`, not `str`).
   let in_range: Vec<(String, u32)> = t
     .range::<str, _>((Bound::Included("ab"), Bound::Included("b")))
-    .map(|(k, v)| (k.into_iter().collect(), *v))
+    .map(|(k, v)| (k, *v))
     .collect();
   assert_eq!(in_range, vec![("ab".to_string(), 2), ("b".to_string(), 3)]);
 
@@ -94,7 +94,7 @@ fn ordered_queries() {
 }
 
 fn snapshots_are_isolated() {
-  let mut t: Radix<char, u32> = Radix::new();
+  let mut t: Radix<Utf8, u32> = Radix::new();
   t.insert("k", 1);
 
   let snapshot = t.clone(); // O(1): shares structure, copies no value.

@@ -23,7 +23,7 @@ mod driver {
     },
   };
 
-  use iradix::{BorrowedKey, unsync::Radix};
+  use iradix::{BorrowedKey, Utf8, unsync::Radix};
 
   const KEY_COUNT: usize = 256;
   const PATHS_PER_MODULE: usize = 16;
@@ -260,7 +260,7 @@ mod driver {
     map
   }
 
-  fn build_str(keys: &[String]) -> Radix<char, u64> {
+  fn build_str(keys: &[String]) -> Radix<Utf8, u64> {
     let mut map = Radix::new();
     for (i, k) in keys.iter().enumerate() {
       map.insert(k.as_str(), i as u64);
@@ -287,7 +287,7 @@ mod driver {
     path_segments: Vec<Vec<String>>,
     segment_map: Radix<String, u64>,
     path_strings: Vec<String>,
-    str_map: Radix<char, u64>,
+    str_map: Radix<Utf8, u64>,
     arc_map: Radix<u8, Arc<u64>>,
   }
 

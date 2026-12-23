@@ -36,7 +36,7 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   component type `C`); `to_owned` produces the owned form on `insert`, and `compare`
   orders a stored owned component against a walked borrowed one on descent. Each type
   keys on its natural element: sequences `[C]` / `Vec<C, A>` / `[C; N]` walk
-  `&C` / store `C`; `str` / `String` → `char`; byte-addressed `OsStr` / `OsString` /
+  `&C` / store `C`; `str` / `String` → `Utf8`; byte-addressed `OsStr` / `OsString` /
   `CStr` / `CString` and the integer types (`u8`…`u128`, `i8`…`i128`, big-endian and
   order-preserving within one integer type — a numeric trie must be homogeneous) → `u8`;
   `Path` / `PathBuf` walk borrowed `std::path::Component`s and store `OsString`
@@ -50,10 +50,11 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
   borrows `&C` and a `Path` yields borrowed components). Storing components or
   materializing a range bound can allocate inside the component itself, as for
-  an `OsString` in a path key. Exact and longest-prefix queries require `C: Ord`.
-  Mutations and reads that rebuild keys also require `C: Clone`. Each query accepts
-  a key implementing `RadixKey<Owned = C>`. A `str` key and a `Vec<char>` key over
-  the same characters address the same path.
+  an `OsString` in a path key. Every query accepts a key implementing
+  `RadixKey<Owned = C>`, and `C` can be any type that is `Ord + Clone`.
+- **Strings are strings.** A `Radix<Utf8, V>` takes `&str` keys, is sorted as `str` is,
+  and gives its keys back as `String`s. [`Utf8`] is a byte of a string, so a trie of
+  strings stays apart from one of other bytes.
 - **Persistent + structurally shared.** A clone is an `O(1)` snapshot. An edit takes
   `&mut self`, changes in place what is shared with nobody, and copies what a snapshot
   shares, so old snapshots are never disturbed.
@@ -238,6 +239,7 @@ be dual licensed as above, without any additional terms or conditions.
 [`RadixKey`]: https://docs.rs/iradix/latest/iradix/trait.RadixKey.html
 [`BorrowedKey`]: https://docs.rs/iradix/latest/iradix/struct.BorrowedKey.html
 [`unsync::Radix`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html
+[`Utf8`]: https://docs.rs/iradix/latest/iradix/struct.Utf8.html
 [`sync::Radix`]: https://docs.rs/iradix/latest/iradix/sync/struct.Radix.html
 [`get_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.get_ancestor
 [`strict_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.strict_ancestor

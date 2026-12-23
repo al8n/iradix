@@ -17,9 +17,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `sync::Txn` has all functions of a `Radix`, through `Deref`. It is `Clone`, and
   `From<sync::Radix>` takes a trie over without a clone.
 - `FromIterator<(Vec<C>, V)>` for `unsync::Radix`.
+- `Utf8`, a byte of a string, and `Component`, which is every type that is `Ord + Clone`
+  and `Utf8`.
+- `RadixKey::as_owned`: a key type whose components lie side by side can say so, and a
+  trie then compares whole labels at once. All built-in keys of that kind do.
 
 ### Changed
 
+- **BREAKING:** `str` and `String` keys have `Utf8` components instead of `char`s. A trie
+  of strings is a `Radix<Utf8, V>` now. It is in the same order, and it gives its keys
+  back as `String`s: `iter`, `keys`, `range`, `walk_prefix`, `walk_path`, `minimum` and
+  `maximum` do. `[char]` and `Vec<char>` keys still have a `Radix<char, V>`.
+- **BREAKING:** `RadixKey::Owned` is bound by `Component` instead of `Ord + Clone`. An
+  implementation stays as it is.
 - **BREAKING:** `sync::Txn::allocator`, `len` and `is_empty` are no longer `const`: they
   are those of the `Radix` in it.
 - An edit copies each node that a snapshot shares once, with the change already in the
