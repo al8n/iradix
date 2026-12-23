@@ -356,7 +356,7 @@ fn local_trie_uses_only_its_allocator() {
 }
 
 #[test]
-fn snapshots_and_publication_use_only_their_allocator() {
+fn snapshots_and_commits_use_only_their_allocator() {
   let alloc = CountingAlloc::default();
   assert_zero_global_allocs(|| {
     let empty = sync::Radix::<u8, u32, _>::new_in(alloc.clone());
@@ -364,8 +364,6 @@ fn snapshots_and_publication_use_only_their_allocator() {
     let mut txn = empty.txn();
     populate!(txn, alloc);
     let base = txn.commit();
-    #[cfg(feature = "watch")]
-    base.notify_changes_since(&empty);
 
     let snapshot = base.clone();
     let key = check_snapshot!(snapshot, alloc);
@@ -373,16 +371,12 @@ fn snapshots_and_publication_use_only_their_allocator() {
     txn.upsert_with(b"ab", |v| v.map(|v| v + 1));
     txn.insert(SIBLING, 6);
     let next = txn.commit();
-    #[cfg(feature = "watch")]
-    next.publish_to(&base, || true);
     assert_eq!(base.get(b"ab"), Some(&2));
     assert_eq!(next.get(b"ab"), Some(&3));
 
     let mut txn = next.txn();
     txn.clear();
     let cleared = txn.commit();
-    #[cfg(feature = "watch")]
-    cleared.notify_changes_since(&next);
     assert!(cleared.is_empty());
     let mut txn = snapshot.txn();
     prune!(txn, key, alloc);
@@ -1044,14 +1038,6 @@ fn borrowed_reads_do_not_require_clone() {
 
   fn read_shared(tree: &sync::Radix<u8, u32, NoCloneAlloc>) {
     check_borrowed_reads!(tree);
-    #[cfg(feature = "watch")]
-    {
-      drop(tree.watch(b"key"));
-      drop(tree.watch_prefix(b"key"));
-      drop(tree.get_watch(b"key"));
-      tree.notify_changes_since(tree);
-      tree.publish_to(tree, || false);
-    }
   }
 
   // Opening a transaction always clones A. Type-check its nonallocating
@@ -1059,17 +1045,11 @@ fn borrowed_reads_do_not_require_clone() {
   let _check_txn = |mut txn: sync::Txn<u8, u32, NoCloneAlloc>| {
     check_borrowed_reads!(txn);
     txn.clear();
-    #[cfg(not(feature = "watch"))]
     read_shared(&txn.commit());
   };
 
-  #[cfg(not(feature = "watch"))]
-  {
-    const TREE: sync::Radix<u8, u32, NoCloneAlloc> = sync::Radix::new_in(NoCloneAlloc);
-    read_shared(&TREE);
-  }
-  #[cfg(feature = "watch")]
-  let _check_watch = read_shared;
+  const TREE: sync::Radix<u8, u32, NoCloneAlloc> = sync::Radix::new_in(NoCloneAlloc);
+  read_shared(&TREE);
 
   // Verify `Ancestors` / `PathEntries` / `Values` / `RevValues` supertraits
   // compile with a non-cloneable allocator (`NoCloneAlloc`).
@@ -1203,147 +1183,4 @@ fn iterators_use_only_custom_allocator_and_support_supertraits() {
     check_iterators_in_custom_alloc!(shared, alloc);
   });
   alloc.assert_empty();
-}
-
-#[cfg(feature = "watch")]
-mod publication {
-  use super::*;
-  use core::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll, Waker},
-  };
-
-  fn poll(changed: &mut sync::Changed) -> Poll<()> {
-    Future::poll(Pin::new(changed), &mut Context::from_waker(Waker::noop()))
-  }
-
-  #[test]
-  fn empty_transitions_need_no_allocator_clone_or_buffer() {
-    for publish in [false, true] {
-      let alloc = PanicCloneAlloc::default();
-      let base = sync::Radix::new_in(alloc.clone());
-      let same = base.txn().commit();
-      let mut txn = base.txn();
-      txn.insert(b"k", 1);
-      let next = txn.commit();
-      let mut changed = base.watch(b"k").changed();
-      assert!(poll(&mut changed).is_pending());
-
-      let calls = alloc.alloc_calls();
-      alloc.fail_clone.store(true, Relaxed);
-      let mut swapped = false;
-      same.publish_to(&base, || {
-        swapped = true;
-        true
-      });
-      assert!(swapped);
-      same.notify_changes_since(&base);
-      next.publish_to(&base, || false);
-      assert!(poll(&mut changed).is_pending());
-      if publish {
-        next.publish_to(&base, || true);
-      } else {
-        next.notify_changes_since(&base);
-      }
-      assert!(poll(&mut changed).is_ready());
-      assert_eq!(alloc.alloc_calls(), calls);
-      drop((changed, next, same, base));
-      alloc.assert_empty();
-    }
-  }
-
-  #[test]
-  fn shared_root_skips_collection_but_still_attempts_swap() {
-    let alloc = PanicCloneAlloc::default();
-    let mut txn = sync::Radix::new_in(alloc.clone()).txn();
-    txn.insert(b"k", 1);
-    let base = txn.commit();
-    let same = base.txn().commit();
-    let mut changed = base.watch(b"k").changed();
-    let calls = alloc.alloc_calls();
-    alloc.fail_clone.store(true, Relaxed);
-    let mut swapped = false;
-    same.publish_to(&base, || {
-      swapped = true;
-      true
-    });
-    assert!(swapped);
-    same.notify_changes_since(&base);
-    assert!(poll(&mut changed).is_pending());
-    assert_eq!(alloc.alloc_calls(), calls);
-    drop((changed, same, base));
-    alloc.assert_empty();
-  }
-
-  #[test]
-  fn comparison_panic_during_collection_prevents_swap() {
-    let mut txn = sync::Radix::new().txn();
-    txn.insert(&[Component(99)], 1);
-    let base = txn.commit();
-    let root: &[Component] = &[];
-    let mut changed = base.watch(root).changed();
-    let mut txn = base.txn();
-    txn.insert(root, 2);
-    let next = txn.commit();
-
-    // The root slot is collected before the diff compares its child edges.
-    let mut swap_called = false;
-    expect_panic(|| {
-      next.publish_to(&base, || {
-        swap_called = true;
-        true
-      });
-    });
-    assert!(!swap_called);
-    assert!(poll(&mut changed).is_pending());
-  }
-
-  #[test]
-  fn direct_notification_and_publish_borrow_allocator_without_cloning() {
-    for publish in [false, true] {
-      for clear in [false, true] {
-        let alloc = PanicCloneAlloc::default();
-        let mut txn = sync::Radix::new_in(alloc.clone()).txn();
-        txn.insert(b"changed", 1);
-        txn.insert(b"kept", 2);
-        let base = txn.commit();
-        let mut txn = base.txn();
-        if clear {
-          txn.clear();
-        } else {
-          txn.insert(b"changed", 3);
-        }
-        let next = txn.commit();
-        let mut w_changed = base.watch(b"changed").changed();
-        let mut w_kept = base.watch(b"kept").changed();
-        assert!(poll(&mut w_changed).is_pending());
-        assert!(poll(&mut w_kept).is_pending());
-
-        alloc.fail_clone.store(true, Relaxed);
-        if publish {
-          next.publish_to(&base, || false);
-          assert!(poll(&mut w_changed).is_pending());
-          assert!(poll(&mut w_kept).is_pending());
-          let mut swap_called = false;
-          next.publish_to(&base, || {
-            swap_called = true;
-            true
-          });
-          assert!(swap_called);
-        } else {
-          // Simulate external publication followed by direct notification.
-          next.notify_changes_since(&base);
-        }
-        assert!(poll(&mut w_changed).is_ready());
-        if clear {
-          assert!(poll(&mut w_kept).is_ready());
-        } else {
-          assert!(poll(&mut w_kept).is_pending());
-        }
-        drop((w_changed, w_kept, next, base));
-        alloc.assert_empty();
-      }
-    }
-  }
 }

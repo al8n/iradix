@@ -13,25 +13,12 @@ keywords = ["radix", "trie", "persistent", "immutable", "copy-on-write"]
 
 [features]
 default = ["std"]
-std = ["event-listener?/std"]
+std = []
 alloc = []
-watch = ["dep:event-listener"]
-future = ["dep:agnostic-lite", "watch"]
-tokio = ["future", "agnostic-lite/tokio"]
-smol = ["future", "agnostic-lite/smol"]
-
-[dependencies]
-event-listener = { version = "5", optional = true, default-features = false }
-agnostic-lite = { version = "0.7", optional = true, default-features = false, features = [
-  "time",
-] }
 
 [dev-dependencies]
 arc-swap = "1"
 proptest = "1"
-pollster = "1"
-agnostic-lite = { version = "0.7", features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
 
 # Benchmark harness and comparison targets (see `benches/comparison.rs`).
 criterion = "0.8"
@@ -63,11 +50,3 @@ harness = false
 [[bench]]
 name = "icount"
 harness = false
-
-[[example]]
-name = "watch"
-required-features = ["watch", "std"]
-
-[[example]]
-name = "watch_timeout"
-required-features = ["tokio", "std"]

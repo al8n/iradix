@@ -27,12 +27,10 @@ mod ptr;
 mod tests;
 
 use label::Label;
-#[cfg(any(feature = "watch", test))]
-pub(crate) use ptr::NodeArc;
 use ptr::NodePtr;
-#[cfg(test)]
-pub(crate) use ptr::NodeRc;
 pub(crate) use ptr::{ArcKind, RcKind};
+#[cfg(test)]
+pub(crate) use ptr::{NodeArc, NodeRc};
 
 type Link<P, C, V, A> = <P as NodePtr>::Ptr<Node<P, C, V, A>, A>;
 
@@ -132,12 +130,6 @@ impl<P: NodePtr, C, V, A: Allocator> Drop for NormalizeOnUnwind<'_, P, C, V, A> 
   }
 }
 
-#[cfg(feature = "watch")]
-pub(crate) use watch::WatchSlot;
-
-#[cfg(feature = "watch")]
-mod watch;
-
 /// An edge from a parent node to a child, carrying the path-compressed label.
 ///
 /// The label lives in the parent (edge-in-parent), so splitting an edge never
@@ -188,11 +180,6 @@ where
   /// Invariant: empty iff `children.len() <= FIRSTS_THRESHOLD`; otherwise
   /// `firsts.len() == children.len()` and `firsts[i] == children[i].label[0]`.
   pub(crate) firsts: Vec<C, A>,
-  /// This version's change channel. A copy-on-write clone makes a *fresh* slot (a
-  /// new version is a new channel); the old node keeps its own, fired when the
-  /// publish-time structural diff sees it replaced.
-  #[cfg(feature = "watch")]
-  pub(crate) watch: WatchSlot,
 }
 
 impl<P, C, V, A> Clone for Node<P, C, V, A>
@@ -224,13 +211,11 @@ where
       value,
       firsts: Vec::new_in(children.allocator().clone()),
       children,
-      #[cfg(feature = "watch")]
-      watch: WatchSlot::new(),
     }
   }
 
   /// Clones this node's child edges and `firsts` index with a caller-supplied
-  /// `value` (and a fresh change slot under `watch`), without cloning `self.value`.
+  /// `value`, without cloning `self.value`.
   #[inline]
   fn clone_with_value(&self, value: Option<V>) -> Self
   where
@@ -240,8 +225,6 @@ where
       value,
       children: self.children.clone(),
       firsts: self.firsts.clone(),
-      #[cfg(feature = "watch")]
-      watch: WatchSlot::new(),
     }
   }
 
@@ -929,8 +912,8 @@ impl<P: NodePtr, C: Ord, V, A: Allocator + Clone> Node<P, C, V, A> {
 }
 
 impl<P: NodePtr, C: Clone, V: Clone, A: Allocator + Clone> Node<P, C, V, A> {
-  /// Keep a shared link installed until the entire edit succeeds. Even a
-  /// replacement with identical contents is observable by pointer-based watches.
+  /// Keeps the shared link installed until the entire edit succeeds, so an edit
+  /// that unwinds leaves the trie as it was.
   #[inline]
   fn edit_shared<R>(
     link: &mut Link<P, C, V, A>,

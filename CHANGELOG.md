@@ -6,6 +6,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `sync::Radix::new` and `new_in` are `const` in every build, and `new_in` and
+  `Txn::commit` ask for nothing more than `A: Allocator`.
+- No feature brings a dependency any more: `std` and `alloc` are left.
+
+### Removed
+
+- **BREAKING:** The feature `watch` is gone, and with it `future`, `tokio` and
+  `smol`. Whether somebody has to be woken is known where versions are published,
+  not in the trie: a node can be part of two published versions, or come back.
+  Compare the version that you publish with the one before it:
+  `new.shares_prefix(&old, prefix)`. radex has watches on top of this.
+
 ## [0.5.0]
 
 ### Added

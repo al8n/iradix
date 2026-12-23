@@ -84,8 +84,6 @@ fn compact_ownership_and_labels() {
   const { assert!(size_of::<BigAlloc>() >= 64) };
   assert_eq!(size_of::<NodeArc<u64, BigAlloc>>(), word);
   assert_eq!(size_of::<NodeRc<u64, BigAlloc>>(), word);
-  #[cfg(feature = "watch")]
-  assert_eq!(size_of::<super::WatchSlot>(), word);
   // The inline bytes occupy four words on 32-bit targets.
   #[cfg(target_pointer_width = "64")]
   let label_bytes = 3 * word;
