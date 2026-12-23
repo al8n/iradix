@@ -20,6 +20,7 @@ mod failures;
 mod interleavings;
 mod teardown;
 mod values;
+mod versions;
 
 #[derive(Default)]
 pub(super) struct Stats {
