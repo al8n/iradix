@@ -298,6 +298,13 @@ fn a_trie_of_strings_gives_strings_back() {
 
   let expected = ["", "hèllo", "héllo", "漢", "漢字", "😀"].map(String::from);
   assert!(t.keys().eq(expected.clone()));
+  let mut entries = t.iter();
+  assert_eq!(entries.next_back_ref(), Some(("😀", &5)));
+  assert_eq!(entries.next_ref(), Some(("", &0)));
+  assert_eq!(entries.next_ref(), Some(("hèllo", &2)));
+  let mut below = t.walk_prefix_strict("漢");
+  assert_eq!(below.next_ref(), Some(("漢字", &3)));
+  assert_eq!(below.next_back_ref(), None);
   assert!(t.values().eq(&[0, 2, 1, 4, 3, 5]));
   assert_eq!(t.minimum(), Some((String::new(), &0)));
   assert_eq!(t.maximum(), Some((String::from("😀"), &5)));
@@ -1460,7 +1467,7 @@ fn values_rev_is_reverse_of_values() {
   t.insert(&bytes(b"b"), 4);
   let fwd: Vec<u32> = t.values().copied().collect();
   assert_eq!(fwd, vec![1, 2, 3, 4]); // a, ab, abc, b
-  let rev: Vec<u32> = t.values_rev().copied().collect();
+  let rev: Vec<u32> = t.values().rev().copied().collect();
   assert_eq!(rev, vec![4, 3, 2, 1]);
 }
 
@@ -1473,15 +1480,15 @@ fn descendants_rev_is_reverse_strict() {
   t.insert(&bytes(b"a/z"), 3);
   let fwd: Vec<u32> = t.descendants(b"a".as_slice()).copied().collect();
   assert_eq!(fwd, vec![1, 2, 3]);
-  let rev: Vec<u32> = t.descendants_rev(b"a".as_slice()).copied().collect();
+  let rev: Vec<u32> = t.descendants(b"a".as_slice()).rev().copied().collect();
   assert_eq!(rev, vec![3, 2, 1]);
 }
 
 #[test]
 fn rev_iters_empty() {
   let t: Trie = Radix::new();
-  assert_eq!(t.values_rev().count(), 0);
-  assert_eq!(t.descendants_rev(b"x".as_slice()).count(), 0);
+  assert_eq!(t.values().rev().count(), 0);
+  assert_eq!(t.descendants(b"x".as_slice()).rev().count(), 0);
 }
 
 // ----- range / seek_lower_bound -------------------------------------------
@@ -1615,7 +1622,12 @@ fn reverse_seek_lower_bound_positions() {
   t.insert(&bytes(b"a"), 1);
   t.insert(&bytes(b"c"), 3);
   t.insert(&bytes(b"e"), 5);
-  let rseek = |k: &[u8]| -> Vec<u32> { t.seek_reverse_lower_bound(k).map(|(_, v)| *v).collect() };
+  let rseek = |k: &[u8]| -> Vec<u32> {
+    t.range::<[u8], _>((Bound::Unbounded, Bound::Included(k)))
+      .rev()
+      .map(|(_, v)| *v)
+      .collect()
+  };
   assert_eq!(rseek(b"c"), vec![3, 1]); // exact stored key
   assert_eq!(rseek(b"d"), vec![3, 1]); // between two keys
   assert_eq!(rseek(b"e"), vec![5, 3, 1]); // last key
@@ -1641,7 +1653,12 @@ fn reverse_seek_lower_bound_positions() {
   {
     m.insert(k, i as u32);
   }
-  let keys = |k: &[u8]| -> Vec<Vec<u8>> { m.seek_reverse_lower_bound(k).map(|(k, _)| k).collect() };
+  let keys = |k: &[u8]| -> Vec<Vec<u8>> {
+    m.range::<[u8], _>((Bound::Unbounded, Bound::Included(k)))
+      .rev()
+      .map(|(k, _)| k)
+      .collect()
+  };
   // "f" is a prefix of "foo"/"found": keys <= "foo" excludes "found"/"zap"/"zip".
   assert_eq!(
     keys(b"foo"),
@@ -1686,7 +1703,7 @@ fn range_rev_descending_with_bounds() {
     t.insert(k, v);
   }
   let rr = |r: (Bound<&[u8]>, Bound<&[u8]>)| -> Vec<(Vec<u8>, u32)> {
-    t.range_rev::<[u8], _>(r).map(|(k, v)| (k, *v)).collect()
+    t.range::<[u8], _>(r).rev().map(|(k, v)| (k, *v)).collect()
   };
   assert_eq!(
     rr((Bound::Unbounded, Bound::Unbounded)),
@@ -1789,7 +1806,8 @@ fn walk_prefix_and_path_yield_keys() {
   );
   // descending form reverses the order.
   assert_eq!(
-    t.walk_prefix_rev(b"a".as_slice())
+    t.walk_prefix(b"a".as_slice())
+      .rev()
       .map(|(k, v)| (k, *v))
       .collect::<Vec<_>>(),
     vec![(bytes(b"a/b/c"), 3), (bytes(b"a/b"), 2), (bytes(b"a"), 1)]
@@ -1802,7 +1820,8 @@ fn walk_prefix_and_path_yield_keys() {
     vec![(bytes(b"a"), 1), (bytes(b"a/b"), 2), (bytes(b"a/b/c"), 3)]
   );
   assert_eq!(
-    t.walk_path_rev(b"a/b/c".as_slice())
+    t.walk_path(b"a/b/c".as_slice())
+      .rev()
       .map(|(k, v)| (k, *v))
       .collect::<Vec<_>>(),
     vec![(bytes(b"a/b/c"), 3), (bytes(b"a/b"), 2), (bytes(b"a"), 1)]
@@ -1878,7 +1897,7 @@ proptest! {
     let fwd: Vec<u32> = trie.values().copied().collect();
     let model_vals: Vec<u32> = model.values().copied().collect();
     prop_assert_eq!(&fwd, &model_vals);
-    let rev: Vec<u32> = trie.values_rev().copied().collect();
+    let rev: Vec<u32> = trie.values().rev().copied().collect();
     let mut want_rev = model_vals.clone();
     want_rev.reverse();
     prop_assert_eq!(rev, want_rev);
@@ -1914,16 +1933,16 @@ proptest! {
       .map(|(_, v)| *v)
       .collect();
     prop_assert_eq!(&d_fwd, &d_want);
-    let d_rev: Vec<u32> = trie.descendants_rev(del.as_slice()).copied().collect();
+    let d_rev: Vec<u32> = trie.descendants(del.as_slice()).rev().copied().collect();
     let mut d_rev_want = d_want.clone();
     d_rev_want.reverse();
     prop_assert_eq!(d_rev, d_rev_want);
 
-    // range_rev == reverse of forward range, over every bound-kind combination.
+    // In reverse it is the reverse of the forward range, over every bound-kind combination.
     for &lo in &los {
       for &hi in &his {
         let got_rev: Vec<(Vec<u8>, u32)> = trie
-          .range_rev::<[u8], _>((lo, hi))
+          .range::<[u8], _>((lo, hi)).rev()
           .map(|(k, v)| (k, *v))
           .collect();
         let mut want_rev = model_range(&model, lo, hi);
@@ -1934,7 +1953,7 @@ proptest! {
 
     // seek_reverse_lower_bound(k) == reverse of range(..=k): keys <= k, descending.
     let rseek: Vec<(Vec<u8>, u32)> = trie
-      .seek_reverse_lower_bound(del.as_slice())
+      .range::<[u8], _>((Bound::Unbounded, Bound::Included(del.as_slice()))).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut rseek_want = model_range(&model, Bound::Unbounded, Bound::Included(del.as_slice()));
@@ -1972,7 +1991,7 @@ proptest! {
       .collect();
     prop_assert_eq!(&wp, &wp_want);
     let wpr: Vec<(Vec<u8>, u32)> = trie
-      .walk_prefix_rev(del.as_slice())
+      .walk_prefix(del.as_slice()).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut wp_rev_want = wp_want.clone();
@@ -1991,7 +2010,7 @@ proptest! {
       .collect();
     prop_assert_eq!(&wps, &wps_want);
     let wpsr: Vec<(Vec<u8>, u32)> = trie
-      .walk_prefix_strict_rev(del.as_slice())
+      .walk_prefix_strict(del.as_slice()).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut wps_rev_want = wps_want.clone();
@@ -2007,7 +2026,7 @@ proptest! {
       .collect();
     prop_assert_eq!(&wpath, &wpath_want);
     let wpathr: Vec<(Vec<u8>, u32)> = trie
-      .walk_path_rev(del.as_slice())
+      .walk_path(del.as_slice()).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut wpath_rev_want = wpath_want.clone();
@@ -2349,7 +2368,7 @@ fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
   assert_eq!(t.len(), 12);
   assert_eq!(t.root_child_count(), 12);
 
-  // Searches by keys (get) and by stored components (range / range_rev).
+  // Searches by keys (get) and by stored components (range, both ways).
   for idx in 0u8..12 {
     let k = [b'a' + idx, b'0'];
     assert_eq!(t.get(k.as_slice()), Some(&u32::from(idx)));
@@ -2363,10 +2382,11 @@ fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
     .collect();
   assert_eq!(mid_fwd, vec![3, 4, 5, 6, 7, 8]);
   let mid_rev: Vec<u32> = t
-    .range_rev::<[u8], _>((
+    .range::<[u8], _>((
       Bound::Included(b"d0".as_slice()),
       Bound::Included(b"i0".as_slice()),
     ))
+    .rev()
     .map(|(_, v)| *v)
     .collect();
   assert_eq!(mid_rev, vec![8, 7, 6, 5, 4, 3]);
@@ -2588,32 +2608,22 @@ fn iterator_trait_bounds_are_minimal() {
   fn assert_double_ended<T: DoubleEndedIterator>(_: &T) {}
   fn assert_debug<T: core::fmt::Debug>(_: &T) {}
 
-  let _values = |it: Values<'_, Opaque, Opaque>| {
+  fn assert_send<T: Send>(_: &T) {}
+
+  let _iter = |it: Iter<'_, u8, Opaque>| {
     let _ = it.clone();
     assert_fused(&it);
     assert_exact(&it);
     assert_double_ended(&it);
   };
-  let _rev_values = |it: RevValues<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_exact(&it);
-  };
-  let _desc = |it: Descendants<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-  };
-  let _rev_desc = |it: RevDescendants<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-  };
-  let _anc = |it: Ancestors<'_, Opaque>| {
+  let _keys = |it: Keys<'_, u8, Opaque>| {
     let _ = it.clone();
     assert_fused(&it);
     assert_exact(&it);
     assert_double_ended(&it);
+    assert_debug(&it);
   };
-  let _path = |it: PathEntries<'_, u8, Opaque>| {
+  let _values = |it: Values<'_, u8, Opaque>| {
     let _ = it.clone();
     assert_fused(&it);
     assert_exact(&it);
@@ -2624,15 +2634,30 @@ fn iterator_trait_bounds_are_minimal() {
     assert_fused(&it);
     assert_double_ended(&it);
   };
-  let _rev_range = |it: RevRange<'_, u8, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-  };
-  let _keys = |it: Keys<'_, u8, Opaque>| {
+  let _values_range = |it: ValuesRange<'_, u8, Opaque>| {
     let _ = it.clone();
     assert_fused(&it);
     assert_double_ended(&it);
-    assert_debug(&it);
+  };
+  let _desc = |it: Descendants<'_, u8, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_double_ended(&it);
+  };
+  // These two hold nothing of the trie but its values.
+  let _anc = |it: Ancestors<'_, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_exact(&it);
+    assert_double_ended(&it);
+    assert_send(&it);
+  };
+  let _path = |it: PathEntries<'_, u8, Opaque>| {
+    let _ = it.clone();
+    assert_fused(&it);
+    assert_exact(&it);
+    assert_double_ended(&it);
+    assert_send(&it);
   };
 }
 
@@ -2715,7 +2740,7 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   assert_eq!(anc_clone.len(), 0);
   assert_eq!(anc_clone.next_back(), None);
 
-  // PathEntries forward (`walk_path`) and reverse (`walk_path_rev`).
+  // PathEntries forward and reverse.
   let mut path = t.walk_path(b"abcdef".as_slice());
   assert_eq!(path.len(), 6);
   assert_eq!(path.size_hint(), (6, Some(6)));
@@ -2771,27 +2796,11 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   assert_eq!(path_clone.nth_back(usize::MAX), None);
   assert_eq!(path_clone.len(), 0);
 
-  let mut path_rev = t.walk_path_rev(b"abcdef".as_slice());
-  assert_eq!(
-    path_rev
-      .as_slice()
-      .iter()
-      .map(|(_, v)| **v)
-      .collect::<Vec<_>>(),
-    vec![5, 4, 3, 2, 1, 0]
-  );
+  let mut path_rev = t.walk_path(b"abcdef".as_slice()).rev();
   assert_eq!(path_rev.next(), Some((bytes(b"abcde"), &5)));
   assert_eq!(path_rev.next_back(), Some((bytes(b""), &0)));
-  assert_eq!(
-    path_rev
-      .as_slice()
-      .iter()
-      .map(|(_, v)| **v)
-      .collect::<Vec<_>>(),
-    vec![4, 3, 2, 1]
-  );
   assert_eq!(path_rev.clone().count(), 4);
-  assert_eq!(path_rev.last(), Some((bytes(b"a"), &1)));
+  assert_eq!(path_rev.next_back(), Some((bytes(b"a"), &1)));
 }
 
 #[test]
@@ -2814,7 +2823,7 @@ fn values_and_rev_values_exact_size_double_ended_and_exhaustive_interleaving() {
     assert_eq!(vals.clone().fold(1u32, |a, &v| a * 10 + v), 1);
     assert_eq!(vals.rfold(1u32, |a, &v| a * 10 + v), 1);
 
-    let mut rvals = t.values_rev();
+    let mut rvals = t.values().rev();
     assert_eq!(rvals.len(), 0);
     assert_eq!(rvals.size_hint(), (0, Some(0)));
     assert_eq!(rvals.clone().count(), 0);
@@ -2831,7 +2840,7 @@ fn values_and_rev_values_exact_size_double_ended_and_exhaustive_interleaving() {
     assert_eq!(t.iter().size_hint(), (0, Some(0)));
     assert_eq!(t.iter().next(), None);
     assert_eq!(t.iter().next_back(), None);
-    assert_eq!(t.range_rev::<[u8], _>(..).size_hint(), (0, Some(0)));
+    assert_eq!(t.range::<[u8], _>(..).rev().size_hint(), (0, Some(0)));
     assert_eq!(t.walk_prefix(b"".as_slice()).size_hint(), (0, Some(0)));
     assert_eq!(t.walk_prefix(b"".as_slice()).next_back(), None);
   }
@@ -2846,16 +2855,15 @@ fn values_and_rev_values_exact_size_double_ended_and_exhaustive_interleaving() {
     let expected: Vec<u32> = all_keys[..n].iter().map(|&(_, v)| v).collect();
 
     assert!(std::format!("{:?}", trie.values()).contains("Values"));
-    assert!(std::format!("{:?}", trie.values_rev()).contains("RevValues"));
     assert_eq!(trie.values().count(), n);
-    assert_eq!(trie.values_rev().count(), n);
+    assert_eq!(trie.values().rev().count(), n);
     assert_eq!(trie.values().last(), expected.last());
     assert_eq!(
-      trie.values_rev().copied().collect::<Vec<_>>(),
+      trie.values().rev().copied().collect::<Vec<_>>(),
       expected.iter().copied().rev().collect::<Vec<_>>()
     );
     assert_eq!(
-      trie.values_rev().fold(Vec::new(), |mut a, &v| {
+      trie.values().rev().fold(Vec::new(), |mut a, &v| {
         a.push(v);
         a
       }),
@@ -2909,7 +2917,7 @@ fn values_and_rev_values_exact_size_double_ended_and_exhaustive_interleaving() {
 #[test]
 fn iter_keys_into_iterator_and_range_double_ended() {
   let mut trie: Trie = Radix::new();
-  // Build a wide + multi-level trie (20 entries) to exercise rebalancing splits.
+  // Build a wide + multi-level trie (20 entries).
   for i in 0u8..12 {
     trie.insert(&[b'a' + i], u32::from(i));
   }
@@ -2970,8 +2978,12 @@ fn iter_keys_into_iterator_and_range_double_ended() {
   assert_eq!(kit.next_back(), None);
 
   // `Range` from `walk_prefix`, `walk_prefix_strict`, `seek_lower_bound`, and bounded `range`.
-  fn check_range(mut it: Range<'_, u8, u32>, want: Vec<(Vec<u8>, u32)>) {
-    assert!(std::format!("{it:?}").contains("Range"));
+  fn check_range<'a, I>(mut it: I, want: Vec<(Vec<u8>, u32)>)
+  where
+    I: DoubleEndedIterator<Item = (Vec<u8>, &'a u32)> + Clone + core::fmt::Debug,
+  {
+    let shown = std::format!("{it:?}");
+    assert!(shown.starts_with("Iter([") || shown.starts_with("Range(["));
     assert_eq!(it.clone().map(|(k, &v)| (k, v)).collect::<Vec<_>>(), want);
     assert_eq!(
       it.clone().rev().map(|(k, &v)| (k, v)).collect::<Vec<_>>(),
@@ -3061,20 +3073,23 @@ fn iter_keys_into_iterator_and_range_double_ended() {
   assert_eq!(inv.size_hint(), (0, Some(0)));
   check_range(inv, Vec::new());
 
-  // `RevRange`, `Descendants`, and `RevDescendants`: size_hint, fold, clone, debug, fused.
-  let inv_rev = trie.range_rev::<[u8], _>((
-    Bound::Included(b"z".as_slice()),
-    Bound::Included(b"a".as_slice()),
-  ));
+  // The same in reverse, and `Descendants`: size_hint, fold, clone, debug, fused.
+  let inv_rev = trie
+    .range::<[u8], _>((
+      Bound::Included(b"z".as_slice()),
+      Bound::Included(b"a".as_slice()),
+    ))
+    .rev();
   assert_eq!(inv_rev.size_hint(), (0, Some(0)));
   assert_eq!(inv_rev.clone().size_hint(), (0, Some(0)));
   assert_eq!(inv_rev.clone().next(), None);
   assert_eq!(inv_rev.clone().fold(42usize, |a, _| a + 1), 42);
 
-  // Unbounded & prefix `RevRange::fold` exhaust the stack naturally without hitting `lower`.
+  // Without a bound, and with a prefix.
   assert_eq!(
     trie
-      .range_rev::<[u8], _>(..)
+      .range::<[u8], _>(..)
+      .rev()
       .fold(Vec::new(), |mut a, (k, &v)| {
         a.push((k, v));
         a
@@ -3083,7 +3098,8 @@ fn iter_keys_into_iterator_and_range_double_ended() {
   );
   assert_eq!(
     trie
-      .walk_prefix_rev(b"a".as_slice())
+      .walk_prefix(b"a".as_slice())
+      .rev()
       .fold(Vec::new(), |mut a, (k, &v)| {
         a.push((k, v));
         a
@@ -3096,17 +3112,19 @@ fn iter_keys_into_iterator_and_range_double_ended() {
       .collect::<Vec<_>>()
   );
 
-  let mut rrange = trie.range_rev::<[u8], _>((
-    Bound::Excluded(b"a".as_slice()),
-    Bound::Included(b"bb".as_slice()),
-  ));
+  let mut rrange = trie
+    .range::<[u8], _>((
+      Bound::Excluded(b"a".as_slice()),
+      Bound::Included(b"bb".as_slice()),
+    ))
+    .rev();
   let want_rev: Vec<(Vec<u8>, u32)> = expected
     .iter()
     .filter(|(k, _)| k.as_slice() > b"a".as_slice() && k.as_slice() <= b"bb".as_slice())
     .rev()
     .cloned()
     .collect();
-  assert!(std::format!("{rrange:?}").contains("RevRange"));
+  assert!(std::format!("{rrange:?}").contains("Range"));
   assert_eq!(
     rrange.clone().fold(Vec::new(), |mut a, (k, &v)| {
       a.push((k, v));
@@ -3118,8 +3136,8 @@ fn iter_keys_into_iterator_and_range_double_ended() {
     assert_size_hint_valid(&rrange, want_rev.len() - idx);
     assert_eq!(rrange.next().map(|(k, &v)| (k, v)), Some(item.clone()));
   }
-  assert_eq!(rrange.size_hint(), (0, Some(0)));
   assert_eq!(rrange.next(), None);
+  assert_eq!(rrange.size_hint(), (0, Some(0)));
   assert_eq!(rrange.next(), None);
   assert_eq!(rrange.clone().next(), None);
   assert_eq!(rrange.clone().fold(42usize, |a, _| a + 1), 42);
@@ -3142,13 +3160,12 @@ fn iter_keys_into_iterator_and_range_double_ended() {
     assert_size_hint_valid(&desc, want_desc.len() - idx);
     assert_eq!(desc.next(), Some(&v));
   }
+  assert_eq!(desc.next(), None);
   assert_eq!(desc.size_hint(), (0, Some(0)));
   assert_eq!(desc.next(), None);
-  assert_eq!(desc.next(), None);
 
-  let mut rdesc = trie.descendants_rev(b"a".as_slice());
+  let mut rdesc = trie.descendants(b"a".as_slice()).rev();
   let want_rdesc: Vec<u32> = want_desc.iter().copied().rev().collect();
-  assert!(std::format!("{rdesc:?}").contains("RevDescendants"));
   assert_eq!(
     rdesc.clone().fold(Vec::new(), |mut a, &v| {
       a.push(v);
@@ -3160,8 +3177,8 @@ fn iter_keys_into_iterator_and_range_double_ended() {
     assert_size_hint_valid(&rdesc, want_rdesc.len() - idx);
     assert_eq!(rdesc.next(), Some(&v));
   }
-  assert_eq!(rdesc.size_hint(), (0, Some(0)));
   assert_eq!(rdesc.next(), None);
+  assert_eq!(rdesc.size_hint(), (0, Some(0)));
   assert_eq!(rdesc.next(), None);
 }
 
@@ -3284,8 +3301,8 @@ proptest! {
       );
     }
 
-    // RevRange size_hint soundness.
-    let mut rrange = trie.range_rev::<[u8], _>((lo, hi));
+    // The same in reverse.
+    let mut rrange = trie.range::<[u8], _>((lo, hi)).rev();
     for (idx, want) in expected.iter().rev().cloned().enumerate() {
       let rem = expected.len() - idx;
       let (hint_lo, hint_hi) = rrange.size_hint();

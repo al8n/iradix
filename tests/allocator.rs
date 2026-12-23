@@ -3,7 +3,7 @@ use core::{
   cell::Cell,
   cmp::Ordering,
   marker::PhantomData,
-  ops::Bound::{Excluded, Included},
+  ops::Bound::{Excluded, Included, Unbounded},
   ptr::NonNull,
   sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
@@ -15,7 +15,7 @@ use std::{
   sync::Arc,
 };
 
-use iradix::{BorrowedKey, Utf8, sync, unsync};
+use iradix::{BorrowedKey, Scratch, Utf8, sync, unsync};
 
 thread_local! {
   static TRACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -234,34 +234,32 @@ macro_rules! populate {
       assert_eq!($t.remove(&[i]), Some(u32::from(i)));
     }
     assert_eq!($t.len(), 5);
-    assert!($t.values().copied().eq([1, 2, 3, 5, 4]));
-    assert!($t.ancestors(b"abcd").copied().eq([1, 2, 3]));
-    assert!($t.descendants(b"ab").copied().eq([3, 5, 4]));
-    assert!($t.descendants_inclusive(b"abc").copied().eq([3, 5]));
-    assert!($t.walk_path(LONG).map(|(_, v)| *v).eq([1, 2, 3, 5]));
-    assert!($t.walk_prefix(b"abc").map(|(_, v)| *v).eq([3, 5]));
-    assert!($t.walk_prefix_strict(b"abc").map(|(_, v)| *v).eq([5]));
   }};
 }
 
+// No read asks the allocator of the trie for memory.
 macro_rules! check_snapshot {
   ($tree:ident, $alloc:ident) => {{
     $alloc.assert_same($tree.allocator());
+    let calls = $alloc.counts.alloc_calls.load(Relaxed);
     assert_eq!($tree.get(b"ab"), Some(&2));
     assert!($tree.contains(LONG));
     assert_eq!($tree.get_ancestor(b"abcx"), Some(&3));
     assert_eq!($tree.strict_ancestor(b"abc"), Some(&2));
     assert!($tree.has_ancestor(b"ax"));
     let (first, val) = $tree.minimum().unwrap();
-    $alloc.assert_same(first.allocator());
     assert_eq!((first.as_slice(), *val), (b"a".as_slice(), 1));
     let (last, val) = $tree.maximum().unwrap();
     assert_eq!((last.as_slice(), *val), (b"abd".as_slice(), 4));
+    assert_eq!(
+      ($tree.first_value(), $tree.last_value()),
+      (Some(&1), Some(&4))
+    );
     assert!($tree.values().copied().eq([1, 2, 3, 5, 4]));
-    assert!($tree.values_rev().copied().eq([4, 5, 3, 2, 1]));
+    assert!($tree.values().rev().copied().eq([4, 5, 3, 2, 1]));
     assert!($tree.ancestors(LONG).copied().eq([1, 2, 3, 5]));
     assert!($tree.descendants(b"ab").copied().eq([3, 5, 4]));
-    assert!($tree.descendants_rev(b"ab").copied().eq([4, 5, 3]));
+    assert!($tree.descendants(b"ab").rev().copied().eq([4, 5, 3]));
     assert!($tree.descendants_inclusive(b"ab").copied().eq([2, 3, 5, 4]));
 
     let bounds = (Included(b"ab".as_slice()), Excluded(b"abd".as_slice()));
@@ -273,21 +271,24 @@ macro_rules! check_snapshot {
     );
     assert!(
       $tree
-        .range_rev::<[u8], _>(bounds)
+        .range::<[u8], _>(bounds)
+        .rev()
         .map(|(_, v)| *v)
         .eq([5, 3, 2])
     );
     assert!($tree.seek_lower_bound(LONG).map(|(_, v)| *v).eq([5, 4]));
     assert!(
       $tree
-        .seek_reverse_lower_bound(LONG)
+        .range::<[u8], _>((Unbounded, Included(LONG)))
+        .rev()
         .map(|(_, v)| *v)
         .eq([5, 3, 2, 1])
     );
     assert!($tree.walk_prefix(b"ab").map(|(_, v)| *v).eq([2, 3, 5, 4]));
     assert!(
       $tree
-        .walk_prefix_rev(b"ab")
+        .walk_prefix(b"ab")
+        .rev()
         .map(|(_, v)| *v)
         .eq([4, 5, 3, 2])
     );
@@ -299,16 +300,23 @@ macro_rules! check_snapshot {
     );
     assert!(
       $tree
-        .walk_prefix_strict_rev(b"ab")
+        .walk_prefix_strict(b"ab")
+        .rev()
         .map(|(_, v)| *v)
         .eq([4, 5, 3])
     );
     assert!($tree.walk_prefix(b"abcd").map(|(_, v)| *v).eq([5]));
     assert!($tree.walk_path(LONG).map(|(_, v)| *v).eq([1, 2, 3, 5]));
-    assert!($tree.walk_path_rev(LONG).map(|(_, v)| *v).eq([5, 3, 2, 1]));
-    let (key, value): (Vec<u8, CountingAlloc>, _) = $tree.seek_lower_bound(LONG).next().unwrap();
-    $alloc.assert_same(key.allocator());
+    assert!(
+      $tree
+        .walk_path(LONG)
+        .rev()
+        .map(|(_, v)| *v)
+        .eq([5, 3, 2, 1])
+    );
+    let (key, value): (Vec<u8>, _) = $tree.seek_lower_bound(LONG).next().unwrap();
     assert_eq!($tree.get(&key), Some(value));
+    assert_eq!($alloc.counts.alloc_calls.load(Relaxed), calls);
     key
   }};
 }
@@ -339,34 +347,35 @@ macro_rules! prune {
 }
 
 #[test]
-fn local_trie_uses_only_its_allocator() {
+fn edits_use_only_the_allocator_of_the_trie() {
   let alloc = CountingAlloc::default();
+  let mut trie = unsync::Radix::<u8, u32, _>::new_in(alloc.clone());
+  assert_eq!(trie.walk_prefix(b"x").count(), 0);
+  assert_zero_global_allocs(|| populate!(trie, alloc));
+  let snapshot = trie.clone();
+  let key = check_snapshot!(snapshot, alloc);
   assert_zero_global_allocs(|| {
-    let mut trie = unsync::Radix::<u8, u32, _>::new_in(alloc.clone());
-    assert_eq!(trie.walk_prefix(b"x").count(), 0);
-    populate!(trie, alloc);
-    let snapshot = trie.clone();
-    let key = check_snapshot!(snapshot, alloc);
     prune!(trie, key, alloc);
     assert_eq!(snapshot.get(LONG), Some(&5));
     trie.insert(LONG, 1);
     trie.clear();
   });
+  drop((trie, snapshot));
   alloc.assert_empty();
 }
 
 #[test]
 fn snapshots_and_commits_use_only_their_allocator() {
   let alloc = CountingAlloc::default();
-  assert_zero_global_allocs(|| {
-    let empty = sync::Radix::<u8, u32, _>::new_in(alloc.clone());
-    assert_eq!(empty.walk_path(b"x").count(), 0);
-    let mut txn = empty.txn();
-    populate!(txn, alloc);
-    let base = txn.commit();
+  let empty = sync::Radix::<u8, u32, _>::new_in(alloc.clone());
+  assert_eq!(empty.walk_path(b"x").count(), 0);
+  let mut txn = empty.txn();
+  assert_zero_global_allocs(|| populate!(txn, alloc));
+  let base = txn.commit();
 
-    let snapshot = base.clone();
-    let key = check_snapshot!(snapshot, alloc);
+  let snapshot = base.clone();
+  let key = check_snapshot!(snapshot, alloc);
+  assert_zero_global_allocs(|| {
     let mut txn = base.txn();
     txn.upsert_with(b"ab", |v| v.map(|v| v + 1));
     txn.insert(SIBLING, 6);
@@ -383,35 +392,35 @@ fn snapshots_and_commits_use_only_their_allocator() {
     assert!(txn.commit().is_empty());
     assert_eq!(snapshot.get(LONG), Some(&5));
   });
+  drop((empty, base, snapshot));
   alloc.assert_empty();
 }
 
 #[test]
-fn allocator_and_returned_buffers_survive_cross_thread_release() {
+fn a_trie_and_its_drained_values_can_go_in_another_thread() {
   let alloc = CountingAlloc::default();
   let mut txn = sync::Radix::new_in(alloc.clone()).txn();
   txn.insert(LONG, 7u32);
   let tree = txn.commit();
   let snapshot = tree.clone();
 
-  let key = std::thread::scope(|scope| {
+  let drained = std::thread::scope(|scope| {
     let reader = scope.spawn(move || {
       let (key, value) = snapshot.minimum().unwrap();
-      assert_eq!(*value, 7);
-      key
+      assert_eq!((key.as_slice(), *value), (LONG, 7));
     });
     let mut writer = tree.txn();
     writer.insert(LONG, 8);
     drop(tree);
     let drained = writer.drain_prefix(b"");
     drop(writer);
-    assert_eq!(drained.as_slice(), &[8]);
-    reader.join().unwrap()
+    reader.join().unwrap();
+    drained
   });
-  alloc.assert_same(key.allocator());
-  assert_eq!(key.as_slice(), LONG);
+  alloc.assert_same(drained.allocator());
+  assert_eq!(drained.as_slice(), &[8]);
   assert_eq!(alloc.counts.live_allocs.load(Relaxed), 1);
-  drop(key);
+  drop(drained);
   alloc.assert_empty();
 }
 
@@ -475,12 +484,16 @@ macro_rules! check_deep_seeks {
     assert_eq!(fwd_excl.next().unwrap().0.as_slice(), $deepest.as_slice());
     assert!(fwd_excl.next().is_none());
 
-    let mut rev = $tree.seek_reverse_lower_bound($deepest.as_slice());
+    let mut rev = $tree
+      .range::<[u8], _>((Unbounded, Included($deepest.as_slice())))
+      .rev();
     assert_eq!(rev.next().unwrap().0.as_slice(), $deepest.as_slice());
     assert_eq!(rev.next().unwrap().0.as_slice(), prev);
     drop(rev);
 
-    let mut rev_excl = $tree.range_rev::<[u8], _>((Included(prev), Excluded($deepest.as_slice())));
+    let mut rev_excl = $tree
+      .range::<[u8], _>((Included(prev), Excluded($deepest.as_slice())))
+      .rev();
     assert_eq!(rev_excl.next().unwrap().0.as_slice(), prev);
     assert!(rev_excl.next().is_none());
   }};
@@ -975,9 +988,8 @@ fn borrowed_key_lookup_and_prefix_walk_allocate_zero_components() {
   });
   assert_eq!(alloc.counts.alloc_calls.load(Relaxed), calls_before_lookups);
 
-  // Value-only prefix and ancestor walks allocate traversal buffers only in `alloc`
-  // and allocate 0 owned `String`/`Box<str>` components on the global allocator.
-  assert_zero_global_allocs(|| {
+  // Prefix and ancestor walks ask nothing of `alloc`.
+  {
     assert!(
       local
         .descendants(BorrowedKey::new(&["api", "v1"]))
@@ -992,7 +1004,8 @@ fn borrowed_key_lookup_and_prefix_walk_allocate_zero_components() {
     );
     assert!(
       local
-        .descendants_rev(BorrowedKey::new(&["api", "v1"]))
+        .descendants(BorrowedKey::new(&["api", "v1"]))
+        .rev()
         .copied()
         .eq([2, 3])
     );
@@ -1017,7 +1030,8 @@ fn borrowed_key_lookup_and_prefix_walk_allocate_zero_components() {
     );
     assert!(
       shared
-        .descendants_rev(BorrowedKey::new(&["api", "v1"]))
+        .descendants(BorrowedKey::new(&["api", "v1"]))
+        .rev()
         .copied()
         .eq([20, 30])
     );
@@ -1027,7 +1041,8 @@ fn borrowed_key_lookup_and_prefix_walk_allocate_zero_components() {
         .copied()
         .eq([10, 20])
     );
-  });
+  }
+  assert_eq!(alloc.counts.alloc_calls.load(Relaxed), calls_before_lookups);
 
   drop((local, shared));
   alloc.assert_empty();
@@ -1055,11 +1070,17 @@ macro_rules! check_borrowed_reads {
     assert!($t.get_ancestor(b"key").is_none());
     assert!($t.strict_ancestor(b"key").is_none());
     assert!(!$t.has_ancestor(b"key"));
+    assert!($t.minimum().is_none() && $t.maximum().is_none());
+    assert_eq!($t.iter().len() + $t.keys().len() + $t.values().len(), 0);
+    assert!($t.range::<[u8], _>(..).next().is_none());
+    assert!($t.values_range::<[u8], _>(..).next_back().is_none());
+    assert!($t.descendants(b"key").next().is_none());
+    assert_eq!($t.ancestors(b"key").len() + $t.walk_path(b"key").len(), 0);
   }};
 }
 
 #[test]
-fn borrowed_reads_do_not_require_clone() {
+fn reads_do_not_require_a_clone_of_the_allocator() {
   const LOCAL: unsync::Radix<u8, u32, NoCloneAlloc> = unsync::Radix::new_in(NoCloneAlloc);
   let mut local = LOCAL;
   check_borrowed_reads!(local);
@@ -1069,8 +1090,8 @@ fn borrowed_reads_do_not_require_clone() {
     check_borrowed_reads!(tree);
   }
 
-  // Opening a transaction always clones A. Type-check its nonallocating
-  // methods independently of construction.
+  // Opening a transaction always clones A. Type-check its other methods independently of
+  // construction.
   let _check_txn = |mut txn: sync::Txn<u8, u32, NoCloneAlloc>| {
     check_borrowed_reads!(txn);
     txn.clear();
@@ -1079,38 +1100,13 @@ fn borrowed_reads_do_not_require_clone() {
 
   const TREE: sync::Radix<u8, u32, NoCloneAlloc> = sync::Radix::new_in(NoCloneAlloc);
   read_shared(&TREE);
-
-  // Verify `Ancestors` / `PathEntries` / `Values` / `RevValues` supertraits
-  // compile with a non-cloneable allocator (`NoCloneAlloc`).
-  let _check_non_clone_alloc_iters =
-    |v: unsync::Values<'_, u8, u32, NoCloneAlloc>,
-     rv: unsync::RevValues<'_, u8, u32, NoCloneAlloc>,
-     a: unsync::Ancestors<'_, u32, NoCloneAlloc>,
-     p: unsync::PathEntries<'_, u8, u32, NoCloneAlloc>| {
-      fn assert_de_exact_fused<
-        T: DoubleEndedIterator + ExactSizeIterator + core::iter::FusedIterator,
-      >(
-        _: &T,
-      ) {
-      }
-      fn assert_exact_fused<T: ExactSizeIterator + core::iter::FusedIterator>(_: &T) {}
-      fn assert_debug<T: core::fmt::Debug>(_: &T) {}
-
-      assert_de_exact_fused(&v);
-      assert_exact_fused(&rv);
-      assert_de_exact_fused(&a);
-      assert_debug(&a);
-      assert_de_exact_fused(&p);
-      assert_debug(&p);
-    };
 }
 
 macro_rules! check_iterators_in_custom_alloc {
   ($tree:ident, $alloc:ident) => {{
-    // Full-tree `iter`, `keys`, and `IntoIterator` use only `$alloc`.
-    let mut from_for = Vec::new_in($alloc.clone());
+    let calls = $alloc.counts.alloc_calls.load(Relaxed);
+    let mut from_for = Vec::new();
     for (k, &v) in &$tree {
-      $alloc.assert_same(k.allocator());
       from_for.push((k, v));
     }
     assert_eq!(from_for.len(), 5);
@@ -1119,14 +1115,12 @@ macro_rules! check_iterators_in_custom_alloc {
     let keys_clone = keys.clone();
     let first_key = keys.next().unwrap();
     let last_key = keys.next_back().unwrap();
-    $alloc.assert_same(first_key.allocator());
-    $alloc.assert_same(last_key.allocator());
     assert_eq!(first_key.as_slice(), b"a");
     assert_eq!(last_key.as_slice(), b"abd");
     assert_eq!(keys.count(), 3);
     assert_eq!(keys_clone.rev().count(), 5);
 
-    // `Values` and `RevValues` exact size, double-ended, fold/rfold, clone.
+    // `Values`: exact size, double-ended, fold/rfold, clone.
     let mut vals = $tree.values();
     assert_eq!(vals.len(), 5);
     assert_eq!(vals.next(), Some(&1));
@@ -1136,7 +1130,7 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(vals.fold(0u32, |a, &v| a * 10 + v), 235);
     assert_eq!(vals_clone.rfold(0u32, |a, &v| a * 10 + v), 532);
 
-    let mut rvals = $tree.values_rev();
+    let mut rvals = $tree.values().rev();
     assert_eq!(rvals.len(), 5);
     assert_eq!(rvals.next(), Some(&4));
     assert_eq!(rvals.clone().count(), 4);
@@ -1157,10 +1151,8 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(path.as_slice().len(), 4);
     let mut path_clone = path.clone();
     let (pk0, pv0) = path.next().unwrap();
-    $alloc.assert_same(pk0.allocator());
     assert_eq!((pk0.as_slice(), *pv0), (b"a".as_slice(), 1));
     let (pkl, pvl) = path.next_back().unwrap();
-    $alloc.assert_same(pkl.allocator());
     assert_eq!((pkl.as_slice(), *pvl), (LONG, 5));
     assert_eq!(path.len(), 2);
     assert_eq!(path_clone.nth(1).unwrap().1, &2);
@@ -1168,7 +1160,7 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(path_clone.nth_back(zero).unwrap().1, &5);
     assert_eq!(path_clone.count(), 1);
 
-    // `Range` double-ended + `Clone`, `RevRange` + `Clone`, `Descendants`/`RevDescendants` + `Clone`.
+    // `Range` and `Descendants`: double-ended, `Clone`.
     let mut rng = $tree.range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice())));
     let rng_clone = rng.clone();
     assert_eq!(rng.next().unwrap().1, &2);
@@ -1184,7 +1176,7 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(pref.clone().rfold(0u32, |a, (_, &v)| a * 10 + v), 53);
     assert_eq!(pref.fold(0u32, |a, (_, &v)| a * 10 + v), 35);
 
-    let rrng = $tree.range_rev::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice())));
+    let rrng = $tree.range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice()))).rev();
     assert_eq!(rrng.clone().count(), 3);
     assert_eq!(rrng.fold(0u32, |a, (_, &v)| a * 10 + v), 532);
 
@@ -1192,24 +1184,202 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(desc.clone().count(), 3);
     assert_eq!(desc.fold(0u32, |a, &v| a * 10 + v), 354);
 
-    let rdesc = $tree.descendants_rev(b"ab".as_slice());
+    let rdesc = $tree.descendants(b"ab".as_slice()).rev();
     assert_eq!(rdesc.clone().count(), 3);
     assert_eq!(rdesc.fold(0u32, |a, &v| a * 10 + v), 453);
+    assert_eq!($alloc.counts.alloc_calls.load(Relaxed), calls);
   }};
 }
 
 #[test]
-fn iterators_use_only_custom_allocator_and_support_supertraits() {
+fn iterators_ask_nothing_of_the_allocator_of_the_trie() {
   let alloc = CountingAlloc::default();
-  assert_zero_global_allocs(|| {
-    let mut local = unsync::Radix::<u8, u32, _>::new_in(alloc.clone());
-    populate!(local, alloc);
-    check_iterators_in_custom_alloc!(local, alloc);
+  let mut local = unsync::Radix::<u8, u32, _>::new_in(alloc.clone());
+  populate!(local, alloc);
+  check_iterators_in_custom_alloc!(local, alloc);
 
-    let mut txn = sync::Radix::<u8, u32, _>::new_in(alloc.clone()).txn();
-    populate!(txn, alloc);
-    let shared = txn.commit();
-    check_iterators_in_custom_alloc!(shared, alloc);
-  });
+  let mut txn = sync::Radix::<u8, u32, _>::new_in(alloc.clone()).txn();
+  populate!(txn, alloc);
+  let shared = txn.commit();
+  check_iterators_in_custom_alloc!(shared, alloc);
+  drop((local, shared));
   alloc.assert_empty();
+}
+
+/// The global allocations that `run` makes in this thread.
+fn global_allocs(run: impl FnOnce()) -> usize {
+  GLOBAL_ALLOCS.set(0);
+  TRACK_DEPTH.set(1);
+  run();
+  TRACK_DEPTH.set(0);
+  GLOBAL_ALLOCS.get()
+}
+
+#[test]
+fn a_cursor_allocates_a_stack_and_a_key_buffer() {
+  let mut wide = unsync::Radix::<u32, u64>::new();
+  for i in 0..if cfg!(miri) { 50 } else { 5000 } {
+    wide.insert(&[i, i], u64::from(i));
+  }
+  let from = [20, 0];
+  // The third one is the key that is given back.
+  let allocs = global_allocs(|| {
+    let (key, value) = wide.range(from..).next().unwrap();
+    assert_eq!((key.as_slice(), value), ([20, 20].as_slice(), &20));
+  });
+  assert_eq!(allocs, 3);
+  let allocs = global_allocs(|| {
+    let mut values = wide.values_range(from..);
+    assert_eq!(values.next(), Some(&20));
+  });
+  assert_eq!(allocs, 1);
+
+  // Lent keys come from the buffer. It grows now and then, but not for each entry.
+  let mut deep = unsync::Radix::<u8, u64>::new();
+  for i in 0..if cfg!(miri) { 64u64 } else { 4096 } {
+    deep.insert(&i, i);
+  }
+  let allocs = global_allocs(|| {
+    let mut entries = deep.iter();
+    while let Some((key, value)) = entries.next_ref() {
+      assert_eq!(key, value.to_be_bytes());
+    }
+  });
+  assert!(allocs <= 4, "{allocs} allocations");
+  // What is left out or only counted needs no key.
+  assert_eq!(
+    global_allocs(|| assert_eq!(deep.iter().count(), deep.len())),
+    0
+  );
+  let allocs = global_allocs(|| assert_eq!(deep.range::<[u8], _>(..).count(), deep.len()));
+  assert!(allocs <= 4, "{allocs} allocations");
+  let allocs = global_allocs(|| {
+    let (key, value) = deep.iter().nth(40).unwrap();
+    assert_eq!(
+      (key.as_slice(), *value),
+      (40u64.to_be_bytes().as_slice(), 40)
+    );
+    assert_eq!(
+      deep.keys().nth_back(3).unwrap(),
+      (deep.len() as u64 - 4).to_be_bytes()
+    );
+  });
+  assert!(allocs <= 8, "{allocs} allocations");
+  // A scan of ten from the middle.
+  let allocs = global_allocs(|| {
+    let values = deep.values_range(60u64..).take(10);
+    assert!(values.copied().eq(60..if cfg!(miri) { 64 } else { 70 }));
+  });
+  assert!(allocs <= 2, "{allocs} allocations");
+}
+
+#[test]
+fn a_scan_uses_the_memory_of_the_last_one() {
+  let (alloc, memory) = (CountingAlloc::default(), CountingAlloc::default());
+  let mut trie = sync::Radix::<u8, u64, _>::new_in(alloc.clone());
+  for i in 0..if cfg!(miri) { 50u64 } else { 1000 } {
+    trie.insert(&i, i);
+  }
+  let calls = || [&alloc, &memory].map(|alloc| alloc.counts.alloc_calls.load(Relaxed));
+
+  let mut scratch = Scratch::new_in(memory.clone());
+  let mut scan_all = || {
+    let mut scan = trie.scan(10u64.., &mut scratch).unwrap();
+    for expected in 10..trie.len() as u64 {
+      let entry = scan.try_next().unwrap();
+      assert_eq!(entry, Some((expected.to_be_bytes().as_slice(), &expected)));
+    }
+    assert_eq!(scan.try_next(), Ok(None));
+    drop(scan);
+
+    let mut scan = trie.scan_prefix([0u8; 7].as_slice(), &mut scratch).unwrap();
+    for expected in (0..trie.len().min(256) as u64).rev() {
+      let entry = scan.try_next_back().unwrap();
+      assert_eq!(entry, Some((expected.to_be_bytes().as_slice(), &expected)));
+    }
+    assert_eq!(scan.try_next_back(), Ok(None));
+  };
+  assert_zero_global_allocs(|| {
+    let [edits, none] = calls();
+    assert_eq!(none, 0);
+    scan_all();
+    let after_one = calls();
+    assert_eq!(after_one[0], edits);
+    assert!(after_one[1] <= 8, "{after_one:?}");
+    for _ in 0..3 {
+      scan_all();
+    }
+    assert_eq!(calls(), after_one);
+  });
+  drop((trie, scratch));
+  alloc.assert_empty();
+  memory.assert_empty();
+}
+
+/// Finds no room at the allocation that the number counts down to.
+#[derive(Clone, Copy)]
+struct Full<'a>(&'a Cell<usize>);
+
+// SAFETY: All clones forward to System, which knows nothing of the number.
+unsafe impl Allocator for Full<'_> {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    let left = self.0.get();
+    self.0.set(left.saturating_sub(1));
+    if left == 1 {
+      return Err(AllocError);
+    }
+    System.allocate(layout)
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: The caller returns a live System allocation with its layout.
+    unsafe { System.deallocate(ptr, layout) }
+  }
+}
+
+#[test]
+fn a_scan_loses_no_entry_when_there_is_no_room() {
+  let mut trie = unsync::Radix::<u8, usize>::new();
+  let key: Vec<u8> = (0..40).collect();
+  for len in 0..=key.len() {
+    trie.insert(&key[..len], len);
+  }
+
+  // One allocation after the other fails, until there are no more of them.
+  for at in 1.. {
+    let left = Cell::new(at);
+    let mut scratch = Scratch::new_in(Full(&left));
+    let range = (Included(&key[..20]), Unbounded);
+    let mut failures = 0;
+    if trie.scan::<[u8], _, _>(range, &mut scratch).is_err() {
+      failures += 1;
+    }
+    let mut scan = trie.scan::<[u8], _, _>(range, &mut scratch).unwrap();
+    let mut expected = 20..=key.len();
+    while !expected.is_empty() {
+      match scan.try_next() {
+        Ok(entry) => {
+          let len = expected.next().unwrap();
+          assert_eq!(entry, Some((&key[..len], &len)));
+        }
+        Err(AllocError) => failures += 1,
+      }
+      match scan.try_next_back() {
+        Ok(entry) => {
+          let len = expected.next_back();
+          let entry = entry.map(|(key, len)| (key.len(), *len));
+          assert_eq!(entry, len.map(|len| (len, len)));
+        }
+        Err(AllocError) => failures += 1,
+      }
+    }
+    assert_eq!(
+      (scan.try_next(), failures),
+      (Ok(None), usize::from(left.get() == 0))
+    );
+    if failures == 0 {
+      assert!(at > 6, "only {at} allocations");
+      return;
+    }
+  }
 }

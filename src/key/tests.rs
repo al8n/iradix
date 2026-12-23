@@ -478,7 +478,8 @@ fn borrowed_key_zero_turbofish_across_owned_component_types() {
   assert!(str_trie.range(lo..hi).map(|(_, v)| *v).eq([2, 4, 3]));
   assert!(
     str_trie
-      .range_rev(lo..=hi)
+      .range(lo..=hi)
+      .rev()
       .map(|(_, v)| *v)
       .eq([5, 3, 4, 2])
   );

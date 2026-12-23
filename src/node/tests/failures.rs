@@ -5,7 +5,8 @@ use super::walk;
 use crate::{
   Component, RadixKey,
   node::{
-    IterWalk, Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter, room::NoRoom,
+    Cursor, IterWalk, Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter,
+    room::NoRoom,
   },
 };
 use core::{
@@ -13,7 +14,6 @@ use core::{
   cell::{Cell, RefCell},
   cmp::Ordering,
   marker::PhantomData,
-  ops::Bound,
   ptr::NonNull,
 };
 use std::{
@@ -264,10 +264,13 @@ fn comps<C: Letter>(key: &[u8]) -> Vec<C> {
 
 /// Checks what holds for every trie, and gives back the entries.
 fn entries<P: Counter, C: Letter, V: Stored>(trie: &Trie<P, C, V>) -> Model {
-  let found: Model = trie
-    .range(Bound::Unbounded, Bound::Unbounded)
-    .map(|(key, value)| (key.iter().map(C::letter).collect(), value.get()))
-    .collect();
+  let mut found = Model::new();
+  let mut cursor = Cursor::<_, _, _, _, _, true>::new_in(Global);
+  cursor.start(trie);
+  while let Some(value) = cursor.next().unwrap() {
+    let key = cursor.front_key().iter().map(C::letter).collect();
+    found.insert(key, value.get());
+  }
   assert_eq!(trie.len(), found.len());
   assert_eq!(trie.count_values(), found.len());
   assert_eq!(trie.link().is_none(), found.is_empty());

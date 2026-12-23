@@ -572,9 +572,9 @@ fn drain_prefix_ascending_and_shared_clones() {
 #[test]
 fn reverse_iteration() {
   let t = build([(b"a", 1), (b"ab", 2), (b"abc", 3), (b"b", 4)]);
-  let rev: Vec<u32> = t.values_rev().copied().collect();
+  let rev: Vec<u32> = t.values().rev().copied().collect();
   assert_eq!(rev, vec![4, 3, 2, 1]);
-  let drev: Vec<u32> = t.descendants_rev(b"a".as_slice()).copied().collect();
+  let drev: Vec<u32> = t.descendants(b"a".as_slice()).rev().copied().collect();
   assert_eq!(drev, vec![3, 2]); // strict descendants ab, abc descending
 }
 
@@ -614,9 +614,10 @@ fn range_bound_combinations_and_seek() {
 #[test]
 fn reverse_range_and_seek_on_arc_face() {
   let t = build([(b"a", 1), (b"b", 2), (b"c", 3), (b"d", 4)]);
-  // range_rev yields (key, value) descending.
+  // In reverse it yields (key, value) descending.
   let full: Vec<(Vec<u8>, u32)> = t
-    .range_rev::<[u8], _>((Bound::Unbounded, Bound::Unbounded))
+    .range::<[u8], _>((Bound::Unbounded, Bound::Unbounded))
+    .rev()
     .map(|(k, v)| (k, *v))
     .collect();
   assert_eq!(
@@ -629,7 +630,12 @@ fn reverse_range_and_seek_on_arc_face() {
     ]
   );
   // seek_reverse_lower_bound: keys <= k, descending.
-  let rseek = |k: &[u8]| -> Vec<u32> { t.seek_reverse_lower_bound(k).map(|(_, v)| *v).collect() };
+  let rseek = |k: &[u8]| -> Vec<u32> {
+    t.range::<[u8], _>((Bound::Unbounded, Bound::Included(k)))
+      .rev()
+      .map(|(_, v)| *v)
+      .collect()
+  };
   assert_eq!(rseek(b"c"), vec![3, 2, 1]); // exact
   assert_eq!(rseek(b"bb"), vec![2, 1]); // between
   assert_eq!(rseek(b""), vec![]); // before all
@@ -730,7 +736,7 @@ proptest! {
     );
 
     let model_vals: Vec<u32> = model.values().copied().collect();
-    let rev: Vec<u32> = trie.values_rev().copied().collect();
+    let rev: Vec<u32> = trie.values().rev().copied().collect();
     let mut want_rev = model_vals.clone();
     want_rev.reverse();
     prop_assert_eq!(rev, want_rev);
@@ -757,11 +763,11 @@ proptest! {
       trie.seek_lower_bound(del.as_slice()).map(|(k, v)| (k, *v)).collect();
     prop_assert_eq!(seek, model_range(&model, Bound::Included(del.as_slice()), Bound::Unbounded));
 
-    // range_rev == reverse of forward range, over every bound-kind combination.
+    // In reverse it is the reverse of the forward range, over every bound-kind combination.
     for &lo in &los {
       for &hi in &his {
         let got_rev: Vec<(Vec<u8>, u32)> = trie
-          .range_rev::<[u8], _>((lo, hi))
+          .range::<[u8], _>((lo, hi)).rev()
           .map(|(k, v)| (k, *v))
           .collect();
         let mut want_rev = model_range(&model, lo, hi);
@@ -772,7 +778,7 @@ proptest! {
 
     // seek_reverse_lower_bound(k) == reverse of range(..=k): keys <= k, descending.
     let rseek: Vec<(Vec<u8>, u32)> = trie
-      .seek_reverse_lower_bound(del.as_slice())
+      .range::<[u8], _>((Bound::Unbounded, Bound::Included(del.as_slice()))).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut rseek_want = model_range(&model, Bound::Unbounded, Bound::Included(del.as_slice()));
@@ -800,7 +806,7 @@ proptest! {
       .collect();
     prop_assert_eq!(&wp, &wp_want);
     let wpr: Vec<(Vec<u8>, u32)> = trie
-      .walk_prefix_rev(del.as_slice())
+      .walk_prefix(del.as_slice()).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut wp_rev_want = wp_want.clone();
@@ -819,7 +825,7 @@ proptest! {
       .collect();
     prop_assert_eq!(&wps, &wps_want);
     let wpsr: Vec<(Vec<u8>, u32)> = trie
-      .walk_prefix_strict_rev(del.as_slice())
+      .walk_prefix_strict(del.as_slice()).rev()
       .map(|(k, v)| (k, *v))
       .collect();
     let mut wps_rev_want = wps_want.clone();
@@ -1729,79 +1735,23 @@ fn upsert_with_rejects_aliased_owned_component_mutation_before_corrupting_trie()
 // ----- iterator supertraits, Send/Sync, and double-ended coverage ----------
 
 #[test]
-fn sync_iterators_are_send_sync_and_minimal_bounds() {
+fn sync_iterators_are_send_and_sync() {
   assert_send::<Values<'_, u8, u32>>();
   assert_sync::<Values<'_, u8, u32>>();
-  assert_send::<RevValues<'_, u8, u32>>();
-  assert_sync::<RevValues<'_, u8, u32>>();
+  assert_send::<Iter<'_, u8, u32>>();
+  assert_sync::<Iter<'_, u8, u32>>();
+  assert_send::<ValuesRange<'_, u8, u32>>();
+  assert_sync::<ValuesRange<'_, u8, u32>>();
   assert_send::<Descendants<'_, u8, u32>>();
   assert_sync::<Descendants<'_, u8, u32>>();
-  assert_send::<RevDescendants<'_, u8, u32>>();
-  assert_sync::<RevDescendants<'_, u8, u32>>();
   assert_send::<Ancestors<'_, u32>>();
   assert_sync::<Ancestors<'_, u32>>();
   assert_send::<PathEntries<'_, u8, u32>>();
   assert_sync::<PathEntries<'_, u8, u32>>();
   assert_send::<Range<'_, u8, u32>>();
   assert_sync::<Range<'_, u8, u32>>();
-  assert_send::<RevRange<'_, u8, u32>>();
-  assert_sync::<RevRange<'_, u8, u32>>();
   assert_send::<Keys<'_, u8, u32>>();
   assert_sync::<Keys<'_, u8, u32>>();
-
-  struct Opaque;
-
-  fn assert_fused<T: core::iter::FusedIterator>(_: &T) {}
-  fn assert_exact<T: ExactSizeIterator>(_: &T) {}
-  fn assert_double_ended<T: DoubleEndedIterator>(_: &T) {}
-  fn assert_debug<T: core::fmt::Debug>(_: &T) {}
-
-  let _values = |it: Values<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_exact(&it);
-    assert_double_ended(&it);
-  };
-  let _rev_values = |it: RevValues<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_exact(&it);
-  };
-  let _desc = |it: Descendants<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-  };
-  let _rev_desc = |it: RevDescendants<'_, Opaque, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-  };
-  let _anc = |it: Ancestors<'_, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_exact(&it);
-    assert_double_ended(&it);
-  };
-  let _path = |it: PathEntries<'_, u8, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_exact(&it);
-    assert_double_ended(&it);
-  };
-  let _range = |it: Range<'_, u8, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_double_ended(&it);
-  };
-  let _rev_range = |it: RevRange<'_, u8, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-  };
-  let _keys = |it: Keys<'_, u8, Opaque>| {
-    let _ = it.clone();
-    assert_fused(&it);
-    assert_double_ended(&it);
-    assert_debug(&it);
-  };
 }
 
 #[test]
@@ -1863,7 +1813,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
   assert_eq!(keys_it.next(), Some(bytes(b"")));
   assert_eq!(keys_it.next_back(), Some(bytes(b"c")));
 
-  // `Values` and `RevValues`: ExactSize, DoubleEnded, fold/rfold, Clone, Debug, Fused.
+  // `Values`: ExactSize, DoubleEnded, fold/rfold, Clone, Debug, Fused.
   let mut vals = tree.values();
   assert_eq!(vals.len(), 7);
   assert_eq!(vals.size_hint(), (7, Some(7)));
@@ -1896,11 +1846,10 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
     vec![5, 4, 3, 2, 1]
   );
 
-  let mut rvals = tree.values_rev();
+  let mut rvals = tree.values().rev();
   assert_eq!(rvals.len(), 7);
   assert_eq!(rvals.size_hint(), (7, Some(7)));
   assert_eq!(rvals.clone().count(), 7);
-  assert!(std::format!("{rvals:?}").contains("RevValues"));
   assert_eq!(rvals.next(), Some(&6));
   assert_eq!(rvals.len(), 6);
   assert_eq!(
@@ -1974,15 +1923,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
     vec![1, 2]
   );
 
-  let mut path_rev = tree.walk_path_rev(b"abcd".as_slice());
-  assert_eq!(
-    path_rev
-      .as_slice()
-      .iter()
-      .map(|(_, v)| **v)
-      .collect::<Vec<_>>(),
-    vec![3, 2, 1, 0]
-  );
+  let mut path_rev = tree.walk_path(b"abcd".as_slice()).rev();
   assert_eq!(path_rev.next(), Some((bytes(b"abc"), &3)));
   assert_eq!(path_rev.next_back(), Some((bytes(b""), &0)));
   assert_eq!(path_rev.len(), 2);
@@ -2022,7 +1963,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
     vec![4, 7, 3]
   );
 
-  // `Descendants`, `RevDescendants`, `Range`, `RevRange` size_hint / fold / rfold / last / Debug / Clone / Fused.
+  // `Descendants`, `Range`: size_hint / fold / rfold / last / Debug / Clone / Fused.
   let desc = tree.descendants(b"a".as_slice());
   let (d_lo, d_hi) = desc.size_hint();
   assert!(d_lo <= 3 && 3 <= d_hi.unwrap());
@@ -2035,7 +1976,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
   );
   assert!(std::format!("{desc:?}").contains("Descendants"));
 
-  let rdesc = tree.descendants_rev(b"a".as_slice());
+  let rdesc = tree.descendants(b"a".as_slice()).rev();
   let (rd_lo, rd_hi) = rdesc.size_hint();
   assert!(rd_lo <= 3 && 3 <= rd_hi.unwrap());
   assert_eq!(
@@ -2045,7 +1986,6 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
     }),
     vec![4, 3, 2]
   );
-  assert!(std::format!("{rdesc:?}").contains("RevDescendants"));
 
   let range = tree.range::<[u8], _>(..);
   assert_eq!(range.clone().last(), Some((bytes(b"c"), &6)));
@@ -2065,7 +2005,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
   );
   assert!(std::format!("{range:?}").contains("Range"));
 
-  let rrange = tree.range_rev::<[u8], _>(..);
+  let rrange = tree.range::<[u8], _>(..).rev();
   let (rr_lo, rr_hi) = rrange.size_hint();
   assert!(rr_lo <= expected.len() && expected.len() <= rr_hi.unwrap());
   assert_eq!(
@@ -2075,7 +2015,6 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
     }),
     expected.iter().cloned().rev().collect::<Vec<_>>()
   );
-  assert!(std::format!("{rrange:?}").contains("RevRange"));
   assert!(std::format!("{:?}", tree.keys()).contains("Keys"));
   assert!(std::format!("{:?}", tree.ancestors(b"a".as_slice())).contains("Ancestors"));
   assert!(std::format!("{:?}", tree.walk_path(b"a".as_slice())).contains("PathEntries"));
@@ -2180,7 +2119,7 @@ fn a_transaction_reads_its_own_edits() {
   assert_eq!(txn.minimum(), Some((bytes(b"a"), &1)));
   assert_eq!(txn.maximum(), Some((bytes(b"abc"), &4)));
   assert!(txn.values().eq(&[1, 2, 4]));
-  assert!(txn.values_rev().eq(&[4, 2, 1]));
+  assert!(txn.values().rev().eq(&[4, 2, 1]));
   assert!(txn.keys().eq([bytes(b"a"), bytes(b"ab"), bytes(b"abc")]));
   assert!(txn.descendants(b"a").eq(&[2, 4]));
   assert!(txn.ancestors(b"abc").eq(&[1, 2, 4]));

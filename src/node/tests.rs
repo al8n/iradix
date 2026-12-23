@@ -13,6 +13,7 @@ use std::{
   rc::Rc,
 };
 
+mod cursors;
 mod edits;
 mod failures;
 #[cfg(loom)]
