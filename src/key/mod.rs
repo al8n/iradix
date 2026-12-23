@@ -33,7 +33,7 @@ pub use component::{Component, Utf8};
 /// [`Component<'_>`](RadixKey::Component)s that borrow directly from the key, and the
 /// descent compares each against a stored [`Owned`](RadixKey::Owned) component with
 /// [`compare`](RadixKey::compare). The trie uses [`to_owned`](RadixKey::to_owned)
-/// when storing components or materializing cursor bounds. See [Allocation](#allocation).
+/// when it stores components. See [Allocation](#allocation).
 ///
 /// # Consistency
 ///
@@ -52,10 +52,9 @@ pub use component::{Component, Utf8};
 /// nothing. Slices yield references, strings yield references to their bytes, integers
 /// yield bytes and paths yield borrowed `std::path::Component` values.
 ///
-/// The trie allocator supplies node storage, iterator stacks and reconstructed
-/// `Vec<C, A>` keys. Allocations inside components are separate. For example,
-/// converting a path component to an owned `OsString` can allocate when
-/// inserting a key or constructing a range bound.
+/// The allocator of the trie supplies the nodes and their labels. Allocations inside
+/// components are separate. For example, a path component is converted to an owned
+/// `OsString` when a key is inserted.
 ///
 /// # Determinism
 ///
@@ -118,7 +117,7 @@ pub trait RadixKey {
   where
     Self: 'a;
 
-  /// The owned component stored in labels and range bounds: a type that is `Ord + Clone`,
+  /// The owned component that a trie stores: a type that is `Ord + Clone`,
   /// or [`Utf8`]. Its order is that of stored components; it must agree with
   /// [`compare`](Self::compare) (see the trait's *Consistency* section).
   type Owned: Component;
@@ -137,7 +136,7 @@ pub trait RadixKey {
   fn components(&self) -> Self::Iter<'_>;
 
   /// Turns a walked [`Component`](Self::Component) into the [`Owned`](Self::Owned)
-  /// component used in stored labels and range bounds.
+  /// component that a trie stores.
   fn to_owned(c: Self::Component<'_>) -> Self::Owned;
 
   /// Compares a **stored** [`Owned`](Self::Owned) component against a **walked**

@@ -4,11 +4,11 @@
 //!
 //! The unit tests and the fuzzer read the edits from a list of bytes.
 
-use core::{array, fmt::Debug, ops::Bound};
+use core::{array, fmt::Debug};
 use std::{alloc::Global, boxed::Box, format, string::String, vec, vec::Vec};
 
 use super::{
-  RcKind, Root, SliceWalk,
+  Cursor, RcKind, Root, SliceWalk,
   model::{self, IterWalk},
 };
 use crate::Utf8;
@@ -200,12 +200,23 @@ impl<C: Component, V: Value> Twins<C, V> {
     }
   }
 
-  /// The cursors use no function of a node but those that `assert_same` uses, so once is
-  /// enough.
+  /// All entries by the cursors, from the front and from the back in turns.
   fn assert_same_entries(&self) {
-    let real = self.real.range(Bound::Unbounded, Bound::Unbounded);
-    let model = self.model.range(Bound::Unbounded, Bound::Unbounded);
-    assert!(real.eq(model));
+    let mut real = Cursor::<_, _, _, _, _, true>::new_in(Global);
+    let mut model = model::Cursor::<_, _, _, _, _, true>::new_in(Global);
+    real.start(&self.real);
+    model.start(&self.model);
+    loop {
+      let values = (real.next().unwrap(), model.next().unwrap());
+      assert_eq!(values.0, values.1);
+      assert_eq!(real.front_key(), model.front_key());
+      let values = (real.next_back().unwrap(), model.next_back().unwrap());
+      assert_eq!(values.0, values.1);
+      assert_eq!(real.back_key(), model.back_key());
+      if values.0.is_none() {
+        return;
+      }
+    }
   }
 }
 

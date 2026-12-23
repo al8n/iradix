@@ -1,8 +1,7 @@
 //! The persistent trie that both faces share.
 //!
 //! The kind of the count selects atomic or single-threaded ownership, and the root
-//! supplies the allocator for all nodes, labels, traversal stacks and returned
-//! buffers.
+//! supplies the allocator for all nodes and labels.
 //!
 //! | file | what is in it |
 //! |---|---|
@@ -30,8 +29,5 @@ mod trie;
 #[cfg(test)]
 pub(crate) use block::Link;
 pub(crate) use count::{ArcKind, RcKind};
-pub(crate) use room::or_abort;
-pub(crate) use trie::{
-  DebugIter, ExactRevValueIter, ExactValueIter, IterWalk, RangeIter, RevRangeIter, RevValueIter,
-  Root, SliceIter, SliceWalk, ValueIter, collect_in, materialize_bound,
-};
+pub(crate) use room::{NoRoom, or_abort};
+pub(crate) use trie::{AnyWalk, Cursor, IterWalk, Root, SliceWalk};

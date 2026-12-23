@@ -1,5 +1,4 @@
 use core::{
-  alloc::Allocator,
   cmp::Ordering,
   fmt, slice,
   str::{self, Utf8Error},
@@ -23,11 +22,10 @@ mod sealed {
 /// There is nothing to implement.
 ///
 /// What a trie gives back of a key depends on its components: of [`Utf8`] a [`String`]
-/// or a `&str`, of all others a `Vec<C, A>` or a `&[C]`.
+/// or a `&str`, of all others a `Vec<C>` or a `&[C]`.
 pub trait Component: sealed::Sealed + Clone + Eq {
-  /// A key that is given back as an own value. A [`String`] is always in the global
-  /// allocator, whatever the allocator of the trie is.
-  type Key<A: Allocator>;
+  /// A key that is given back as an own value.
+  type Key;
 
   /// A key that is lent.
   type View: ?Sized;
@@ -42,11 +40,11 @@ pub trait Component: sealed::Sealed + Clone + Eq {
 
   /// A key with these components.
   #[doc(hidden)]
-  fn to_key<A: Allocator + Clone>(parts: &[Self], alloc: &A) -> Self::Key<A>;
+  fn to_key(parts: &[Self]) -> Self::Key;
 
   /// The key with these components, without a copy where the vector is the key.
   #[doc(hidden)]
-  fn into_key<A: Allocator>(parts: Vec<Self, A>) -> Self::Key<A>;
+  fn into_key(parts: Vec<Self>) -> Self::Key;
 
   /// These components as a key.
   #[doc(hidden)]
@@ -59,7 +57,7 @@ pub trait Component: sealed::Sealed + Clone + Eq {
 }
 
 impl<C: Ord + Clone> Component for C {
-  type Key<A: Allocator> = Vec<C, A>;
+  type Key = Vec<C>;
   type View = [C];
 
   #[inline]
@@ -68,14 +66,12 @@ impl<C: Ord + Clone> Component for C {
   }
 
   #[inline]
-  fn to_key<A: Allocator + Clone>(parts: &[Self], alloc: &A) -> Vec<C, A> {
-    let mut key = Vec::with_capacity_in(parts.len(), alloc.clone());
-    key.extend_from_slice(parts);
-    key
+  fn to_key(parts: &[Self]) -> Vec<C> {
+    parts.to_vec()
   }
 
   #[inline]
-  fn into_key<A: Allocator>(parts: Vec<Self, A>) -> Vec<C, A> {
+  fn into_key(parts: Vec<Self>) -> Vec<C> {
     parts
   }
 
@@ -86,7 +82,7 @@ impl<C: Ord + Clone> Component for C {
 }
 
 impl Component for Utf8 {
-  type Key<A: Allocator> = String;
+  type Key = String;
   type View = str;
 
   const IS_CHECKED: bool = true;
@@ -97,12 +93,12 @@ impl Component for Utf8 {
   }
 
   #[inline]
-  fn to_key<A: Allocator + Clone>(parts: &[Self], _: &A) -> String {
+  fn to_key(parts: &[Self]) -> String {
     String::from(Self::view(parts))
   }
 
   #[inline]
-  fn into_key<A: Allocator>(parts: Vec<Self, A>) -> String {
+  fn into_key(parts: Vec<Self>) -> String {
     String::from(Self::view(&parts))
   }
 

@@ -29,6 +29,9 @@ pub(crate) trait Walk<C: Component> {
   /// Whether the key ends here.
   fn is_done(&mut self) -> bool;
 
+  /// Whether the next component comes before this one. There must be one.
+  fn is_before(&mut self, other: &C) -> bool;
+
   /// All that is left.
   fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom>;
 }
@@ -86,6 +89,11 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
   }
 
   #[inline]
+  fn is_before(&mut self, other: &C) -> bool {
+    self.key[self.at].order(other).is_lt()
+  }
+
+  #[inline]
   fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom> {
     Label::copy_of(self.left(), alloc.clone())
   }
@@ -129,6 +137,12 @@ impl<K: RadixKey + ?Sized> Walk<K::Owned> for IterWalk<'_, K> {
   #[inline]
   fn is_done(&mut self) -> bool {
     self.0.peek().is_none()
+  }
+
+  #[inline]
+  fn is_before(&mut self, other: &K::Owned) -> bool {
+    let next = self.0.peek();
+    next.is_some_and(|next| K::compare(other, next.clone()).is_gt())
   }
 
   fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
@@ -184,5 +198,54 @@ pub(super) fn find<C: Component, P: Counter, V, A: Allocator>(
     Step::Off(Off::Inside(i, matched))
   } else {
     Step::Off(Off::Split(i, matched))
+  }
+}
+
+/// A key in one form or the other, where two keys must have the same type.
+pub(crate) enum AnyWalk<'k, K: RadixKey + ?Sized> {
+  Slice(SliceWalk<'k, K::Owned>),
+  Iter(IterWalk<'k, K>),
+}
+
+impl<'k, K: RadixKey + ?Sized> AnyWalk<'k, K> {
+  pub(crate) fn new(key: &'k K) -> Self {
+    match key.as_owned() {
+      Some(components) => Self::Slice(SliceWalk::new(components)),
+      None => Self::Iter(IterWalk::new(key)),
+    }
+  }
+}
+
+macro_rules! either {
+  ($walk:expr, $key:ident => $call:expr) => {
+    match $walk {
+      AnyWalk::Slice($key) => $call,
+      AnyWalk::Iter($key) => $call,
+    }
+  };
+}
+
+impl<K: RadixKey + ?Sized> Walk<K::Owned> for AnyWalk<'_, K> {
+  fn search<P: Counter, V, A: Allocator>(
+    &mut self,
+    node: Node<'_, P, K::Owned, V, A>,
+  ) -> Option<Result<usize, usize>> {
+    either!(self, key => key.search(node))
+  }
+
+  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> usize {
+    either!(self, key => key.follow(edge))
+  }
+
+  fn is_done(&mut self) -> bool {
+    either!(self, key => key.is_done())
+  }
+
+  fn is_before(&mut self, other: &K::Owned) -> bool {
+    either!(self, key => key.is_before(other))
+  }
+
+  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
+    either!(self, key => key.rest(alloc))
   }
 }

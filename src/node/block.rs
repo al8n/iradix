@@ -1,6 +1,7 @@
 //! A node in one block of memory, and the links to it.
 //!
-//! All unsafe code of the trie is here, in `label.rs` and in `bytes.rs`.
+//! All unsafe code of the trie is here, in `label.rs` and in `bytes.rs`, but for one
+//! function of `room.rs`.
 //!
 //! # A block
 //!
@@ -158,6 +159,15 @@ impl<'a, P: Counter, C, V, A: Allocator> Target<'a, P, C, V, A> {
       self.value().map(copy_plain)
     } else {
       None
+    }
+  }
+
+  /// The node, if it has edges.
+  #[inline]
+  pub(crate) fn with_edges(self) -> Option<Node<'a, P, C, V, A>> {
+    match self {
+      Self::Node(node) if node.len() > 0 => Some(node),
+      _ => None,
     }
   }
 

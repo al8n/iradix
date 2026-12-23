@@ -16,4 +16,4 @@ mod block;
 )]
 mod trie;
 
-pub(super) use trie::{IterWalk, Root};
+pub(super) use trie::{Cursor, IterWalk, Root};

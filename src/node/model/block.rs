@@ -63,6 +63,13 @@ impl<'a, P: Counter, C, V, A: Allocator> Target<'a, P, C, V, A> {
     }
   }
 
+  pub(crate) fn with_edges(self) -> Option<Node<'a, P, C, V, A>> {
+    match self {
+      Self::Node(node) if node.len() > 0 => Some(node),
+      _ => None,
+    }
+  }
+
   pub(crate) fn len(self) -> usize {
     match self {
       Self::Node(node) => node.len(),
