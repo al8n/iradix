@@ -192,6 +192,10 @@ mutation partially committed. A second panic during unwinding aborts the
 process. Allocation requests use infallible collection APIs, so an allocation
 error invokes the allocation error handler.
 
+Dropping a trie takes a constant part of the stack and allocates nothing, however
+deep the trie is. If a destructor panics on the way, every other value is still
+dropped once and all memory is freed.
+
 ## Benchmarks
 
 `benches/comparison.rs` measures iradix against [`radix_trie`], [`patricia_tree`],
