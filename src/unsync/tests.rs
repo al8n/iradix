@@ -1,7 +1,7 @@
 use super::*;
-use crate::{RadixKey, node::Link};
+use crate::{RadixKey, Utf8, node::Link};
 use proptest::prelude::*;
-use std::{collections::BTreeMap, vec, vec::Vec};
+use std::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
 type Trie = Radix<u8, u32>;
 
@@ -282,19 +282,170 @@ fn clear_empties() {
   assert_eq!(t.get(b"a".as_slice()), None);
 }
 
-// ----- str vs Vec<char> aliasing -----------------------------------------
+// ----- strings -----------------------------------------------------------
 
 #[test]
-fn str_and_vec_char_keys_alias() {
-  let mut t: Radix<char, u32> = Radix::new();
+fn a_trie_of_strings_gives_strings_back() {
+  let mut t: Radix<Utf8, u32> = Radix::new();
+  // The two letters have their first byte in common, so a node lies inside of them.
   t.insert("héllo", 1);
-  let v: Vec<char> = "héllo".chars().collect();
-  assert_eq!(t.get(&v), Some(&1));
-  // and the reverse
-  let mut t2: Radix<char, u32> = Radix::new();
-  let key: Vec<char> = "ab".chars().collect();
-  t2.insert(&key, 5);
-  assert_eq!(t2.get("ab"), Some(&5));
+  t.insert(&String::from("hèllo"), 2);
+  t.insert("漢字", 3);
+  t.insert("漢", 4);
+  t.insert("😀", 5);
+  t.insert("", 0);
+  assert!(t.is_canonical());
+
+  let expected = ["", "hèllo", "héllo", "漢", "漢字", "😀"].map(String::from);
+  assert!(t.keys().eq(expected.clone()));
+  assert!(t.values().eq(&[0, 2, 1, 4, 3, 5]));
+  assert_eq!(t.minimum(), Some((String::new(), &0)));
+  assert_eq!(t.maximum(), Some((String::from("😀"), &5)));
+  let path = [("", 0), ("漢", 4), ("漢字", 3)].map(|(key, value)| (String::from(key), value));
+  let found: Vec<_> = t
+    .walk_path("漢字!")
+    .map(|(key, value)| (key, *value))
+    .collect();
+  assert_eq!(found, path);
+  let range = t.range::<str, _>((Bound::Excluded("hèllo"), Bound::Included("漢")));
+  assert!(range.map(|(key, _)| key).eq(expected[2..4].iter().cloned()));
+  assert_eq!(t.get_ancestor("漢方"), Some(&4));
+  assert_eq!(t.remove("hèllo"), Some(2));
+  assert_eq!((t.get("héllo"), t.get("hèllo")), (Some(&1), None));
+
+  // Characters have a trie of their own.
+  let mut t: Radix<char, u32> = Radix::new();
+  let key = ['é', 'x'];
+  t.insert(&key, 1);
+  assert_eq!(t.minimum(), Some((key.to_vec(), &1)));
+}
+
+#[test]
+fn what_is_no_string_is_refused_where_it_is_written() {
+  /// Ends inside a character, and its components come one by one.
+  struct Half;
+  impl RadixKey for Half {
+    type Component<'a> = u8;
+    type Owned = Utf8;
+    type Iter<'a> = core::array::IntoIter<u8, 2>;
+
+    fn components(&self) -> Self::Iter<'_> {
+      [b'a', 0xc3].into_iter()
+    }
+
+    fn to_owned(c: u8) -> Utf8 {
+      Utf8::new(c)
+    }
+
+    fn compare(owned: &Utf8, walked: u8) -> Ordering {
+      owned.as_byte().cmp(&walked)
+    }
+  }
+
+  let half = &Utf8::slice("aé")[..2];
+  let mut t: Radix<Utf8, u32> = Radix::new();
+  let refuses = |t: &mut Radix<Utf8, u32>, edit: fn(&mut Radix<Utf8, u32>)| {
+    let before = t.len();
+    let error = catch_unwind(AssertUnwindSafe(|| edit(t))).unwrap_err();
+    let text = error.downcast_ref::<String>().unwrap();
+    assert!(text.contains("not UTF-8"), "{text}");
+    assert_eq!((t.len(), t.count_values()), (before, before));
+  };
+  for _ in 0..2 {
+    refuses(&mut t, |t| {
+      drop(t.insert(&Utf8::slice("aé")[..2], 2).map(Box::new))
+    });
+    refuses(&mut t, |t| drop(t.insert(&Half, 2).map(Box::new)));
+    refuses(&mut t, |t| drop(t.try_insert(&Half, 2).map(Box::new)));
+    refuses(&mut t, |t| {
+      t.upsert_with(&Utf8::slice("aé")[..2], |_| Some(2))
+    });
+    refuses(&mut t, |t| t.upsert_with(&Half, |_| Some(2)));
+    // Once more with an entry in the trie.
+    t.insert("aé", 1);
+  }
+
+  // A question can end inside a character.
+  t.insert("a", 7);
+  assert_eq!((t.get(half), t.get(&Half)), (None, None));
+  assert_eq!(
+    (t.get_ancestor(half), t.get_ancestor(&Half)),
+    (Some(&7), Some(&7))
+  );
+  assert!(t.walk_prefix(half).eq([(String::from("aé"), &1)]));
+  assert_eq!((t.remove(half), t.remove(&Half)), (None, None));
+  assert_eq!(t.delete_prefix(&Half), 1);
+  // A whole string in another form is the same key.
+  assert_eq!(t.insert(Utf8::slice("a"), 8), Some(7));
+}
+
+/// A key that is another one each time that somebody looks at it, now in one piece and now
+/// component by component.
+struct Fickle {
+  looks: Cell<usize>,
+  keys: [&'static [u8]; 3],
+}
+
+impl Fickle {
+  fn look(&self) -> &[u8] {
+    let looks = self.looks.get();
+    self.looks.set(looks + 1);
+    self.keys[looks % self.keys.len()]
+  }
+}
+
+impl RadixKey for Fickle {
+  type Component<'a> = &'a u8;
+  type Owned = u8;
+  type Iter<'a> = core::slice::Iter<'a, u8>;
+
+  fn components(&self) -> Self::Iter<'_> {
+    self.look().iter()
+  }
+
+  fn to_owned(c: &u8) -> u8 {
+    *c
+  }
+
+  fn compare(owned: &u8, walked: &u8) -> Ordering {
+    owned.cmp(walked)
+  }
+
+  fn as_owned(&self) -> Option<&[u8]> {
+    let in_one_piece = self.looks.get().is_multiple_of(2);
+    in_one_piece.then(|| self.look())
+  }
+}
+
+/// It reads and writes some entry, and the trie stays right.
+#[test]
+fn a_key_that_changes_under_way_does_no_harm() {
+  let key = Fickle {
+    looks: Cell::new(0),
+    keys: [b"ab", b"abcdefghijklmnopqrstuvwxyz", b"b"],
+  };
+  let mut t: Trie = Radix::new();
+  for n in 0..60 {
+    t.insert(&key, n);
+    t.insert(&[b'a', n as u8], n);
+    let snapshot = t.clone();
+    match n % 7 {
+      0 => drop(t.remove(&key).map(Box::new)),
+      1 => drop(t.delete_exact(&key)),
+      2 => t.upsert_with(&key, |old| old.is_none().then_some(n)),
+      3 => drop(t.remove_descendants(&key)),
+      4 => drop(t.delete_prefix(&key)),
+      5 => drop(t.drain_prefix(&key)),
+      _ => drop(t.drain_descendants(&key)),
+    }
+    let _ = (t.get(&key), t.get_ancestor(&key), t.strict_ancestor(&key));
+    assert!(t.is_canonical() && snapshot.is_canonical());
+    for t in [&t, &snapshot] {
+      assert_eq!((t.count_values(), t.iter().count()), (t.len(), t.len()));
+    }
+    assert!(t.walk_prefix(&key).count() <= t.len());
+    assert!(t.ancestors(&key).count() <= 3);
+  }
 }
 
 #[test]
@@ -3144,5 +3295,42 @@ proptest! {
     }
     prop_assert_eq!(rrange.next(), None);
     prop_assert_eq!(rrange.size_hint(), (0, Some(0)));
+  }
+}
+
+// ----- proptest: strings vs a BTreeMap ------------------------------------
+
+fn text() -> impl Strategy<Value = String> {
+  let letters = prop::sample::select(vec!['a', 'é', 'è', '漢', '😀']);
+  prop::collection::vec(letters, 0..6).prop_map(|letters| letters.into_iter().collect())
+}
+
+proptest! {
+  #![proptest_config(proptest_cfg())]
+  #[test]
+  fn strings_are_in_the_order_of_str(
+    entries in prop::collection::vec((text(), any::<u32>()), 0..if cfg!(miri) { 8 } else { 40 }),
+    removed in prop::collection::vec(text(), 0..10),
+    from in text(),
+    to in text(),
+  ) {
+    let mut trie: Radix<Utf8, u32> = Radix::new();
+    let mut model = BTreeMap::new();
+    for (key, value) in entries {
+      prop_assert_eq!(trie.insert(&key, value), model.insert(key, value));
+    }
+    for key in &removed {
+      prop_assert_eq!(trie.remove(key), model.remove(key));
+    }
+    prop_assert!(trie.is_canonical());
+    prop_assert!(trie.iter().eq(model.iter().map(|(key, value)| (key.clone(), value))));
+    let prefixed = model.iter().filter(|(key, _)| key.starts_with(&from));
+    prop_assert!(trie.walk_prefix(&from).map(|(key, _)| key).eq(prefixed.map(|(key, _)| key.clone())));
+    let ancestor = model.iter().rev().find(|(key, _)| from.starts_with(key.as_str()));
+    prop_assert_eq!(trie.get_ancestor(&from), ancestor.map(|(_, value)| value));
+    if from <= to {
+      let expected = model.range(from.clone()..to.clone()).map(|(key, value)| (key.clone(), value));
+      prop_assert!(trie.range(from..to).eq(expected));
+    }
   }
 }

@@ -1,6 +1,6 @@
 //! What happens when the last link to a node goes.
 
-use super::BigAlloc;
+use super::{BigAlloc, walk};
 use crate::node::{
   ArcKind, Link, RcKind, Root,
   block::{Label, Loose},
@@ -191,9 +191,7 @@ fn a_value_can_hold_a_snapshot_of_its_own_trie() {
     let mut trie = Root::<P, u8, Holder<P>, _>::new_in(alloc.clone());
     for key in [b"a".as_slice(), b"ab", b"abc", b"abd", b"b"] {
       let snapshot = trie.clone();
-      trie
-        .insert::<[u8], _>(key.iter(), Holder(Some(snapshot)))
-        .unwrap();
+      trie.insert(walk(key), Holder(Some(snapshot))).unwrap();
     }
     let last = trie.clone();
     drop(trie);
@@ -212,13 +210,11 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
     let (log, alloc) = (Log::default(), BigAlloc::default());
     let mut trie = Tree::<P>::new_in(alloc.clone());
     for key in 0..width {
-      trie.insert::<[u8], _>([key].iter(), log.note()).unwrap();
+      trie.insert(walk(&[key]), log.note()).unwrap();
     }
-    trie.insert::<[u8], _>([5, 0].iter(), log.note()).unwrap();
-    trie.insert::<[u8], _>([5, 1].iter(), log.note()).unwrap();
-    trie
-      .insert::<[u8], _>([5, 1, 0].iter(), log.note())
-      .unwrap();
+    trie.insert(walk(&[5, 0]), log.note()).unwrap();
+    trie.insert(walk(&[5, 1]), log.note()).unwrap();
+    trie.insert(walk(&[5, 1, 0]), log.note()).unwrap();
     log.unwind_at.set(Some(log.dropped.get() + 1));
     let left = trie.len() - gone;
     assert!(catch_unwind(AssertUnwindSafe(|| edit(&mut trie))).is_err());
@@ -231,19 +227,19 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
   }
   fn check_all<P: Counter>(width: u8) {
     check::<P>(width, 1, |trie| {
-      trie.delete_prefix::<[u8], _>(b"\x03".iter()).unwrap();
+      trie.delete_prefix(walk(b"\x03")).unwrap();
     });
     check::<P>(width, 1, |trie| {
-      trie.delete_exact::<[u8], _>(b"\x05\x01".iter()).unwrap();
+      trie.delete_exact(walk(b"\x05\x01")).unwrap();
     });
     check::<P>(width, 2, |trie| {
-      trie.delete_prefix::<[u8], _>(b"\x05\x01".iter()).unwrap();
+      trie.delete_prefix(walk(b"\x05\x01")).unwrap();
     });
     check::<P>(width, 3, |trie| {
-      trie.remove_descendants::<[u8], _>(b"\x05".iter()).unwrap();
+      trie.remove_descendants(walk(b"\x05")).unwrap();
     });
     check::<P>(width, usize::from(width) + 3, |trie| {
-      trie.remove_descendants::<[u8], _>(b"".iter()).unwrap();
+      trie.remove_descendants(walk(b"")).unwrap();
     });
   }
   // A node with a list of bytes, and one with a table.
@@ -316,7 +312,7 @@ fn depth_does_not_need_stack() {
       assert_eq!(trie.len(), if bushy { 2 * depth + 1 } else { depth + 1 });
       assert!(trie.is_canonical());
       let key = vec![0u8; depth];
-      assert_eq!(trie.get::<[u8], _>(key.iter()), Some(&depth));
+      assert_eq!(trie.get(walk(&key)), Some(&depth));
 
       let mut snapshot = trie.clone();
       drop(trie);

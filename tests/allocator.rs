@@ -15,7 +15,7 @@ use std::{
   sync::Arc,
 };
 
-use iradix::{BorrowedKey, sync, unsync};
+use iradix::{BorrowedKey, Utf8, sync, unsync};
 
 thread_local! {
   static TRACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -898,7 +898,7 @@ fn boxed_str_with_custom_allocator_is_a_key() {
   assert_zero_global_allocs(|| {
     let k1 = boxed_str_in("alpha", key_alloc.clone());
     let k2 = boxed_str_in("alphabet", key_alloc.clone());
-    let mut local = unsync::Radix::<char, u32, _>::new_in(tree_alloc.clone());
+    let mut local = unsync::Radix::<Utf8, u32, _>::new_in(tree_alloc.clone());
     local.insert(&k1, 1);
     local.insert(&k2, 2);
     assert_eq!(local.get(&k1), Some(&1));
@@ -906,7 +906,7 @@ fn boxed_str_with_custom_allocator_is_a_key() {
     assert_eq!(local.get_ancestor(&k2), Some(&2));
     assert_eq!(local.remove(&k1), Some(1));
 
-    let mut txn = sync::Radix::<char, u32, _>::new_in(tree_alloc.clone()).txn();
+    let mut txn = sync::Radix::<Utf8, u32, _>::new_in(tree_alloc.clone()).txn();
     txn.insert(&k2, 3);
     let shared = txn.commit();
     assert_eq!(shared.get(&k2), Some(&3));

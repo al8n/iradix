@@ -35,4 +35,9 @@ proptest! {
   fn components_with_a_destructor(data in edits(3)) {
     run(&data);
   }
+
+  #[test]
+  fn bytes_of_strings(data in edits(4)) {
+    run(&data);
+  }
 }

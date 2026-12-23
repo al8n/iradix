@@ -1,9 +1,12 @@
 //! Edits that fail at any of their steps, snapshots that go away in the middle of
 //! one, and key types that lie.
 
+use super::walk;
 use crate::{
-  RadixKey,
-  node::{Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter, room::NoRoom},
+  Component, RadixKey,
+  node::{
+    IterWalk, Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter, room::NoRoom,
+  },
 };
 use core::{
   alloc::{AllocError, Allocator, Layout},
@@ -63,7 +66,7 @@ fn unwind() {
 
 /// A component. There are three kinds of nodes: for bytes, for other components without
 /// a destructor, and for those with one.
-trait Letter: Ord + Clone + 'static {
+trait Letter: Component + 'static {
   fn of(letter: u8) -> Self;
   fn letter(&self) -> u8;
 }
@@ -309,7 +312,7 @@ fn edit<P: Counter, C: Letter, V: Stored>(
   trie: &mut Trie<P, C, V>,
   key: &[C],
 ) -> Result<Outcome, NoRoom> {
-  let key = key.iter();
+  let key = walk(key);
   let one = |value: Option<V>| {
     (
       usize::from(value.is_some()),
@@ -319,12 +322,12 @@ fn edit<P: Counter, C: Letter, V: Stored>(
   let all = |values: Vec<V, Alloc>| (values.len(), values.iter().map(V::get).collect());
   let some = |count| (count, vec![]);
   Ok(match op {
-    Op::Insert => one(trie.insert::<[C], _>(key, V::new(NEW))?),
-    Op::Remove => one(trie.remove::<[C], _>(key)?),
-    Op::DeleteExact => some(usize::from(trie.delete_exact::<[C], _>(key)?)),
+    Op::Insert => one(trie.insert(key, V::new(NEW))?),
+    Op::Remove => one(trie.remove(key)?),
+    Op::DeleteExact => some(usize::from(trie.delete_exact(key)?)),
     Op::Replace | Op::TakeOut => {
       let mut seen = None;
-      trie.upsert_with::<[C], _, _>(key, |old| {
+      trie.upsert_with(key, |old| {
         step();
         seen = old.as_ref().map(V::get);
         drop(old);
@@ -333,10 +336,10 @@ fn edit<P: Counter, C: Letter, V: Stored>(
       })?;
       (usize::from(seen.is_some()), seen.into_iter().collect())
     }
-    Op::RemoveDescendants => some(trie.remove_descendants::<[C], _>(key)?),
-    Op::DeletePrefix => some(trie.delete_prefix::<[C], _>(key)?),
-    Op::DrainDescendants => all(trie.drain_descendants::<[C], _>(key)?),
-    Op::DrainPrefix => all(trie.drain_prefix::<[C], _>(key)?),
+    Op::RemoveDescendants => some(trie.remove_descendants(key)?),
+    Op::DeletePrefix => some(trie.delete_prefix(key)?),
+    Op::DrainDescendants => all(trie.drain_descendants(key)?),
+    Op::DrainPrefix => all(trie.drain_prefix(key)?),
   })
 }
 
@@ -382,7 +385,7 @@ fn world<P: Counter, C: Letter, V: Stored>(keys: &[&[u8]], sharing: Sharing) -> 
     let value = i as u32;
     model.insert(keys[i].to_vec(), value);
     trie
-      .insert::<[C], _>(comps(keys[i]).iter(), V::new(value))
+      .insert(walk(&comps::<C>(keys[i])), V::new(value))
       .unwrap();
   };
   for i in 0..keys.len() {
@@ -673,19 +676,19 @@ fn check_a_key_type_that_lies<C: Letter, V: Stored>() {
       }
       let letters = (0..random(4)).map(|_| any_letter()).collect();
       let key = Shifty::<C>(letters, PhantomData);
-      let walk = key.components();
+      let walk = IterWalk::new(&key);
       LIES.set(if random(4) == 0 { 0 } else { liars });
       // An assertion may refuse the edit, before anything has changed.
       let _ = catch_unwind(AssertUnwindSafe(|| match random(10) {
-        0..5 => trie.insert::<Shifty<C>, _>(walk, V::new(1)).map(|_| ()),
-        5 => trie.remove::<Shifty<C>, _>(walk).map(|_| ()),
-        6 => trie.delete_exact::<Shifty<C>, _>(walk).map(|_| ()),
+        0..5 => trie.insert(walk, V::new(1)).map(|_| ()),
+        5 => trie.remove(walk).map(|_| ()),
+        6 => trie.delete_exact(walk).map(|_| ()),
         7 => {
           let keeps = random(2) == 0;
-          trie.upsert_with::<Shifty<C>, _, _>(walk, |_| keeps.then(|| V::new(2)))
+          trie.upsert_with(walk, |_| keeps.then(|| V::new(2)))
         }
-        8 => trie.remove_descendants::<Shifty<C>, _>(walk).map(|_| ()),
-        _ => trie.drain_prefix::<Shifty<C>, _>(walk).map(|_| ()),
+        8 => trie.remove_descendants(walk).map(|_| ()),
+        _ => trie.drain_prefix(walk).map(|_| ()),
       }));
       LIES.set(0);
       check(&trie);
@@ -733,7 +736,7 @@ fn a_node_has_no_more_edges_than_there_are_bytes() {
   let mut trie = Trie::<RcKind, u8, Val>::new_in(Alloc);
   let mut insert = |is_search| {
     IS_SEARCH.set(is_search);
-    trie.insert::<TwoFaced, _>(TwoFaced.components(), Val::new(1))
+    trie.insert(IterWalk::new(&TwoFaced), Val::new(1))
   };
   // There is no search in an empty trie.
   insert(false).unwrap();

@@ -1,6 +1,7 @@
 //! Tests of the trie as a whole, and what the tests of its parts share.
 
-use super::{RcKind, Root};
+use super::{RcKind, Root, SliceWalk};
+use crate::Component;
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::Cell,
@@ -123,6 +124,11 @@ unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
   }
 }
 
+/// The walk of a key whose components lie side by side.
+pub(super) fn walk<C: Component>(key: &[C]) -> SliceWalk<'_, C> {
+  SliceWalk::new(key)
+}
+
 /// Counts its drops. The clone of number 3 unwinds, and the drop of the number that it
 /// is told.
 pub(super) struct Tracked<'a> {
@@ -184,31 +190,29 @@ fn last_allocator_clone_failure_preserves_root_identity_and_length() {
   let alloc = BigAlloc::default();
   let mut base = Tree::new_in(alloc.clone());
   check(&base, |work| {
-    work.insert::<[u8], _>(b"first".iter(), 1).unwrap();
+    work.insert(walk(b"first"), 1).unwrap();
   });
-  base.insert::<[u8], _>(b"a".iter(), 1).unwrap();
-  base.insert::<[u8], _>(b"abc".iter(), 2).unwrap();
-  base.insert::<[u8], _>(b"abd".iter(), 3).unwrap();
-  base.insert::<[u8], _>(b"xyz".iter(), 4).unwrap();
+  base.insert(walk(b"a"), 1).unwrap();
+  base.insert(walk(b"abc"), 2).unwrap();
+  base.insert(walk(b"abd"), 3).unwrap();
+  base.insert(walk(b"xyz"), 4).unwrap();
   check(&base, |work| {
-    work.insert::<[u8], _>(b"abe".iter(), 5).unwrap();
-  });
-  check(&base, |work| {
-    work
-      .upsert_with::<[u8], _, _>(b"xz".iter(), |_| Some(5))
-      .unwrap();
+    work.insert(walk(b"abe"), 5).unwrap();
   });
   check(&base, |work| {
-    work.remove_descendants::<[u8], _>(b"ab".iter()).unwrap();
+    work.upsert_with(walk(b"xz"), |_| Some(5)).unwrap();
   });
   check(&base, |work| {
-    work.delete_prefix::<[u8], _>(b"abc".iter()).unwrap();
+    work.remove_descendants(walk(b"ab")).unwrap();
   });
   check(&base, |work| {
-    drop(work.drain_descendants::<[u8], _>(b"ab".iter()).unwrap());
+    work.delete_prefix(walk(b"abc")).unwrap();
   });
   check(&base, |work| {
-    drop(work.drain_prefix::<[u8], _>(b"abc".iter()).unwrap());
+    drop(work.drain_descendants(walk(b"ab")).unwrap());
+  });
+  check(&base, |work| {
+    drop(work.drain_prefix(walk(b"abc")).unwrap());
   });
   drop(base);
   alloc.assert_empty();

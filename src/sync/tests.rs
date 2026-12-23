@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RadixKey, node::Link};
+use crate::{RadixKey, Utf8, node::Link};
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
@@ -64,8 +64,8 @@ const fn assert_sync<T: Sync>() {}
 fn sync_radix_is_send_sync() {
   assert_send::<Trie>();
   assert_sync::<Trie>();
-  assert_send::<Radix<char, std::string::String>>();
-  assert_sync::<Radix<char, std::string::String>>();
+  assert_send::<Radix<Utf8, std::string::String>>();
+  assert_sync::<Radix<Utf8, std::string::String>>();
   assert_send::<Txn<u8, u32>>();
   assert_sync::<Txn<u8, u32>>();
 }

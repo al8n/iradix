@@ -1,6 +1,9 @@
 //! What an edit copies, and that it takes no more stack in a deep trie.
 
-use super::teardown::{deep, on_a_small_stack};
+use super::{
+  teardown::{deep, on_a_small_stack},
+  walk,
+};
 use crate::node::{ArcKind, Link, RcKind, Root, count::Counter};
 use core::cell::Cell;
 use std::{alloc::Global, collections::BTreeMap, string::String, vec, vec::Vec};
@@ -23,30 +26,28 @@ fn nodes<V>(trie: &Trie<V>) -> BTreeMap<Vec<u8>, Link<RcKind, u8, V, Global>> {
 }
 
 fn insert<V: Clone + Default>(trie: &mut Trie<V>, key: &[u8]) {
-  let _ = trie.insert::<[u8], _>(key.iter(), V::default()).unwrap();
+  let _ = trie.insert(walk(key), V::default()).unwrap();
 }
 
 fn remove<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
-  let _ = trie.remove::<[u8], _>(key.iter()).unwrap();
+  let _ = trie.remove(walk(key)).unwrap();
 }
 
 fn take_out<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
-  trie
-    .upsert_with::<[u8], _, _>(key.iter(), |_| None)
-    .unwrap();
+  trie.upsert_with(walk(key), |_| None).unwrap();
 }
 
 fn replace<V: Clone + Default>(trie: &mut Trie<V>, key: &[u8]) {
   let value = |_| Some(V::default());
-  trie.upsert_with::<[u8], _, _>(key.iter(), value).unwrap();
+  trie.upsert_with(walk(key), value).unwrap();
 }
 
 fn remove_descendants<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
-  trie.remove_descendants::<[u8], _>(key.iter()).unwrap();
+  trie.remove_descendants(walk(key)).unwrap();
 }
 
 fn delete_prefix<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
-  trie.delete_prefix::<[u8], _>(key.iter()).unwrap();
+  trie.delete_prefix(walk(key)).unwrap();
 }
 
 /// An edit, its key, and the nodes that are new after it.
@@ -164,7 +165,7 @@ fn a_node_is_copied_once() {
   let clones = Cell::new(0);
   let mut trie = Root::<RcKind, u8, _, _>::new_in(Global);
   let insert = |trie: &mut Root<RcKind, u8, _, Global>, key: &[u8]| {
-    let old = trie.insert::<[u8], _>(key.iter(), Counted(&clones));
+    let old = trie.insert(walk(key), Counted(&clones));
     assert!(old.unwrap().is_none());
     clones.get()
   };
@@ -176,7 +177,7 @@ fn a_node_is_copied_once() {
   assert_eq!(insert(&mut trie, b"abx"), 3);
   assert_eq!(insert(&mut trie, b"aby"), 3);
   assert_eq!(insert(&mut trie, b"ac"), 3);
-  assert!(trie.delete_exact::<[u8], _>(b"abc".iter()).unwrap());
+  assert!(trie.delete_exact(walk(b"abc")).unwrap());
   assert_eq!(insert(&mut trie, b"bx"), 4);
   assert_eq!(insert(&mut trie, b"by"), 4);
   assert_eq!((snapshot.len(), trie.len()), (5, 9));
@@ -190,33 +191,31 @@ fn edit_a_chain<P: Counter>(depth: usize, is_bushy: bool, is_shared: bool) {
   let mut key = vec![0u8; depth];
 
   key.push(7);
-  assert_eq!(trie.insert::<[u8], _>(key.iter(), 7).unwrap(), None);
+  assert_eq!(trie.insert(walk(&key), 7).unwrap(), None);
   trie
-    .upsert_with::<[u8], _, _>(key.iter(), |old| old.map(|old| old + 1))
+    .upsert_with(walk(&key), |old| old.map(|old| old + 1))
     .unwrap();
-  assert_eq!(trie.remove::<[u8], _>(key.iter()).unwrap(), Some(8));
+  assert_eq!(trie.remove(walk(&key)).unwrap(), Some(8));
   key.pop();
-  assert!(trie.delete_exact::<[u8], _>(key.iter()).unwrap());
+  assert!(trie.delete_exact(walk(&key)).unwrap());
   assert_eq!(trie.len(), before - 1);
 
   let half = depth / 2;
   let left = if is_bushy { 2 * half + 1 } else { half + 1 };
-  let gone = trie
-    .drain_descendants::<[u8], _>(key[..half].iter())
-    .unwrap();
+  let gone = trie.drain_descendants(walk(&key[..half])).unwrap();
   assert_eq!((trie.len(), gone.len()), (left, before - 1 - left));
 
-  assert_eq!(trie.insert::<[u8], _>([9].iter(), 9).unwrap(), None);
-  assert_eq!(trie.remove::<[u8], _>([].iter()).unwrap(), Some(0));
+  assert_eq!(trie.insert(walk(&[9]), 9).unwrap(), None);
+  assert_eq!(trie.remove(walk(&[])).unwrap(), Some(0));
   let others = 1 + usize::from(is_bushy);
-  let gone = trie.delete_prefix::<[u8], _>(key[..1].iter()).unwrap();
+  let gone = trie.delete_prefix(walk(&key[..1])).unwrap();
   assert_eq!((trie.len(), gone), (others, left - others));
   assert_eq!(trie.count_values(), trie.len());
   assert!(trie.is_canonical());
 
   if let Some(snapshot) = snapshot {
     assert_eq!((snapshot.len(), snapshot.count_values()), (before, before));
-    assert_eq!(snapshot.get::<[u8], _>(key.iter()), Some(&depth));
+    assert_eq!(snapshot.get(walk(&key)), Some(&depth));
   }
 }
 

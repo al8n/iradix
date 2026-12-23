@@ -24,19 +24,57 @@ fn vec_components_in_order() {
 }
 
 #[test]
-fn str_components_are_chars() {
+fn str_components_are_its_bytes() {
   let key = "ab€";
-  assert_eq!(collect(key), vec!['a', 'b', '€']);
+  assert_eq!(collect(key), key.bytes().map(Utf8::new).collect::<Vec<_>>());
+  assert_eq!(collect(key), Utf8::slice(key));
+}
+
+/// `as_owned` gives what `components` gives one by one.
+#[test]
+fn both_forms_of_a_key_are_the_same() {
+  fn check<K: RadixKey + ?Sized>(key: &K) {
+    let components: Vec<K::Owned> = key.components().map(K::to_owned).collect();
+    assert!(key.as_owned().expect("side by side") == components);
+  }
+  check(b"abc".as_slice());
+  check(&b"abc".to_vec());
+  check(b"abc");
+  check(&[String::from("a"), String::from("b")]);
+  check(Utf8::slice("aé"));
+  check("aé");
+  check(&String::from("aé"));
+  check(&"aé");
+  check(&&"aé");
+  check(&&mut String::from("aé"));
+  check(&std::borrow::Cow::Borrowed("aé"));
+  check(&Box::<str>::from("aé"));
+  check(&std::rc::Rc::<str>::from("aé"));
+  check(&std::sync::Arc::<[u8]>::from(b"abc".as_slice()));
+  check(c"abc");
+  check(&std::ffi::CString::from(c"abc"));
+  #[cfg(feature = "std")]
+  {
+    check(std::ffi::OsStr::new("aé"));
+    check(&std::ffi::OsString::from("aé"));
+  }
+
+  // Components that do not lie side by side.
+  assert!(5u32.as_owned().is_none());
+  assert!(BorrowedKey::<_, String>::new(&["a"]).as_owned().is_none());
+  #[cfg(feature = "std")]
+  assert!(std::path::Path::new("a/b").as_owned().is_none());
 }
 
 #[test]
-fn str_aliases_vec_char() {
-  // The aliasing contract: a `str` key and a `Vec<char>` key over the same
-  // characters decompose to the same component sequence with the same component
-  // type, so they address the same trie path.
-  let s = "héllo";
-  let v: Vec<char> = "héllo".chars().collect();
-  assert_eq!(collect(s), collect(&v));
+fn only_strings_are_text_by_their_type() {
+  const {
+    assert!(<str as RadixKey>::IS_TEXT && <String as RadixKey>::IS_TEXT);
+    assert!(<&&str as RadixKey>::IS_TEXT && <Box<str> as RadixKey>::IS_TEXT);
+    assert!(<std::borrow::Cow<'_, str> as RadixKey>::IS_TEXT);
+    assert!(!<[Utf8] as RadixKey>::IS_TEXT && !<Vec<Utf8> as RadixKey>::IS_TEXT);
+    assert!(!<[u8] as RadixKey>::IS_TEXT);
+  }
 }
 
 #[test]
@@ -255,7 +293,7 @@ fn reference_and_smart_pointer_keys_forward_transparently() {
   let boxed_str: Box<str> = Box::from("héllo");
   let rc_str: Rc<str> = Rc::from("héllo");
 
-  let expected: Vec<char> = "héllo".chars().collect();
+  let expected = Utf8::slice("héllo");
   assert_eq!(collect_sized::<&str>(&s), expected);
   assert_eq!(collect_sized::<&&str>(&sr), expected);
   assert_eq!(collect_sized::<&mut String>(&mr), expected);
