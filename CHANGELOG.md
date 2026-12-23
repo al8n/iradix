@@ -11,6 +11,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `sync::Radix::new` and `new_in` are `const` in every build, and `new_in` and
   `Txn::commit` ask for nothing more than `A: Allocator`.
 - No feature brings a dependency any more: `std` and `alloc` are left.
+- The values of a trie that is dropped go in another order. It was never promised.
 
 ### Removed
 
@@ -19,6 +20,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not in the trie: a node can be part of two published versions, or come back.
   Compare the version that you publish with the one before it:
   `new.shares_prefix(&old, prefix)`. radex has watches on top of this.
+
+### Fixed
+
+- Dropping or clearing a trie, and counting what a bulk removal takes, no longer
+  recurse once for each level: a trie of any depth goes in a constant part of the
+  stack, without an allocation. If a destructor or a deallocation unwinds, every
+  other value is still dropped once and every block is freed.
+- A destructor that unwinds in `delete_prefix`, `remove_descendants` and their
+  `drain_` forms leaves the index of a wide node right.
 
 ## [0.5.0]
 
