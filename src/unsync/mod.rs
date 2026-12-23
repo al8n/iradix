@@ -1228,10 +1228,7 @@ where
 
   /// Test-only: the child subtree pointer for the root edge starting with
   /// `first`, for structural-sharing (`ptr_eq`) assertions.
-  pub(crate) fn edge_child(
-    &self,
-    first: &C,
-  ) -> Option<crate::node::NodeRc<crate::node::Node<RcKind, C, V, A>, A>> {
+  pub(crate) fn edge_child(&self, first: &C) -> Option<crate::node::Link<RcKind, C, V, A>> {
     self.inner.edge_child(first)
   }
 }
