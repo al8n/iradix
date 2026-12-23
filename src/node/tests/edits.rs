@@ -1,7 +1,7 @@
 //! What an edit copies, and that it takes no more stack in a deep trie.
 
 use super::teardown::{deep, on_a_small_stack};
-use crate::node::{ArcKind, Link, RcKind, Root, ptr::Counter};
+use crate::node::{ArcKind, Link, RcKind, Root, count::Counter};
 use core::cell::Cell;
 use std::{alloc::Global, collections::BTreeMap, vec, vec::Vec};
 

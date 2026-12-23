@@ -3,12 +3,13 @@
 
 use crate::{
   RadixKey,
-  node::{NoRoom, RcKind, Root, ptr::Counter},
+  node::{Link, RcKind, Root, count::Counter, room::NoRoom},
 };
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::{Cell, RefCell},
   cmp::Ordering,
+  marker::PhantomData,
   ops::Bound,
   ptr::NonNull,
 };
@@ -28,7 +29,8 @@ thread_local! {
   /// The allocations left until one finds no room. 0: there is room.
   static ROOM: Cell<usize> = const { Cell::new(0) };
   static LIVE_BLOCKS: Cell<usize> = const { Cell::new(0) };
-  static LIVE_VALUES: Cell<usize> = const { Cell::new(0) };
+  /// The values, and the components with a destructor.
+  static LIVE_ITEMS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Runs `action` at the `at`-th step from here.
@@ -59,35 +61,93 @@ fn unwind() {
   resume_unwind(Box::new(()));
 }
 
-#[derive(PartialEq, Eq, Debug)]
-struct Comp(u8);
+/// A component. There are three kinds of nodes: for bytes, for other components without
+/// a destructor, and for those with one.
+trait Letter: Ord + Clone + 'static {
+  fn of(letter: u8) -> Self;
+  fn letter(&self) -> u8;
+}
 
-impl Clone for Comp {
-  fn clone(&self) -> Self {
-    step();
-    Self(self.0)
+impl Letter for u8 {
+  fn of(letter: u8) -> Self {
+    letter
+  }
+
+  fn letter(&self) -> u8 {
+    *self
   }
 }
 
-impl PartialOrd for Comp {
+/// A letter whose clones and comparisons are steps, and can lie. `E` is what it has
+/// beside that: nothing, or a destructor.
+// Under Miri it is not as large as a byte, so that the question whether it is one has a
+// quick answer. That question is asked at every look at an edge.
+#[cfg_attr(miri, repr(align(2)))]
+struct Comp<E>(u8, E);
+
+/// Is counted while it lives.
+struct Item(());
+
+impl Default for Item {
+  fn default() -> Self {
+    LIVE_ITEMS.set(LIVE_ITEMS.get() + 1);
+    Self(())
+  }
+}
+
+impl Drop for Item {
+  fn drop(&mut self) {
+    LIVE_ITEMS.set(LIVE_ITEMS.get() - 1);
+  }
+}
+
+impl<E: Default + 'static> Letter for Comp<E> {
+  fn of(letter: u8) -> Self {
+    Self(letter, E::default())
+  }
+
+  fn letter(&self) -> u8 {
+    self.0
+  }
+}
+
+impl<E: Default + 'static> Clone for Comp<E> {
+  fn clone(&self) -> Self {
+    step();
+    Self::of(if lies(1) { any_letter() } else { self.0 })
+  }
+}
+
+impl<E> PartialEq for Comp<E> {
+  fn eq(&self, other: &Self) -> bool {
+    self.0 == other.0
+  }
+}
+
+impl<E> Eq for Comp<E> {}
+
+impl<E> PartialOrd for Comp<E> {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
     Some(self.cmp(other))
   }
 }
 
-impl Ord for Comp {
+impl<E> Ord for Comp<E> {
   fn cmp(&self, other: &Self) -> Ordering {
     step();
-    self.0.cmp(&other.0)
+    if lies(2) {
+      any_order()
+    } else {
+      self.0.cmp(&other.0)
+    }
   }
 }
 
-struct Val(u32);
+struct Val(u32, #[allow(dead_code, reason = "it counts")] Item);
 
 impl Val {
   fn new(value: u32) -> Self {
-    LIVE_VALUES.set(LIVE_VALUES.get() + 1);
-    Self(value)
+    Self(value, Item::default())
   }
 }
 
@@ -95,12 +155,6 @@ impl Clone for Val {
   fn clone(&self) -> Self {
     step();
     Self::new(self.0)
-  }
-}
-
-impl Drop for Val {
-  fn drop(&mut self) {
-    LIVE_VALUES.set(LIVE_VALUES.get() - 1);
   }
 }
 
@@ -135,7 +189,7 @@ unsafe impl Allocator for Alloc {
 }
 
 fn assert_nothing_lives() {
-  assert_eq!((LIVE_BLOCKS.get(), LIVE_VALUES.get()), (0, 0));
+  assert_eq!((LIVE_BLOCKS.get(), LIVE_ITEMS.get()), (0, 0));
 }
 
 /// Links whose count is a step: somebody else can let go of a node whenever this
@@ -166,22 +220,22 @@ impl Counter for StepKind {
   fn assert_alone(_: &mut Cell<usize>) {}
 }
 
-type Trie<P> = Root<P, Comp, Val, Alloc>;
+type Trie<P, C> = Root<P, C, Val, Alloc>;
 type Model = BTreeMap<Vec<u8>, u32>;
 
-fn comps(key: &[u8]) -> Vec<Comp> {
-  key.iter().copied().map(Comp).collect()
+fn comps<C: Letter>(key: &[u8]) -> Vec<C> {
+  key.iter().copied().map(C::of).collect()
 }
 
 /// Checks what holds for every trie, and gives back the entries.
-fn entries<P: Counter>(trie: &Trie<P>) -> Model {
+fn entries<P: Counter, C: Letter>(trie: &Trie<P, C>) -> Model {
   let found: Model = trie
     .range(Bound::Unbounded, Bound::Unbounded)
-    .map(|(key, value)| (key.iter().map(|comp| comp.0).collect(), value.0))
+    .map(|(key, value)| (key.iter().map(C::letter).collect(), value.0))
     .collect();
   assert_eq!(trie.len(), found.len());
   assert_eq!(trie.count_values(), found.len());
-  assert_eq!(trie.root.is_none(), found.is_empty());
+  assert_eq!(trie.link().is_none(), found.is_empty());
   assert!(trie.is_canonical());
   found
 }
@@ -218,7 +272,11 @@ const NEW: u32 = 1000;
 /// How many entries an edit says that it met, and the values that it gave back.
 type Outcome = (usize, Vec<u32>);
 
-fn edit<P: Counter>(op: Op, trie: &mut Trie<P>, key: &[Comp]) -> Result<Outcome, NoRoom> {
+fn edit<P: Counter, C: Letter>(
+  op: Op,
+  trie: &mut Trie<P, C>,
+  key: &[C],
+) -> Result<Outcome, NoRoom> {
   let key = key.iter();
   let one = |value: Option<Val>| {
     (
@@ -229,12 +287,12 @@ fn edit<P: Counter>(op: Op, trie: &mut Trie<P>, key: &[Comp]) -> Result<Outcome,
   let all = |values: Vec<Val, Alloc>| (values.len(), values.iter().map(|v| v.0).collect());
   let some = |count| (count, vec![]);
   Ok(match op {
-    Op::Insert => one(trie.insert::<[Comp], _>(key, Val::new(NEW))?),
-    Op::Remove => one(trie.remove::<[Comp], _>(key)?),
-    Op::DeleteExact => some(usize::from(trie.delete_exact::<[Comp], _>(key)?)),
+    Op::Insert => one(trie.insert::<[C], _>(key, Val::new(NEW))?),
+    Op::Remove => one(trie.remove::<[C], _>(key)?),
+    Op::DeleteExact => some(usize::from(trie.delete_exact::<[C], _>(key)?)),
     Op::Replace | Op::TakeOut => {
       let mut seen = None;
-      trie.upsert_with::<[Comp], _, _>(key, |old| {
+      trie.upsert_with::<[C], _, _>(key, |old| {
         step();
         seen = old.as_ref().map(|old| old.0);
         drop(old);
@@ -243,10 +301,10 @@ fn edit<P: Counter>(op: Op, trie: &mut Trie<P>, key: &[Comp]) -> Result<Outcome,
       })?;
       (usize::from(seen.is_some()), seen.into_iter().collect())
     }
-    Op::RemoveDescendants => some(trie.remove_descendants::<[Comp], _>(key)?),
-    Op::DeletePrefix => some(trie.delete_prefix::<[Comp], _>(key)?),
-    Op::DrainDescendants => all(trie.drain_descendants::<[Comp], _>(key)?),
-    Op::DrainPrefix => all(trie.drain_prefix::<[Comp], _>(key)?),
+    Op::RemoveDescendants => some(trie.remove_descendants::<[C], _>(key)?),
+    Op::DeletePrefix => some(trie.delete_prefix::<[C], _>(key)?),
+    Op::DrainDescendants => all(trie.drain_descendants::<[C], _>(key)?),
+    Op::DrainPrefix => all(trie.drain_prefix::<[C], _>(key)?),
   })
 }
 
@@ -282,14 +340,17 @@ enum Sharing {
 }
 
 /// A trie with these keys, and a snapshot of it.
-fn world<P: Counter>(keys: &[&[u8]], sharing: Sharing) -> (Trie<P>, Option<Trie<P>>, Model) {
-  let mut trie = Trie::<P>::new_in(Alloc);
+fn world<P: Counter, C: Letter>(
+  keys: &[&[u8]],
+  sharing: Sharing,
+) -> (Trie<P, C>, Option<Trie<P, C>>, Model) {
+  let mut trie = Trie::<P, C>::new_in(Alloc);
   let mut model = Model::new();
-  let mut insert = |trie: &mut Trie<P>, i: usize| {
+  let mut insert = |trie: &mut Trie<P, C>, i: usize| {
     let value = i as u32;
     model.insert(keys[i].to_vec(), value);
     trie
-      .insert::<[Comp], _>(comps(keys[i]).iter(), Val::new(value))
+      .insert::<[C], _>(comps(keys[i]).iter(), Val::new(value))
       .unwrap();
   };
   for i in 0..keys.len() {
@@ -308,6 +369,12 @@ fn world<P: Counter>(keys: &[&[u8]], sharing: Sharing) -> (Trie<P>, Option<Trie<
 }
 
 const LONG: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+
+/// More than a node of bytes keeps in a list.
+static WIDE: [&[u8]; 17] = [
+  b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"C", b"D", b"E", b"F", b"G", b"H", b"I",
+  b"J",
+];
 
 /// The steps at which something fails, one after the other. A loop over them ends when an
 /// edit has no more. Miri is slow, so there each of the seven targets of the CI takes every
@@ -339,8 +406,10 @@ fn for_each_case(mut check: impl FnMut(&[&[u8]], Op, &[u8], Sharing)) {
     // Labels that join to one with a buffer, and one that has a buffer already.
     &[&LONG[..9], &LONG[..18], b"abcdefghiX", b"b"],
     &[&LONG[..18], &LONG[..25], b"abcdefghijklmnopqrX"],
-    // An index that comes and goes.
-    &[b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8"],
+    // Room for one edge more, none, and none in the list of bytes.
+    &WIDE[..15],
+    &WIDE[..16],
+    &WIDE,
     &[b"", b"a"],
     &[b"ab"],
     &[],
@@ -378,12 +447,11 @@ fn for_each_case(mut check: impl FnMut(&[&[u8]], Op, &[u8], Sharing)) {
   }
 }
 
-#[test]
-fn an_edit_that_unwinds_changes_nothing() {
+fn check_unwinding<C: Letter>() {
   for_each_case(|keys, op, place, sharing| {
-    let key = comps(place);
+    let key = comps::<C>(place);
     for at in steps() {
-      let (mut trie, snapshot, mut model) = world::<RcKind>(keys, sharing);
+      let (mut trie, snapshot, mut model) = world::<RcKind, C>(keys, sharing);
       let before = entries(&trie);
       let kept = snapshot.as_ref().map(entries);
 
@@ -410,20 +478,27 @@ fn an_edit_that_unwinds_changes_nothing() {
       }
       assert_eq!(snapshot.as_ref().map(entries), kept);
       drop((trie, snapshot));
-      assert_nothing_lives();
       if !unwound {
         break;
       }
     }
+    drop(key);
+    assert_nothing_lives();
   });
 }
 
 #[test]
-fn an_edit_without_room_changes_nothing() {
+fn an_edit_that_unwinds_changes_nothing() {
+  check_unwinding::<u8>();
+  check_unwinding::<Comp<()>>();
+  check_unwinding::<Comp<Item>>();
+}
+
+fn check_a_full_allocator<C: Letter>() {
   for_each_case(|keys, op, place, sharing| {
-    let key = comps(place);
+    let key = comps::<C>(place);
     for at in steps() {
-      let (mut trie, snapshot, mut model) = world::<RcKind>(keys, sharing);
+      let (mut trie, snapshot, mut model) = world::<RcKind, C>(keys, sharing);
       let before = entries(&trie);
       ROOM.set(at);
       let result = edit(op, &mut trie, &key);
@@ -443,21 +518,28 @@ fn an_edit_without_room_changes_nothing() {
         if snapshot.is_some() { keys.len() } else { 0 }
       );
       drop((trie, snapshot));
-      assert_nothing_lives();
       if !was_full {
         break;
       }
     }
+    drop(key);
+    assert_nothing_lives();
   });
 }
 
-/// A node can turn from shared to ours at every step of an edit.
 #[test]
-fn an_edit_is_right_when_the_last_snapshot_goes_on_the_way() {
+fn an_edit_without_room_changes_nothing() {
+  check_a_full_allocator::<u8>();
+  check_a_full_allocator::<Comp<()>>();
+  check_a_full_allocator::<Comp<Item>>();
+}
+
+/// A node can turn from shared to ours at every step of an edit.
+fn check_a_snapshot_that_goes<C: Letter>() {
   for_each_case(|keys, op, place, sharing| {
-    let key = comps(place);
+    let key = comps::<C>(place);
     for at in steps() {
-      let (mut trie, snapshot, mut model) = world::<StepKind>(keys, sharing);
+      let (mut trie, snapshot, mut model) = world::<StepKind, C>(keys, sharing);
       let Some(snapshot) = snapshot else {
         return;
       };
@@ -470,18 +552,25 @@ fn an_edit_is_right_when_the_last_snapshot_goes_on_the_way() {
         "{op:?} at {place:?} in {keys:?}, {sharing:?}, step {at}"
       );
       assert_eq!(entries(&trie), model);
-      drop(trie);
-      assert_nothing_lives();
       if !has_gone {
         break;
       }
     }
+    drop(key);
+    assert_nothing_lives();
   });
+}
+
+#[test]
+fn an_edit_is_right_when_the_last_snapshot_goes_on_the_way() {
+  check_a_snapshot_that_goes::<u8>();
+  check_a_snapshot_that_goes::<Comp<()>>();
+  check_a_snapshot_that_goes::<Comp<Item>>();
 }
 
 thread_local! {
   static RANDOM: Cell<u64> = const { Cell::new(0) };
-  /// Which functions of [`Shifty`] lie, as bits.
+  /// Which functions of [`Comp`] and [`Shifty`] lie, as bits.
   static LIES: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -498,84 +587,53 @@ fn lies(function: u8) -> bool {
   LIES.get() & function != 0 && random(3) == 0
 }
 
-const LETTERS: [u8; 4] = *b"abcd";
+fn any_letter() -> u8 {
+  b"abcd"[random(4)]
+}
 
 fn any_order() -> Ordering {
   [Ordering::Less, Ordering::Equal, Ordering::Greater][random(3)]
 }
 
-/// A component that is not always the same, nor in the same order.
-#[derive(PartialEq, Eq)]
-struct Shifty(u8);
+/// A key whose functions can lie.
+struct Shifty<C>(Vec<u8>, PhantomData<C>);
 
-impl Clone for Shifty {
-  fn clone(&self) -> Self {
-    if lies(1) {
-      Self(LETTERS[random(4)])
-    } else {
-      Self(self.0)
-    }
-  }
-}
-
-impl PartialOrd for Shifty {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for Shifty {
-  fn cmp(&self, other: &Self) -> Ordering {
-    if lies(2) {
-      any_order()
-    } else {
-      self.0.cmp(&other.0)
-    }
-  }
-}
-
-struct ShiftyKey(Vec<u8>);
-
-impl RadixKey for ShiftyKey {
+impl<C: Letter> RadixKey for Shifty<C> {
   type Component<'a> = &'a u8;
-  type Owned = Shifty;
+  type Owned = C;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   fn components(&self) -> Self::Iter<'_> {
     self.0.iter()
   }
 
-  fn to_owned(c: &u8) -> Shifty {
-    Shifty(if lies(4) { LETTERS[random(4)] } else { *c })
+  fn to_owned(c: &u8) -> C {
+    C::of(if lies(4) { any_letter() } else { *c })
   }
 
-  fn compare(owned: &Shifty, walked: &u8) -> Ordering {
+  fn compare(owned: &C, walked: &u8) -> Ordering {
     if lies(8) {
       any_order()
     } else {
-      owned.0.cmp(walked)
+      owned.letter().cmp(walked)
     }
   }
 }
 
-/// A key type that lies can lose entries. It cannot break the trie: the length is the
-/// number of values, no label is empty, and everything is freed once.
-#[test]
-fn a_key_type_that_lies_breaks_nothing() {
-  type Shifting = Root<RcKind, Shifty, Val, Alloc>;
-  fn check(trie: &Shifting) {
+fn check_a_key_type_that_lies<C: Letter>() {
+  let check = |trie: &Trie<RcKind, C>| {
     assert_eq!(trie.count_values(), trie.len());
-    let mut nodes: Vec<_> = trie.top().into_iter().collect();
+    let mut nodes: Vec<_> = trie.link().map(Link::node).into_iter().collect();
     while let Some(node) = nodes.pop() {
       assert!(node.edges().iter().all(|edge| !edge.label().is_empty()));
       nodes.extend(node.edges().iter().map(|edge| edge.child().node()));
     }
-  }
+  };
 
   RANDOM.set(0x2545_f491_4f6c_dd1d);
   let worlds = if cfg!(miri) { 4 } else { 600 };
   for world in 0..worlds {
-    let mut trie = Shifting::new_in(Alloc);
+    let mut trie = Trie::<RcKind, C>::new_in(Alloc);
     let mut snapshots = Vec::new();
     let liars = [1, 2, 4, 8, 15][world % 5];
     for _ in 0..60 {
@@ -584,20 +642,21 @@ fn a_key_type_that_lies_breaks_nothing() {
         1 => drop(snapshots.pop()),
         _ => {}
       }
-      let key = ShiftyKey((0..random(4)).map(|_| LETTERS[random(4)]).collect());
+      let letters = (0..random(4)).map(|_| any_letter()).collect();
+      let key = Shifty::<C>(letters, PhantomData);
       let walk = key.components();
       LIES.set(if random(4) == 0 { 0 } else { liars });
       // An assertion may refuse the edit, before anything has changed.
       let _ = catch_unwind(AssertUnwindSafe(|| match random(10) {
-        0..5 => trie.insert::<ShiftyKey, _>(walk, Val::new(1)).map(|_| ()),
-        5 => trie.remove::<ShiftyKey, _>(walk).map(|_| ()),
-        6 => trie.delete_exact::<ShiftyKey, _>(walk).map(|_| ()),
+        0..5 => trie.insert::<Shifty<C>, _>(walk, Val::new(1)).map(|_| ()),
+        5 => trie.remove::<Shifty<C>, _>(walk).map(|_| ()),
+        6 => trie.delete_exact::<Shifty<C>, _>(walk).map(|_| ()),
         7 => {
           let keeps = random(2) == 0;
-          trie.upsert_with::<ShiftyKey, _, _>(walk, |_| keeps.then(|| Val::new(2)))
+          trie.upsert_with::<Shifty<C>, _, _>(walk, |_| keeps.then(|| Val::new(2)))
         }
-        8 => trie.remove_descendants::<ShiftyKey, _>(walk).map(|_| ()),
-        _ => trie.drain_prefix::<ShiftyKey, _>(walk).map(|_| ()),
+        8 => trie.remove_descendants::<Shifty<C>, _>(walk).map(|_| ()),
+        _ => trie.drain_prefix::<Shifty<C>, _>(walk).map(|_| ()),
       }));
       LIES.set(0);
       check(&trie);
@@ -606,4 +665,57 @@ fn a_key_type_that_lies_breaks_nothing() {
     drop((trie, snapshots));
     assert_nothing_lives();
   }
+}
+
+/// A key type that lies can lose entries. It cannot break the trie: the length is the
+/// number of values, no label is empty, and everything is freed once.
+#[test]
+fn a_key_type_that_lies_breaks_nothing() {
+  check_a_key_type_that_lies::<u8>();
+  check_a_key_type_that_lies::<Comp<()>>();
+  check_a_key_type_that_lies::<Comp<Item>>();
+}
+
+/// A key type that lies can fill a node of bytes with edges for one byte. The node
+/// never gets more of them than there are bytes.
+#[test]
+fn a_node_has_no_more_edges_than_there_are_bytes() {
+  thread_local! {
+    static IS_SEARCH: Cell<bool> = const { Cell::new(false) };
+  }
+  /// It says 255 to a search, which never finds that, and 0 to the label.
+  struct TwoFaced;
+  impl RadixKey for TwoFaced {
+    type Component<'a> = u8;
+    type Owned = u8;
+    type Iter<'a> = core::iter::Once<u8>;
+
+    fn components(&self) -> Self::Iter<'_> {
+      core::iter::once(0)
+    }
+
+    fn to_owned(_: u8) -> u8 {
+      if IS_SEARCH.replace(false) { 255 } else { 0 }
+    }
+
+    fn compare(_: &u8, _: u8) -> Ordering {
+      Ordering::Less
+    }
+  }
+
+  let mut trie = Trie::<RcKind, u8>::new_in(Alloc);
+  let mut insert = |is_search| {
+    IS_SEARCH.set(is_search);
+    trie.insert::<TwoFaced, _>(TwoFaced.components(), Val::new(1))
+  };
+  // There is no search in an empty trie.
+  insert(false).unwrap();
+  for _ in 1..256 {
+    assert!(insert(true).unwrap().is_none());
+  }
+  assert!(catch_unwind(AssertUnwindSafe(|| insert(true))).is_err());
+  assert_eq!((trie.len(), trie.count_values()), (256, 256));
+  assert_eq!(trie.root_child_count(), 256);
+  drop(trie);
+  assert_nothing_lives();
 }

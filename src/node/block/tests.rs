@@ -1,0 +1,373 @@
+use super::*;
+use crate::node::{
+  RcKind,
+  tests::{BigAlloc, StatefulAlloc, Tracked},
+};
+use core::{cell::Cell, fmt::Debug};
+#[cfg(target_pointer_width = "64")]
+use std::{alloc::Global, ffi::OsString, string::String, sync::Arc};
+use std::{
+  format,
+  panic::{AssertUnwindSafe, catch_unwind},
+  vec,
+  vec::Vec,
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+  type Of<C> = Edge<ArcKind, C, u64, Global>;
+  assert!(size_of::<Of<u8>>() == 32);
+  assert!(size_of::<Of<char>>() == 32);
+  assert!(size_of::<Of<u64>>() == 32);
+  assert!(size_of::<Of<Arc<str>>>() == 32);
+  assert!(size_of::<Of<String>>() == 40);
+  // It is larger on Windows.
+  assert!(size_of::<Of<OsString>>() == size_of::<OsString>() + 16);
+  // A link is a pointer, whatever the allocator is.
+  assert!(size_of::<Link<ArcKind, u8, u64, BigAlloc>>() == 8);
+  assert!(size_of::<Option<Link<RcKind, u8, u64, BigAlloc>>>() == 8);
+};
+
+// Loom's counts are larger.
+#[cfg(all(target_pointer_width = "64", not(loom)))]
+#[test]
+fn a_block_has_no_room_to_spare() {
+  // SAFETY: These are few edges.
+  let size = |room| unsafe { Shape::<ArcKind, u8, u64, Global>::layout(room) }.size();
+  assert_eq!([0, 2, 10, 39, 256].map(size), [24, 104, 360, 1528, 8472]);
+  // SAFETY: These are few edges.
+  let size = |room| unsafe { Shape::<ArcKind, u32, (), Global>::layout(room) }.size();
+  assert_eq!([0, 1, 2, 3].map(size), [16, 56, 88, 128]);
+  // SAFETY: These are few edges.
+  let size = |room| unsafe { Shape::<ArcKind, String, u8, Global>::layout(room) }.size();
+  assert_eq!([0, 1, 2].map(size), [24, 64, 104]);
+  // Behind the edges.
+  // SAFETY: These are few edges.
+  let size = |room| unsafe { Shape::<ArcKind, u8, [u64; 4], Global>::layout(room) }.size();
+  assert_eq!([0, 2, 39].map(size), [48, 128, 1552]);
+}
+
+type Local<C, V> = Link<RcKind, C, V, BigAlloc>;
+
+fn check_owners<P: Counter>() {
+  let alloc = BigAlloc::default();
+  let mut a = Link::<P, u8, _, _>::leaf(11u64, &alloc).unwrap();
+  assert_eq!(a.strong_count(), 1);
+  assert!(a.is_ours());
+  let before = alloc.clones();
+  assert_eq!(a.replace_value(Some(13)), Some(11));
+  assert_eq!(alloc.clones(), before);
+
+  let b = a.clone();
+  assert_eq!(a.strong_count(), 2);
+  assert!(a.ptr_eq(&b));
+  assert!(!a.is_ours());
+  // A shared node is never changed.
+  assert!(catch_unwind(AssertUnwindSafe(|| a.replace_value(None))).is_err());
+  assert!(catch_unwind(AssertUnwindSafe(|| drop(a.clear_edges()))).is_err());
+  assert_eq!(a.node().value(), Some(&13));
+
+  let c = a.copy(Some(14), Change::None, &alloc).unwrap();
+  assert_eq!((b.node().value(), c.node().value()), (Some(&13), Some(&14)));
+  assert!(!a.ptr_eq(&c));
+  assert_eq!((a.strong_count(), c.strong_count()), (2, 1));
+  assert_eq!(alloc.live(), 2);
+  drop((a, b, c));
+  alloc.assert_empty();
+
+  let drops = Cell::new(0);
+  let value = Tracked::new(0, &drops, Some(0));
+  let owner = Link::<P, u8, _, _>::leaf(value, &alloc).unwrap();
+  drop(owner.clone());
+  assert_eq!(drops.get(), 0);
+  assert!(catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err());
+  assert_eq!(drops.get(), 1);
+  alloc.assert_empty();
+}
+
+#[test]
+fn the_last_owner_frees_a_node() {
+  check_owners::<ArcKind>();
+  check_owners::<RcKind>();
+}
+
+#[test]
+fn a_large_allocator_and_an_unwinding_value_leak_nothing() {
+  type LargeAlloc = StatefulAlloc<512>;
+  const { assert!(size_of::<LargeAlloc>() >= 4096) };
+  let alloc = LargeAlloc::default();
+  let drops = Cell::new(0);
+  let components = (0..20).map(|id| Tracked::new(id, &drops, Some(0)));
+  let label = Label::collect(components, alloc.clone()).unwrap();
+  let owner = Link::<RcKind, u8, _, _>::leaf(label, &alloc).unwrap();
+  assert_eq!(alloc.live(), 2);
+  assert!(catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err());
+  assert_eq!(drops.get(), 20);
+  alloc.assert_empty();
+}
+
+/// The numbers of edges at which something changes.
+const BORDERS: [usize; 13] = [0, 1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 128, 256];
+
+/// Nodes whose edges begin with these components. The label of edge `i` has
+/// `i % 20 + 1` of them, and the value behind it is `i`.
+struct Edges<'a, C> {
+  components: &'a [C],
+  alloc: BigAlloc,
+}
+
+impl<C: Ord + Clone + Debug> Edges<'_, C> {
+  fn label(&self, i: usize) -> Vec<C> {
+    vec![self.components[i].clone(); i % 20 + 1]
+  }
+
+  fn edge(&self, i: usize) -> Loose<'_, RcKind, C, usize, BigAlloc> {
+    let label = Label::copy_of(&self.label(i), self.alloc.clone()).unwrap();
+    Loose::leaf(label, i, &self.alloc).unwrap()
+  }
+
+  /// `there` has the numbers of the edges, in the order of their components.
+  fn check(&self, node: &Local<C, usize>, there: &[usize]) {
+    let node = node.node();
+    assert!(node.index_is_right());
+    assert_eq!(node.len(), there.len());
+    for ((i, edge), at) in there.iter().zip(node.edges()).zip(0..) {
+      assert_eq!(edge.label(), self.label(*i));
+      assert_eq!(edge.child().node().value(), Some(i));
+      assert_eq!(node.child(at).value(), Some(i));
+    }
+    for component in self.components {
+      let expected = there.binary_search_by(|i| self.components[*i].cmp(component));
+      assert_eq!(node.search_owned(component), expected);
+      assert_eq!(node.search::<[C]>(component), expected);
+    }
+  }
+
+  /// Every change in a copy, at every place.
+  fn check_copies(&self, node: &Local<C, usize>, there: &[usize], new: usize) {
+    let copy = |change| node.copy(Some(7), change, &self.alloc).unwrap();
+    self.check(&copy(Change::None), there);
+    for at in 0..there.len() {
+      let mut changed = there.to_vec();
+      changed.remove(at);
+      self.check(&copy(Change::Cut(at)), &changed);
+      // The same edge again, but a new one.
+      let edge = copy(Change::Put(at, self.edge(there[at])));
+      self.check(&edge, there);
+      assert!(
+        !edge.node().edges()[at]
+          .child()
+          .ptr_eq(node.node().edges()[at].child())
+      );
+    }
+    let component = &self.components[new];
+    if let Err(at) = there.binary_search_by(|i| self.components[*i].cmp(component)) {
+      let mut changed = there.to_vec();
+      changed.insert(at, new);
+      self.check(&copy(Change::Add(at, self.edge(new))), &changed);
+    }
+    self.check(node, there);
+  }
+}
+
+/// Puts edges with all of these components into a node, one after the other, and
+/// takes them out again in another order.
+fn check_edges<C: Ord + Clone + Debug>(components: &[C]) {
+  let edges = Edges {
+    components,
+    alloc: BigAlloc::default(),
+  };
+  let count = components.len();
+  let mut node = Link::with_room(0, &edges.alloc).unwrap();
+  node.replace_value(Some(1000));
+  let mut there = Vec::new();
+  for (i, component) in components.iter().enumerate() {
+    if BORDERS.contains(&i) {
+      edges.check_copies(&node, &there, i);
+    }
+    let at = node.node().search_owned(component).unwrap_err();
+    there.insert(at, i);
+    node.insert_edge(at, edges.edge(i)).unwrap();
+    edges.check(&node, &there);
+  }
+  edges.check_copies(&node, &there, 0);
+  // 7 has no divisor in common with the counts below.
+  for i in (0..count).map(|i| (7 * i + 3) % count) {
+    let at = there.iter().position(|there| *there == i).unwrap();
+    there.remove(at);
+    let edge = node.take_edge(at, &edges.alloc);
+    assert_eq!(edge.label(), edges.label(i));
+    drop(edge);
+    edges.check(&node, &there);
+  }
+  assert_eq!(node.replace_value(None), Some(1000));
+  drop(node);
+  edges.alloc.assert_empty();
+}
+
+#[test]
+fn a_node_of_bytes_can_have_every_byte() {
+  let count = if cfg!(miri) { 20 } else { 256 };
+  let bytes: Vec<u8> = (0..=255u8)
+    .map(|i| i.wrapping_mul(167).wrapping_add(13))
+    .collect();
+  check_edges(&bytes[..count]);
+}
+
+#[test]
+fn a_node_can_have_any_components() {
+  #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+  #[repr(align(128))]
+  struct Aligned(u8);
+
+  let count = if cfg!(miri) { 6 } else { 40 };
+  let numbers = || (0..count).map(|i| (i * 27 + 5) % 41);
+  check_edges(&numbers().collect::<Vec<u32>>());
+  check_edges(
+    &numbers()
+      .map(|i| [1u64, 2, u64::from(i)])
+      .collect::<Vec<_>>(),
+  );
+  check_edges(&numbers().map(|i| format!("{i:02}")).collect::<Vec<_>>());
+  check_edges(&numbers().map(|i| Aligned(i as u8)).collect::<Vec<_>>());
+  check_edges(&[()]);
+}
+
+#[test]
+fn an_edge_is_split_and_joined_again() {
+  let alloc = BigAlloc::default();
+  let key: Vec<u8> = (10..50).collect();
+  for len in [2, 3, 16, 17, 40] {
+    for n in 1..len {
+      // The other key goes on with a smaller component, or a larger one, or ends.
+      for other in [Some(0), Some(200), None] {
+        let whole = Label::copy_of(&key[..len], alloc.clone()).unwrap();
+        let mut node = Local::with_room(1, &alloc).unwrap();
+        node
+          .insert_edge(0, Loose::leaf(whole, "old", &alloc).unwrap())
+          .unwrap();
+        let old = node.node().edges()[0].child().clone();
+
+        let rest = |other| Label::copy_of(&[other, 1], alloc.clone()).unwrap();
+        // The same in a copy, before the node changes.
+        let edge = &node.node().edges()[0];
+        let middle = Loose::middle(edge, n, other.map(rest), "new", &alloc).unwrap();
+        let copy = node.copy(None, Change::Put(0, middle), &alloc).unwrap();
+        node
+          .split_edge(0, n, other.map(rest), "new", &alloc)
+          .unwrap();
+
+        for node in [&copy, &node] {
+          let edge = &node.node().edges()[0];
+          assert_eq!(edge.label(), &key[..n]);
+          let middle = edge.child().node();
+          assert!(middle.index_is_right());
+          assert_eq!(middle.value(), other.is_none().then_some(&"new"));
+          let mut edges = middle.edges().iter();
+          if other == Some(0) {
+            assert_eq!(edges.next().unwrap().label(), [0, 1]);
+          }
+          let below = edges.next().unwrap();
+          assert_eq!(below.label(), &key[n..len]);
+          assert!(below.child().ptr_eq(&old));
+          if other == Some(200) {
+            let new = edges.next().unwrap();
+            assert_eq!(new.label(), [200, 1]);
+            assert_eq!(new.child().node().value(), Some(&"new"));
+          }
+          assert!(edges.next().is_none());
+        }
+        drop(copy);
+
+        // Back to what it was.
+        node.reserve_label(0, len - n).unwrap();
+        let allocations = alloc.allocations();
+        let below = usize::from(other == Some(0));
+        let low = node.child_mut(0).take_edge(below, &alloc);
+        drop(node.join_edge(0, low));
+        assert_eq!(alloc.allocations(), allocations);
+        assert_eq!(node.node().edges()[0].label(), &key[..len]);
+        assert!(node.node().edges()[0].child().ptr_eq(&old));
+        drop((node, old));
+        alloc.assert_empty();
+      }
+    }
+  }
+}
+
+/// Every function checks what it is given, and has changed nothing if it refuses it.
+#[test]
+fn wrong_arguments_are_refused() {
+  let alloc = BigAlloc::default();
+  let label = |components: &[u8]| Label::copy_of(components, alloc.clone()).unwrap();
+  let leaf = |components: &[u8]| Loose::leaf(label(components), 9u32, &alloc).unwrap();
+  let mut node = Local::with_room(2, &alloc).unwrap();
+  node.insert_edge(0, leaf(b"b")).unwrap();
+  node.insert_edge(1, leaf(b"def")).unwrap();
+
+  let mut refuses = |edit: &dyn Fn(&mut Local<u8, u32>)| {
+    assert!(catch_unwind(AssertUnwindSafe(|| edit(&mut node))).is_err());
+    let labels = node.node().edges().iter().map(Edge::label);
+    assert!(labels.eq([b"b".as_slice(), b"def"]));
+    assert!(node.node().index_is_right());
+  };
+  refuses(&|node| node.insert_edge(3, leaf(b"x")).unwrap());
+  refuses(&|node| node.insert_edge(0, leaf(b"")).unwrap());
+  refuses(&|node| drop(node.take_edge(2, &alloc)));
+  refuses(&|node| {
+    let _ = node.child_mut(2);
+  });
+  refuses(&|node| node.reserve_label(2, 1).unwrap());
+  refuses(&|node| node.split_edge(2, 1, None, 1, &alloc).unwrap());
+  for n in [0, 3, 4] {
+    refuses(&|node| node.split_edge(1, n, None, 1, &alloc).unwrap());
+  }
+  // There is room for 16 components, and no more has been made.
+  refuses(&|node| drop(node.join_edge(1, leaf(&[b'g'; 14]))));
+  for change in [2, 3] {
+    refuses(&|node| drop(node.copy(None, Change::Cut(change), &alloc)));
+    refuses(&|node| drop(node.copy(None, Change::Put(change, leaf(b"x")), &alloc)));
+  }
+  refuses(&|node| drop(node.copy(None, Change::Add(3, leaf(b"x")), &alloc)));
+
+  let other = node.clone();
+  let mut refuses = |edit: &dyn Fn(&mut Local<u8, u32>)| {
+    assert!(catch_unwind(AssertUnwindSafe(|| edit(&mut node))).is_err());
+    assert_eq!((other.node().len(), other.strong_count()), (2, 2));
+  };
+  refuses(&|node| node.insert_edge(0, leaf(b"a")).unwrap());
+  refuses(&|node| drop(node.take_edge(0, &alloc)));
+  refuses(&|node| {
+    let _ = node.child_mut(0);
+  });
+  refuses(&|node| {
+    let _ = node.replace_value(Some(1));
+  });
+  refuses(&|node| node.reserve_label(0, 1).unwrap());
+  refuses(&|node| node.split_edge(1, 1, None, 1, &alloc).unwrap());
+  refuses(&|node| drop(node.join_edge(1, leaf(b"g"))));
+  drop((node, other));
+  alloc.assert_empty();
+}
+
+#[test]
+fn a_node_has_room_for_what_comes_next() {
+  let alloc = BigAlloc::default();
+  let edge = |c: u8| Loose::leaf(Label::copy_of(&[c], alloc.clone()).unwrap(), (), &alloc).unwrap();
+  let mut node = Local::with_room(0, &alloc).unwrap();
+  let mut blocks = Vec::new();
+  let last = if cfg!(miri) { 40 } else { 255 };
+  for c in 0..=last {
+    let before = alloc.allocations();
+    // The leaf has one, and the node now and then.
+    node.insert_edge(usize::from(c), edge(c)).unwrap();
+    if alloc.allocations() == before + 2 {
+      blocks.push(usize::from(c));
+    }
+  }
+  let expected = [0, 4, 8, 16, 32, 64, 128];
+  assert_eq!(blocks, &expected[..blocks.len()]);
+  assert!(blocks.len() >= 5);
+  drop(node);
+  alloc.assert_empty();
+}

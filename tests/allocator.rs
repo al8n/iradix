@@ -585,7 +585,7 @@ macro_rules! remove_entry {
 }
 
 #[test]
-fn wide_removal_releases_index_without_cloning_allocator() {
+fn a_removal_from_a_wide_node_does_not_clone_the_allocator() {
   for method in REMOVALS {
     for_both_tries!(|tree, alloc| {
       for i in 0..9 {
@@ -596,7 +596,7 @@ fn wide_removal_releases_index_without_cloning_allocator() {
       alloc.fail_clone.store(true, Relaxed);
       remove_entry!(tree, method, &[4], 4);
       assert_eq!(tree.len(), 8);
-      assert_eq!(alloc.live_allocs(), live - 2); // leaf and packed index
+      assert_eq!(alloc.live_allocs(), live - 1); // the leaf
       assert_eq!(alloc.alloc_calls(), calls);
       for i in 0..9 {
         assert_eq!(tree.get(&[i]), (i != 4).then_some(&i));
@@ -624,7 +624,7 @@ fn clearing_wide_descendants_keeps_prefix_without_cloning_allocator() {
       assert_eq!(tree.get(&[b'p', i]), None);
     }
     assert_eq!(tree.remove_descendants(b"p"), 0);
-    assert_eq!(alloc.live_allocs(), live - 10); // nine leaves and packed index
+    assert_eq!(alloc.live_allocs(), live - 9); // the leaves
     assert_eq!(alloc.alloc_calls(), calls);
   });
 }
@@ -682,7 +682,9 @@ fn exact_lookup_matches_each_component_once_on_a_single_path() {
       self.0.iter()
     }
 
+    // The search for an edge asks for the byte, and the rest of its label compares.
     fn to_owned(c: Self::Component<'_>) -> u8 {
+      c.1.set(c.1.get() + 1);
       c.0
     }
 
