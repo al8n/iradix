@@ -64,6 +64,15 @@ HOST_OPTIONS = (
     else []
 )
 
+# What a request costs in glibc depends on the chunks that lie around: a large one
+# first merges all small ones that wait outside of the thread cache. With room for
+# all of them in that cache, a small request or release costs the same whatever the
+# setup of a case has left behind.
+CALLGRIND_ENV = {
+    **os.environ,
+    "GLIBC_TUNABLES": "glibc.malloc.tcache_count=65535",
+}
+
 # Maximum allowed discrepancy between Callgrind's `summary:` and `totals:` lines
 # on any event before treating the dump as damaged or truncated.
 TOTALS_SLACK = 64
@@ -859,7 +868,9 @@ def run_callgrind_case(
             k_str,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout, env=CALLGRIND_ENV
+            )
         except subprocess.TimeoutExpired:
             die(f"valgrind timed out after {timeout:g}s on `{side}` `{case}` k={k}")
         if proc.returncode != 0:
