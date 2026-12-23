@@ -63,8 +63,9 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   transactions are `Send + Sync` when the component, value and allocator are all
   `Send + Sync`. Open a transaction with `txn()`, edit it and call `commit()`
   to obtain the next snapshot.
-- **Path-compressed, ordered.** Edges live in the parent's `Vec`, sorted by their
-  first component and located by binary search — no hashing.
+- **Path-compressed, ordered.** A node is one block of memory with its edges in it, in
+  the order of their first components. A byte is found at once, in a short list or in a
+  table, and another component by binary search. No hashing.
 - **Prefix queries.** Inclusive [`get_ancestor`] (longest covered prefix),
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`

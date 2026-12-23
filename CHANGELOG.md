@@ -18,6 +18,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An edit copies each node that a snapshot shares once, with the change already in the
   copy. A removal under a snapshot allocates between a third and an eighth of what it
   did, and an insertion moves the halves of a label that it splits.
+- A node is one block of memory with its edges in it. The edge for a byte is found at
+  once, in a list of 16 or in a table of 256, and nothing else of the node is read on the
+  way. An edge with a label of up to 16 bytes takes 32 bytes. A node keeps its room when
+  it loses edges.
 - Everything that can fail in an edit comes before the first change, the allocator's
   calls too.
 - `sync::Radix::new` and `new_in` are `const` in every build, and `new_in` and
