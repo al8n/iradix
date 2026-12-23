@@ -12,7 +12,9 @@
 //! - `radix_trie`     — classic Rust radix trie (`Trie<Vec<u8>, u64>`).
 //! - `patricia_tree`  — `PatriciaMap<u64>`.
 //! - `qp_trie`        — QP-trie (`Trie<Vec<u8>, u64>`).
-//! - `im`             — persistent `OrdMap<Vec<u8>, u64>` (for the snapshot group).
+//! - `im`             — persistent `OrdMap<Vec<u8>, u64>`.
+//! - `imbl`           — persistent `OrdMap<Vec<u8>, u64>` (B+ tree).
+//! - `rpds`           — persistent `RedBlackTreeMap<Vec<u8>, u64>`.
 //! - `BTreeMap`       — `std` baseline (`BTreeMap<Vec<u8>, u64>`).
 
 use std::collections::BTreeMap;
@@ -21,9 +23,11 @@ use criterion::{BenchmarkId, Criterion};
 use std::hint::black_box;
 
 use im::OrdMap;
+use imbl::OrdMap as ImblOrdMap;
 use patricia_tree::PatriciaMap;
 use qp_trie::Trie as QpTrie;
 use radix_trie::{Trie as RadixTrie, TrieCommon};
+use rpds::RedBlackTreeMap;
 
 use iradix::unsync::Radix;
 
@@ -181,6 +185,22 @@ fn build_im(keys: &[Vec<u8>]) -> OrdMap<Vec<u8>, u64> {
   map
 }
 
+fn build_imbl(keys: &[Vec<u8>]) -> ImblOrdMap<Vec<u8>, u64> {
+  let mut map = ImblOrdMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), i as u64);
+  }
+  map
+}
+
+fn build_rpds(keys: &[Vec<u8>]) -> RedBlackTreeMap<Vec<u8>, u64> {
+  let mut map = RedBlackTreeMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert_mut(k.clone(), i as u64);
+  }
+  map
+}
+
 fn build_btree(keys: &[Vec<u8>]) -> BTreeMap<Vec<u8>, u64> {
   let mut map = BTreeMap::new();
   for (i, k) in keys.iter().enumerate() {
@@ -215,6 +235,12 @@ fn bench_insert(c: &mut Criterion) {
       });
       group.bench_with_input(id("im"), &keys, |b, keys| {
         b.iter(|| black_box(build_im(black_box(keys))));
+      });
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| black_box(build_imbl(black_box(keys))));
+      });
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| black_box(build_rpds(black_box(keys))));
       });
       group.bench_with_input(id("btreemap"), &keys, |b, keys| {
         b.iter(|| black_box(build_btree(black_box(keys))));
@@ -282,6 +308,28 @@ fn bench_get_hit(c: &mut Criterion) {
           let mut sum = 0u64;
           for k in keys {
             sum = sum.wrapping_add(*black_box(im.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(*black_box(imbl.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(*black_box(rpds.get(k.as_slice())).unwrap());
           }
           black_box(sum)
         });
@@ -376,6 +424,32 @@ fn bench_get_miss(c: &mut Criterion) {
         });
       });
 
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &misses, |b, misses| {
+        b.iter(|| {
+          let mut hits = 0usize;
+          for k in misses {
+            if black_box(imbl.get(k.as_slice())).is_some() {
+              hits += 1;
+            }
+          }
+          black_box(hits)
+        });
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &misses, |b, misses| {
+        b.iter(|| {
+          let mut hits = 0usize;
+          for k in misses {
+            if black_box(rpds.get(k.as_slice())).is_some() {
+              hits += 1;
+            }
+          }
+          black_box(hits)
+        });
+      });
+
       let btree = build_btree(&keys);
       group.bench_with_input(id("btreemap"), &misses, |b, misses| {
         b.iter(|| {
@@ -424,6 +498,16 @@ fn bench_iter(c: &mut Criterion) {
       let im = build_im(&keys);
       group.bench_function(id("im"), |b| {
         b.iter(|| black_box(im.values().sum::<u64>()));
+      });
+
+      let imbl = build_imbl(&keys);
+      group.bench_function(id("imbl"), |b| {
+        b.iter(|| black_box(imbl.values().sum::<u64>()));
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_function(id("rpds"), |b| {
+        b.iter(|| black_box(rpds.values().sum::<u64>()));
       });
 
       let btree = build_btree(&keys);
@@ -517,6 +601,36 @@ fn bench_remove(c: &mut Criterion) {
         );
       });
 
+      // imbl OrdMap clone is also O(1) structural sharing.
+      let imbl = build_imbl(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter_batched(
+          || imbl.clone(),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
+      // rpds RedBlackTreeMap clone is also O(1) structural sharing.
+      let rpds = build_rpds(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter_batched(
+          || rpds.clone(),
+          |mut map| {
+            for k in keys {
+              black_box(map.remove_mut(k.as_slice()));
+            }
+            black_box(map)
+          },
+          BatchSize::SmallInput,
+        );
+      });
+
       group.bench_with_input(id("btreemap"), &keys, |b, keys| {
         b.iter_batched(
           || build_btree(keys),
@@ -537,12 +651,13 @@ fn bench_remove(c: &mut Criterion) {
 /// `snapshot_insert` — the persistent-structural-sharing angle. Clone the
 /// populated map, then insert one new key, measuring clone + insert together.
 ///
-/// Only the crates with a meaningful clone are included: `iradix` (O(1) clone,
-/// then copy-on-write on the single insert), `im::OrdMap` (also O(1) persistent
-/// clone), and `BTreeMap` (a full deep clone — the cost a non-persistent map
-/// pays to take a snapshot). The non-persistent radix crates (`radix_trie`,
-/// `patricia_tree`, `qp_trie`) would likewise deep-clone the whole trie here, so
-/// they are omitted; `BTreeMap` stands in for the deep-clone baseline.
+/// Only the crates with a meaningful clone are included: `iradix`, `im::OrdMap`,
+/// `imbl::OrdMap`, and `rpds::RedBlackTreeMap` (O(1) persistent clones followed
+/// by copy-on-write on the single insert), plus `BTreeMap` (a full deep clone —
+/// the cost a non-persistent map pays to take a snapshot). The non-persistent
+/// radix crates (`radix_trie`, `patricia_tree`, `qp_trie`) would likewise
+/// deep-clone the whole trie here, so they are omitted; `BTreeMap` stands in for
+/// the deep-clone baseline.
 fn bench_snapshot_insert(c: &mut Criterion) {
   let mut group = c.benchmark_group("snapshot_insert");
   for dataset in ["random", "paths"] {
@@ -567,6 +682,24 @@ fn bench_snapshot_insert(c: &mut Criterion) {
         b.iter(|| {
           let mut snap = black_box(&im).clone();
           snap.insert(black_box(new_key.clone()), black_box(42u64));
+          black_box(snap)
+        });
+      });
+
+      let imbl = build_imbl(&keys);
+      group.bench_function(id("imbl"), |b| {
+        b.iter(|| {
+          let mut snap = black_box(&imbl).clone();
+          snap.insert(black_box(new_key.clone()), black_box(42u64));
+          black_box(snap)
+        });
+      });
+
+      let rpds = build_rpds(&keys);
+      group.bench_function(id("rpds"), |b| {
+        b.iter(|| {
+          let mut snap = black_box(&rpds).clone();
+          snap.insert_mut(black_box(new_key.clone()), black_box(42u64));
           black_box(snap)
         });
       });
