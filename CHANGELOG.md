@@ -24,6 +24,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `values_range`, a `range` without the keys, and `first_value` and `last_value`, which
   allocate nothing.
 - `next_ref` and `next_back_ref` of `Iter` and `Range` lend the key.
+- `ptr_eq`, `shares_prefix` and `for_each_changed` compare two versions by the nodes that
+  they share.
 - `scan` and `scan_prefix` go through a range or a prefix in the memory of a `Scratch`,
   which the next scan uses again, and return an `AllocError` when it cannot grow.
 

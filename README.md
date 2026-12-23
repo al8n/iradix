@@ -80,6 +80,10 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   no copy. A `scan` has the memory that it needs in a [`Scratch`], which the next scan
   uses again. It can be in an allocator of your choice, and a scan reports it when that
   one is full.
+- **What two versions have in common.** `shares_prefix` says whether two versions have the
+  same entries below a prefix, by the nodes that they share: two lookups, however much
+  lies there. `for_each_changed` finds, among many marked prefixes, those below which
+  something was written.
 - **Bring-your-own concurrency.** `iradix` ships no built-in concurrent holder.
   A clone of a [`sync::Radix`] is an `O(1)` snapshot, so you publish new versions
   yourself — the lock-free pattern wraps it in `arc_swap::ArcSwap<sync::Radix<…>>`:
