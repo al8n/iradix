@@ -17,7 +17,7 @@
 //! - `rpds`           — persistent `RedBlackTreeMap<Vec<u8>, u64>`.
 //! - `BTreeMap`       — `std` baseline (`BTreeMap<Vec<u8>, u64>`).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use criterion::{BenchmarkId, Criterion};
 use std::hint::black_box;
@@ -205,6 +205,54 @@ fn build_btree(keys: &[Vec<u8>]) -> BTreeMap<Vec<u8>, u64> {
   let mut map = BTreeMap::new();
   for (i, k) in keys.iter().enumerate() {
     map.insert(k.clone(), i as u64);
+  }
+  map
+}
+
+fn build_iradix_arc(keys: &[Vec<u8>]) -> Radix<u8, Arc<u64>> {
+  let mut map = Radix::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.as_slice(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_qp_arc(keys: &[Vec<u8>]) -> QpTrie<Vec<u8>, Arc<u64>> {
+  let mut map = QpTrie::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_im_arc(keys: &[Vec<u8>]) -> OrdMap<Vec<u8>, Arc<u64>> {
+  let mut map = OrdMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_imbl_arc(keys: &[Vec<u8>]) -> ImblOrdMap<Vec<u8>, Arc<u64>> {
+  let mut map = ImblOrdMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_rpds_arc(keys: &[Vec<u8>]) -> RedBlackTreeMap<Vec<u8>, Arc<u64>> {
+  let mut map = RedBlackTreeMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert_mut(k.clone(), Arc::new(i as u64));
+  }
+  map
+}
+
+fn build_btree_arc(keys: &[Vec<u8>]) -> BTreeMap<Vec<u8>, Arc<u64>> {
+  let mut map = BTreeMap::new();
+  for (i, k) in keys.iter().enumerate() {
+    map.insert(k.clone(), Arc::new(i as u64));
   }
   map
 }
@@ -840,12 +888,136 @@ fn bench_snapshot_insert(c: &mut Criterion) {
   group.finish();
 }
 
+/// `get_hit_arc` — look up all N present keys with `Arc<u64>` values, reading
+/// each value through the `Arc`.
+fn bench_get_hit_arc(c: &mut Criterion) {
+  let mut group = c.benchmark_group("get_hit_arc");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      let iradix = build_iradix_arc(&keys);
+      group.bench_with_input(id("iradix"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(iradix.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let qp = build_qp_arc(&keys);
+      group.bench_with_input(id("qp_trie"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(qp.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let im = build_im_arc(&keys);
+      group.bench_with_input(id("im"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(im.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let imbl = build_imbl_arc(&keys);
+      group.bench_with_input(id("imbl"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(imbl.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let rpds = build_rpds_arc(&keys);
+      group.bench_with_input(id("rpds"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(rpds.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+
+      let btree = build_btree_arc(&keys);
+      group.bench_with_input(id("btreemap"), &keys, |b, keys| {
+        b.iter(|| {
+          let mut sum = 0u64;
+          for k in keys {
+            sum = sum.wrapping_add(**black_box(btree.get(k.as_slice())).unwrap());
+          }
+          black_box(sum)
+        });
+      });
+    }
+  }
+  group.finish();
+}
+
+/// `iter_arc` — full ordered traversal with `Arc<u64>` values, summing through
+/// each `Arc`.
+fn bench_iter_arc(c: &mut Criterion) {
+  let mut group = c.benchmark_group("iter_arc");
+  for dataset in ["random", "paths"] {
+    for &size in &SIZES {
+      let keys = dataset_keys(dataset, size);
+      let id = |name| BenchmarkId::new(name, format!("{dataset}/{size}"));
+
+      let iradix = build_iradix_arc(&keys);
+      group.bench_function(id("iradix"), |b| {
+        b.iter(|| black_box(iradix.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let qp = build_qp_arc(&keys);
+      group.bench_function(id("qp_trie"), |b| {
+        b.iter(|| black_box(qp.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let im = build_im_arc(&keys);
+      group.bench_function(id("im"), |b| {
+        b.iter(|| black_box(im.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let imbl = build_imbl_arc(&keys);
+      group.bench_function(id("imbl"), |b| {
+        b.iter(|| black_box(imbl.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let rpds = build_rpds_arc(&keys);
+      group.bench_function(id("rpds"), |b| {
+        b.iter(|| black_box(rpds.values().map(|v| **v).sum::<u64>()));
+      });
+
+      let btree = build_btree_arc(&keys);
+      group.bench_function(id("btreemap"), |b| {
+        b.iter(|| black_box(btree.values().map(|v| **v).sum::<u64>()));
+      });
+    }
+  }
+  group.finish();
+}
+
 criterion::criterion_group!(
   benches,
   bench_insert,
   bench_get_hit,
+  bench_get_hit_arc,
   bench_get_miss,
   bench_iter,
+  bench_iter_arc,
   bench_remove,
   bench_remove_owned,
   bench_snapshot_insert,
