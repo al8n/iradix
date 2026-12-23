@@ -19,15 +19,6 @@
 //! through an `arc_swap::ArcSwap<`[`Radix`]`<…>>`: readers `load` a wait-free
 //! snapshot, and a writer opens a [`Txn`], commits it into the next `Radix`, and
 //! publishes it with a compare-and-swap retry loop. See `examples/sync.rs`.
-//!
-//! The discipline is **commit → publish → notify**, in that order:
-//! [`commit`](Txn::commit) builds the next tree but fires nothing, you make it the
-//! live version (a winning compare-and-swap), and only the winner then notifies —
-//! via `notify_changes_since` or by combining publication and notification
-//! with `publish_to`. This is what makes the `watch` feature
-//! sound under lock-free CAS publishing: a tree that loses the race is discarded
-//! without ever notifying, so a lost CAS cannot strand or falsely wake a watcher.
-//! With the `watch` feature, see `Watch`.
 
 use std::{alloc::Global, vec::Vec};
 
@@ -38,14 +29,6 @@ use core::{
   ops::{Bound, RangeBounds},
 };
 
-#[cfg(feature = "watch")]
-use event_listener::EventListener;
-
-// `Listener::{wait, wait_timeout}` (the blocking waits) are the only trait methods
-// used; they need std.
-#[cfg(all(feature = "watch", feature = "std"))]
-use event_listener::Listener;
-
 use crate::{
   RadixKey,
   node::{
@@ -53,17 +36,6 @@ use crate::{
     Root, SliceIter, ValueIter, collect_in, materialize_bound,
   },
 };
-
-#[cfg(feature = "watch")]
-use crate::node::{NodeArc, WatchSlot};
-
-#[cfg(feature = "watch")]
-#[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
-pub use watch::*;
-
-#[cfg(feature = "watch")]
-#[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
-mod watch;
 
 /// A generic, persistent (copy-on-write) **immutable** radix trie, shareable across
 /// threads.
@@ -83,11 +55,7 @@ mod watch;
 /// Mutation is via a [`Txn`]: open one with [`txn`](Radix::txn), edit the owned
 /// working copy, then [`commit`](Txn::commit) into the next tree (see the example
 /// below). To publish versions to shared readers, hold the snapshot in an `ArcSwap`
-/// yourself — see the [module docs](crate::sync#lock-free-sharing). The publishing
-/// discipline is **commit → publish → notify**: `commit` builds the tree but fires
-/// no `watch` events; after a *winning* publish (e.g. a successful compare-and-swap)
-/// the new version calls `notify_changes_since`. The `publish_to` method combines
-/// publication and notification and only notifies on success.
+/// yourself — see the [module docs](crate::sync#lock-free-sharing).
 ///
 /// # Examples
 ///
@@ -119,14 +87,6 @@ mod watch;
 /// mutators add `C: Ord + Clone, V: Clone`. Reads are `V`-bound-free and return `&V`.
 pub struct Radix<C, V, A: Allocator = Global> {
   inner: Root<ArcKind, C, V, A>,
-  /// Change slot for the empty (`None`-root) position — there is no node to listen
-  /// on while the trie is empty. It is *per empty-epoch*: a run of consecutive empty
-  /// versions shares one slot (so a watch armed on any of them sees the first insert),
-  /// and a fresh slot begins each time the trie becomes empty again. A later version's
-  /// `notify_changes_since` fires the *base* version's
-  /// slot when the trie went from empty to non-empty.
-  #[cfg(feature = "watch")]
-  empty: NodeArc<WatchSlot, A>,
 }
 
 // O(1) clone — no `V: Clone` (the pointer is bumped, values are not touched).
@@ -135,8 +95,6 @@ impl<C, V, A: Allocator + Clone> Clone for Radix<C, V, A> {
   fn clone(&self) -> Self {
     Self {
       inner: self.inner.clone(),
-      #[cfg(feature = "watch")]
-      empty: self.empty.clone(),
     }
   }
 }
@@ -150,40 +108,17 @@ impl<C, V> Default for Radix<C, V, Global> {
 
 impl<C, V> Radix<C, V, Global> {
   /// Creates an empty trie using the global allocator.
-  #[cfg(not(feature = "watch"))]
   #[inline]
   pub const fn new() -> Self {
-    Self::new_in(Global)
-  }
-
-  /// Creates an empty trie and its shared empty-position watch slot in `Global`.
-  #[cfg(feature = "watch")]
-  #[inline]
-  pub fn new() -> Self {
     Self::new_in(Global)
   }
 }
 
 impl<C, V, A: Allocator> Radix<C, V, A> {
   /// Creates an empty trie with the given allocator. Storage is allocated on first insertion.
-  #[cfg(not(feature = "watch"))]
   #[inline]
   pub const fn new_in(alloc: A) -> Self {
     Self {
-      inner: Root::new_in(alloc),
-    }
-  }
-
-  /// Creates an empty trie and allocates its shared empty-position slot in `alloc`.
-  /// Arming a watch lazily allocates its event through the global allocator.
-  #[cfg(feature = "watch")]
-  #[inline]
-  pub fn new_in(alloc: A) -> Self
-  where
-    A: Clone,
-  {
-    Self {
-      empty: NodeArc::new_in(WatchSlot::new(), alloc.clone()),
       inner: Root::new_in(alloc),
     }
   }
@@ -219,10 +154,6 @@ impl<C, V, A: Allocator> Radix<C, V, A> {
   {
     Txn {
       working: self.inner.clone(),
-      #[cfg(feature = "watch")]
-      base: self.inner.clone(),
-      #[cfg(feature = "watch")]
-      empty: self.empty.clone(),
     }
   }
 }
@@ -604,15 +535,6 @@ where
 /// ```
 pub struct Txn<C, V, A: Allocator = Global> {
   working: Root<ArcKind, C, V, A>,
-  /// The version this transaction was opened from, kept so `commit` can decide the
-  /// committed tree's empty-epoch slot (carry the base's, or open a fresh one). The
-  /// replaced-node diff itself runs later, in `Radix::notify_changes_since`.
-  #[cfg(feature = "watch")]
-  base: Root<ArcKind, C, V, A>,
-  /// The base version's empty-position slot. `commit` carries it into the committed
-  /// tree while the empty-epoch is unbroken (see `Radix::notify_changes_since`).
-  #[cfg(feature = "watch")]
-  empty: NodeArc<WatchSlot, A>,
 }
 
 impl<C, V, A: Allocator> Txn<C, V, A> {
@@ -641,15 +563,8 @@ impl<C, V, A: Allocator> Txn<C, V, A> {
   }
 
   /// Consumes the transaction and returns the next immutable [`Radix`] holding all
-  /// committed edits.
-  ///
-  /// Committing builds the next tree only; it fires **no** `watch` events. With the
-  /// `watch` feature, publishing follows **commit → publish → notify**: after the
-  /// returned tree wins publication (e.g. a successful compare-and-swap), call
-  /// `Radix::notify_changes_since` against the version this transaction was opened
-  /// from — or fold the publish and notify together with `Radix::publish_to`. A
-  /// committed-then-discarded tree (a lost CAS) must NOT notify.
-  #[cfg(not(feature = "watch"))]
+  /// committed edits. Nothing is published: whoever shares versions makes the
+  /// returned tree the live one, or drops it.
   #[inline]
   #[must_use = "returns the new tree holding the committed edits"]
   pub fn commit(self) -> Radix<C, V, A> {

@@ -570,43 +570,6 @@ fn borrowed_key_zero_turbofish_std_owned_components() {
   assert_eq!(box_os_trie.get(BorrowedKey::new(&os_parts)), Some(&4));
 }
 
-#[cfg(feature = "watch")]
-#[test]
-fn borrowed_key_works_with_sync_watch() {
-  use core::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Waker},
-  };
-
-  let mut txn = crate::sync::Radix::<String, u32>::new().txn();
-  txn.insert(BorrowedKey::new(&["api", "v1"]), 1);
-  txn.insert(BorrowedKey::new(&["other"]), 99);
-  let base = txn.commit();
-
-  let (val, watch) = base.get_watch(BorrowedKey::new(&["api", "v1"]));
-  assert_eq!(val, Some(&1));
-  let mut key_changed = watch.changed();
-  let mut prefix_changed = base.watch_prefix(BorrowedKey::new(&["api"])).changed();
-  let mut unrelated_changed = base.watch(BorrowedKey::new(&["other"])).changed();
-
-  let poll = |fut: &mut crate::sync::Changed| {
-    Future::poll(Pin::new(fut), &mut Context::from_waker(Waker::noop()))
-  };
-  assert!(poll(&mut key_changed).is_pending());
-  assert!(poll(&mut prefix_changed).is_pending());
-  assert!(poll(&mut unrelated_changed).is_pending());
-
-  let mut txn = base.txn();
-  txn.insert(BorrowedKey::new(&["api", "v1", "users"]), 2);
-  let next = txn.commit();
-  next.notify_changes_since(&base);
-
-  assert!(poll(&mut key_changed).is_ready());
-  assert!(poll(&mut prefix_changed).is_ready());
-  assert!(poll(&mut unrelated_changed).is_pending());
-}
-
 #[test]
 fn borrowed_key_and_iter_traits_and_auto_traits() {
   use core::cell::Cell;
