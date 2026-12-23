@@ -1,45 +1,9 @@
 use super::*;
-use crate::node::Link;
+use crate::{RadixKey, node::Link};
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
 type Trie = Radix<u8, u32>;
-
-impl<C, V> Radix<C, V>
-where
-  C: Ord,
-{
-  /// Test-only: the true value count by walking the trie.
-  pub(crate) fn count_values(&self) -> usize {
-    self.inner.count_values()
-  }
-
-  /// Test-only: whether the trie is in canonical path-compressed form.
-  pub(crate) fn is_canonical(&self) -> bool {
-    self.inner.is_canonical()
-  }
-
-  /// Test-only: the child subtree pointer for the root edge starting with
-  /// `first`, for structural-sharing (`ptr_eq`) assertions.
-  pub(crate) fn edge_child(&self, first: &C) -> Option<Link<ArcKind, C, V, Global>> {
-    self.inner.edge_child(first)
-  }
-}
-
-impl<C, V> Txn<C, V>
-where
-  C: Ord,
-{
-  /// Test-only: the true value count by walking the working copy.
-  pub(crate) fn count_values(&self) -> usize {
-    self.working.count_values()
-  }
-
-  /// Test-only: whether the working copy is in canonical path-compressed form.
-  pub(crate) fn is_canonical(&self) -> bool {
-    self.working.is_canonical()
-  }
-}
 
 fn bytes(s: &[u8]) -> Vec<u8> {
   s.to_vec()
@@ -2175,4 +2139,81 @@ proptest! {
       mr.collect::<Vec<_>>()
     );
   }
+}
+
+// ----- edits in place, and transactions ------------------------------------
+
+#[test]
+fn a_trie_changes_in_place_and_its_clones_do_not() {
+  const EMPTY: Trie = Radix::new();
+  let mut t = EMPTY;
+  assert_eq!(t.insert(b"abc", 1), None);
+  assert_eq!(t.insert(b"abd", 2), None);
+  let first = t.clone();
+  assert_eq!(t.insert(b"abc", 3), Some(1));
+  t.upsert_with(b"b", |old| old.or(Some(4)));
+  let second = t.clone();
+  assert_eq!(t.remove(b"abd"), Some(2));
+  assert!(t.delete_exact(b"b"));
+  assert_eq!(t.drain_prefix(b"ab"), [3]);
+  assert!(t.is_empty());
+  t.insert(b"c", 5);
+  t.clear();
+  assert_eq!((t.len(), t.count_values()), (0, 0));
+
+  assert!(first.iter().eq([(bytes(b"abc"), &1), (bytes(b"abd"), &2)]));
+  let expected = [(bytes(b"abc"), &3), (bytes(b"abd"), &2), (bytes(b"b"), &4)];
+  assert!(second.iter().eq(expected));
+  assert!(first.is_canonical() && second.is_canonical());
+}
+
+#[test]
+fn a_transaction_reads_its_own_edits() {
+  let base = build([(b"a", 1), (b"ab", 2), (b"b", 3)]);
+  let mut txn = base.txn();
+  txn.insert(b"abc", 4);
+  txn.remove(b"b");
+
+  assert_eq!((txn.len(), txn.is_empty()), (3, false));
+  assert_eq!(txn.get(b"abc"), Some(&4));
+  assert_eq!(txn.get_ancestor(b"abcd"), Some(&4));
+  assert_eq!(txn.minimum(), Some((bytes(b"a"), &1)));
+  assert_eq!(txn.maximum(), Some((bytes(b"abc"), &4)));
+  assert!(txn.values().eq(&[1, 2, 4]));
+  assert!(txn.values_rev().eq(&[4, 2, 1]));
+  assert!(txn.keys().eq([bytes(b"a"), bytes(b"ab"), bytes(b"abc")]));
+  assert!(txn.descendants(b"a").eq(&[2, 4]));
+  assert!(txn.ancestors(b"abc").eq(&[1, 2, 4]));
+  let range = txn.range(bytes(b"ab")..);
+  assert!(range.eq([(bytes(b"ab"), &2), (bytes(b"abc"), &4)]));
+  assert!(txn.walk_path(b"ab").map(|(_, value)| value).eq(&[1, 2]));
+
+  // The trie below has not changed, and is the same after the commit.
+  assert_eq!((base.len(), base.get(b"b")), (3, Some(&3)));
+  let next = txn.commit();
+  assert_eq!((next.len(), next.get(b"b")), (3, None));
+}
+
+#[test]
+fn a_clone_of_a_transaction_is_a_snapshot() {
+  let mut txn = build([(b"a", 1)]).txn();
+  txn.insert(b"b", 2);
+  let snapshot = txn.clone();
+  txn.insert(b"b", 3);
+  txn.insert(b"c", 4);
+  assert_eq!((snapshot.len(), snapshot.get(b"b")), (2, Some(&2)));
+  assert_eq!((txn.len(), txn.get(b"b")), (3, Some(&3)));
+}
+
+#[test]
+fn a_transaction_can_take_a_trie_over() {
+  let trie = build([(b"a/x", 1), (b"a/y", 2)]);
+  let node = trie.edge_child(&b'a').expect("a node");
+  let txn = Txn::from(trie);
+  // The very same node, and only the link in the trie beside this one.
+  let same = txn.edge_child(&b'a').expect("a node");
+  assert!(node.ptr_eq(&same));
+  drop(node);
+  assert_eq!(same.strong_count(), 2);
+  assert_eq!(txn.commit().len(), 2);
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::Link;
+use crate::{RadixKey, node::Link};
 use proptest::prelude::*;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
