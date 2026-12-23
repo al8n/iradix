@@ -82,7 +82,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `smol`. Whether somebody has to be woken is known where versions are published,
   not in the trie: a node can be part of two published versions, or come back.
   Compare the version that you publish with the one before it:
-  `new.shares_prefix(&old, prefix)`. radex has watches on top of this.
+  `new.shares_prefix(&old, prefix)`. The example `watch` waits for a change in this
+  way, with the standard library alone. radex has watches on top of this.
 
 ### Fixed
 

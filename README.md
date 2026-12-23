@@ -83,7 +83,8 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
 - **What two versions have in common.** `shares_prefix` says whether two versions have the
   same entries below a prefix, by the nodes that they share: two lookups, however much
   lies there. `for_each_changed` finds, among many marked prefixes, those below which
-  something was written.
+  something was written. [`examples/watch.rs`](examples/watch.rs) waits for a change with
+  them.
 - **Bring-your-own concurrency.** `iradix` ships no built-in concurrent holder.
   A clone of a [`sync::Radix`] is an `O(1)` snapshot, so you publish new versions
   yourself — the lock-free pattern wraps it in `arc_swap::ArcSwap<sync::Radix<…>>`:
@@ -189,12 +190,14 @@ Runnable, self-contained examples live in [`examples/`](examples/):
 |---|---|
 | [`unsync`](examples/unsync.rs) | `unsync::Radix` — exact lookup; longest-covered-prefix queries (`get_ancestor` / `strict_ancestor`); ordered queries (`minimum` / `maximum` / `range` / `seek_lower_bound`); node-inclusive prefix removal; and `O(1)` snapshot isolation. |
 | [`sync`](examples/sync.rs) | `sync::Radix` — lock-free concurrent reads (`Send + Sync`); a one-shot `txn()` → edit → `commit()` and a batching `Txn` → `commit`; and the lock-free shared-holder pattern with `arc_swap::ArcSwap<sync::Radix<…>>` (load to read; txn → commit → CAS to publish). |
+| [`watch`](examples/watch.rs) | Waiting for a change with the standard library alone: a condition variable and `shares_prefix` for a few waiters, and marks in a trie with `for_each_changed` for many. |
 
 Run them with:
 
 ```sh
 cargo run --example unsync
 cargo run --example sync
+cargo run --example watch
 ```
 
 ## Cargo features
