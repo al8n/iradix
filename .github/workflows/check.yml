@@ -1,0 +1,70 @@
+name: check
+on:
+  push:
+    branches: [tmp/check]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+defaults:
+  run:
+    shell: bash
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: tools
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup component add clippy rustfmt
+          rustup target add i686-unknown-linux-gnu wasm32-unknown-unknown
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends gcc-multilib
+      - name: fmt
+        if: always()
+        run: git log --oneline -1 && cargo fmt --all -- --check
+      - name: clippy
+        if: always()
+        run: cargo clippy --all-features --all-targets -- -D warnings
+      - name: test
+        if: always()
+        run: cargo test --all-features --no-fail-fast 2>&1 | grep -v "\.\.\. ok$"
+      - name: test with alloc alone
+        if: always()
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo test --no-default-features --features alloc --no-fail-fast 2>&1 | grep -v "\.\.\. ok$"
+      - name: test on 32 bits
+        if: always()
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo test --all-features --lib --tests --target i686-unknown-linux-gnu --no-fail-fast 2>&1 | grep -v "\.\.\. ok$"
+      - name: loom
+        if: always()
+        env:
+          RUSTFLAGS: --cfg loom
+          LOOM_MAX_PREEMPTIONS: 3
+        run: cargo test --release --lib interleavings
+      - name: examples
+        if: always()
+        run: for e in sync unsync watch; do cargo run -q --example "$e"; done
+      - name: wasm, and the package
+        if: always()
+        run: cargo check --target wasm32-unknown-unknown && cargo package --allow-dirty
+  miri:
+    name: miri-${{ matrix.model }}-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: sb
+            target: i686-unknown-linux-gnu
+          - model: tb
+            target: x86_64-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash "ci/miri_${{ matrix.model }}.sh" "${{ matrix.target }}"
