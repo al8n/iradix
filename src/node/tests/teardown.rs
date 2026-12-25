@@ -1,15 +1,15 @@
 //! What happens when the last link to a node goes.
 
 use super::BigAlloc;
-use crate::node::{
-  ArcKind, Link, RcKind, Root,
-  block::{Label, Loose},
-  count::Counter,
+use crate::{
+  SharedAllocator,
+  node::{
+    ArcKind, Link, RcKind, Root,
+    block::{Label, Loose},
+    count::Counter,
+  },
 };
-use core::{
-  alloc::Allocator,
-  cell::{Cell, RefCell},
-};
+use core::cell::{Cell, RefCell};
 use std::{
   alloc::Global,
   panic::{AssertUnwindSafe, catch_unwind},
@@ -77,7 +77,7 @@ fn node<P, C, V, A>(
 where
   P: Counter,
   C: Clone,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   let mut node = Link::with_room(0, alloc).unwrap();
   node.replace_value(value);
