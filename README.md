@@ -129,13 +129,18 @@ Both tries accept an optional third type parameter `A: core::alloc::Allocator`.
 `Radix::new()` and `Radix::default()` use `Global`. Use `new_in` to choose an
 allocator and `allocator()` to borrow it from a trie or transaction.
 
+`new_in` takes a [`SharedAllocator`]: one whose clones are the same allocator, because
+a trie frees with one clone what another one has given. `Global` is one, and so is
+`System` with the feature `std`. Every other allocator can be used by reference, or in
+an `Rc` or an `Arc`:
+
 ```rust
 use iradix::unsync::Radix;
 use std::alloc::System;
 
-let mut routes = Radix::new_in(System);
+let mut routes = Radix::new_in(&System);
 routes.insert(b"/api", 1);
-let (key, value): (Vec<u8, System>, _) = routes.minimum().unwrap();
+let (key, value): (Vec<u8, &System>, _) = routes.minimum().unwrap();
 assert_eq!(routes.get(&key), Some(value));
 assert_eq!(routes.insert(&key, 2), Some(1));
 ```
@@ -147,9 +152,10 @@ can differ from the trie's. Allocations made by user keys, components,
 values or callbacks remain under their own control.
 
 `new_in` is a `const fn` on both tries and defers root allocation until the
-first insertion. Cloning a snapshot, opening a transaction, editing entries and
-creating iterators require `A: Clone`. Exact lookups, longest-prefix matches,
-`clear` and `commit` work with a non-cloneable allocator.
+first insertion. In generic code, cloning a snapshot, opening a transaction and
+editing entries require `A: SharedAllocator` too, and creating iterators requires
+`A: Clone`. Exact lookups, longest-prefix matches, `clear` and `commit` ask for
+nothing more than `A: Allocator`.
 
 ## Examples
 
@@ -238,6 +244,7 @@ be dual licensed as above, without any additional terms or conditions.
 [radix trie]: https://en.wikipedia.org/wiki/Radix_tree
 [`RadixKey`]: https://docs.rs/iradix/latest/iradix/trait.RadixKey.html
 [`BorrowedKey`]: https://docs.rs/iradix/latest/iradix/struct.BorrowedKey.html
+[`SharedAllocator`]: https://docs.rs/iradix/latest/iradix/trait.SharedAllocator.html
 [`unsync::Radix`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html
 [`Utf8`]: https://docs.rs/iradix/latest/iradix/struct.Utf8.html
 [`sync::Radix`]: https://docs.rs/iradix/latest/iradix/sync/struct.Radix.html

@@ -8,7 +8,7 @@ use super::super::{
   count::Counter,
   room::NoRoom,
 };
-use crate::{Component, RadixKey};
+use crate::{Component, RadixKey, SharedAllocator};
 
 /// What is left of a key.
 pub(crate) trait Walk<C: Component> {
@@ -30,7 +30,7 @@ pub(crate) trait Walk<C: Component> {
   fn is_done(&mut self) -> bool;
 
   /// All that is left.
-  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom>;
+  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom>;
 }
 
 /// A key whose components lie side by side.
@@ -86,7 +86,7 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
   }
 
   #[inline]
-  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom> {
+  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom> {
     Label::copy_of(self.left(), alloc.clone())
   }
 }
@@ -131,7 +131,7 @@ impl<K: RadixKey + ?Sized> Walk<K::Owned> for IterWalk<'_, K> {
     self.0.peek().is_none()
   }
 
-  fn rest<A: Allocator + Clone>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
+  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
     Label::collect(self.0.by_ref().map(K::to_owned), alloc.clone())
   }
 }

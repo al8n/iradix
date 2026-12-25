@@ -15,7 +15,7 @@ use std::{
   sync::Arc,
 };
 
-use iradix::{BorrowedKey, Utf8, sync, unsync};
+use iradix::{BorrowedKey, SharedAllocator, Utf8, sync, unsync};
 
 thread_local! {
   static TRACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -127,6 +127,9 @@ unsafe impl Allocator for CountingAlloc {
   }
 }
 
+// SAFETY: As above.
+unsafe impl SharedAllocator for CountingAlloc {}
+
 #[derive(Clone)]
 struct LargeAlloc {
   inner: CountingAlloc,
@@ -194,6 +197,9 @@ macro_rules! forward_counting_allocator {
         unsafe { self.inner.deallocate(ptr, layout) }
       }
     }
+
+    // SAFETY: As above. A clone unwinds only where a trie must not make one.
+    unsafe impl SharedAllocator for $ty {}
   };
 }
 
@@ -1060,25 +1066,27 @@ macro_rules! check_borrowed_reads {
 
 #[test]
 fn borrowed_reads_do_not_require_clone() {
-  const LOCAL: unsync::Radix<u8, u32, NoCloneAlloc> = unsync::Radix::new_in(NoCloneAlloc);
+  // This allocator is no `SharedAllocator`, but a reference to it is one.
+  const LOCAL: unsync::Radix<u8, u32, &NoCloneAlloc> = unsync::Radix::new_in(&NoCloneAlloc);
   let mut local = LOCAL;
   check_borrowed_reads!(local);
   local.clear();
 
-  fn read_shared(tree: &sync::Radix<u8, u32, NoCloneAlloc>) {
-    check_borrowed_reads!(tree);
-  }
+  const SHARED: sync::Radix<u8, u32, &NoCloneAlloc> = sync::Radix::new_in(&NoCloneAlloc);
+  let shared = SHARED;
+  check_borrowed_reads!(shared);
 
-  // Opening a transaction always clones A. Type-check its nonallocating
-  // methods independently of construction.
+  // Type-check that these functions ask for no more than an allocator.
+  let _check_local = |mut local: unsync::Radix<u8, u32, NoCloneAlloc>| {
+    check_borrowed_reads!(local);
+    local.clear();
+  };
   let _check_txn = |mut txn: sync::Txn<u8, u32, NoCloneAlloc>| {
     check_borrowed_reads!(txn);
     txn.clear();
-    read_shared(&txn.commit());
+    let shared: sync::Radix<u8, u32, NoCloneAlloc> = txn.commit();
+    check_borrowed_reads!(shared);
   };
-
-  const TREE: sync::Radix<u8, u32, NoCloneAlloc> = sync::Radix::new_in(NoCloneAlloc);
-  read_shared(&TREE);
 
   // Verify `Ancestors` / `PathEntries` / `Values` / `RevValues` supertraits
   // compile with a non-cloneable allocator (`NoCloneAlloc`).
