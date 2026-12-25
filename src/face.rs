@@ -18,7 +18,7 @@ use core::{
 
 use super::Kind;
 use crate::{
-  Component, RadixKey, Scratch,
+  Component, RadixKey, Scratch, SharedAllocator,
   node::{AnyWalk, Cursor, IterWalk, NoRoom, Root, SliceWalk, or_abort},
 };
 
@@ -69,9 +69,9 @@ macro_rules! with_new_key {
 ///
 /// Keys decompose into stored components `C` via [`RadixKey`]. The allocator
 /// `A` defaults to `Global`. [`Radix::new_in`] selects the allocator for nodes,
-/// labels and drained values. Edits and snapshots require `A: Clone`. A read never asks
-/// that allocator for memory: exact lookups and longest-prefix matches need none, and an
-/// iterator and the keys that it gives back have theirs from the global allocator.
+/// labels and drained values. Edits and snapshots require `A:` [`SharedAllocator`]. A read
+/// never asks that allocator for memory: exact lookups and longest-prefix matches need none,
+/// and an iterator and the keys that it gives back have theirs from the global allocator.
 ///
 /// A [`clone`](Clone::clone) is a snapshot: it is `O(1)`, shares all nodes with the
 /// original, and no later edit reaches it. An edit takes `&mut self`. It changes in place
@@ -90,7 +90,7 @@ pub struct Radix<C, V, A: Allocator = Global> {
 }
 
 // O(1) clone — no `V: Clone` (the pointer is bumped, values are not touched).
-impl<C, V, A: Allocator + Clone> Clone for Radix<C, V, A> {
+impl<C, V, A: SharedAllocator> Clone for Radix<C, V, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -116,8 +116,15 @@ impl<C, V> Radix<C, V, Global> {
 
 impl<C, V, A: Allocator> Radix<C, V, A> {
   /// Creates an empty trie with the given allocator. Storage is allocated on first insertion.
+  ///
+  /// It has to be a [`SharedAllocator`], because the trie frees with one clone of it what
+  /// another one has given. Every allocator can be used by reference, as in
+  /// `Radix::new_in(&arena)`. The trait has an [example](SharedAllocator#examples) of that.
   #[inline]
-  pub const fn new_in(alloc: A) -> Self {
+  pub const fn new_in(alloc: A) -> Self
+  where
+    A: SharedAllocator,
+  {
     Self {
       inner: Root::new_in(alloc),
     }
@@ -455,7 +462,7 @@ where
   }
 }
 
-impl<C, V, A: Allocator + Clone> Radix<C, V, A>
+impl<C, V, A: SharedAllocator> Radix<C, V, A>
 where
   C: Component,
   V: Clone,

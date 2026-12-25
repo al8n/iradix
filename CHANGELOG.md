@@ -50,9 +50,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   | `walk_prefix_rev(key)` | `walk_prefix(key).rev()` |
   | `walk_prefix_strict_rev(key)` | `walk_prefix_strict(key).rev()` |
   | `walk_path_rev(key)` | `walk_path(key).rev()` |
+- **BREAKING:** `new_in`, snapshots and edits ask for a `SharedAllocator`. This new trait
+  is for an allocator whose clones are the same allocator: a trie frees with one of them
+  what another one has given, and `Allocator + Clone` does not promise that this is right.
+  `Global` is such an allocator, and `System` is one with the feature `std`. Every other
+  one can be used by reference, `Radix::new_in(&arena)`, or in an `Rc` or an `Arc`.
 - **BREAKING:** A read asks nothing of the trie's allocator any more. Iterators and the
   keys that they give back are in the global allocator: a key is a `Vec<C>` and no
-  `Vec<C, A>`. Reads work with an allocator that is not `Clone`, and `Ancestors` and
+  `Vec<C, A>`. Reads ask for nothing more than `A: Allocator`, and `Ancestors` and
   `PathEntries` have no parameter for one.
 - `iter` has a type of its own, `Iter`, which knows its length. So does `Keys`.
 - The two ends of an iterator meet at the address of a value. So it compares no keys on
@@ -69,8 +74,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closure, so there a closure that panics changes nothing.
 - Everything that can fail in an edit comes before the first change, the allocator's
   calls too.
-- `sync::Radix::new` and `new_in` are `const` in every build, and `new_in` and
-  `Txn::commit` ask for nothing more than `A: Allocator`.
+- `sync::Radix::new` and `new_in` are `const` in every build, and `Txn::commit` asks for
+  nothing more than `A: Allocator`.
 - No feature brings a dependency any more: `std` and `alloc` are left.
 - The values of a trie that is dropped go in another order. It was never promised.
 
