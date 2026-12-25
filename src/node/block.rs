@@ -410,7 +410,10 @@ impl<P: Counter, C, V, A: Allocator> Shape<P, C, V, A> {
   };
   const ALIGN: usize = larger(
     larger(align_of::<Head<P>>(), align_of::<A>()),
-    larger(align_of::<Edge<P, C, V, A>>(), align_of::<V>()),
+    larger(
+      align_of::<C>(),
+      larger(align_of::<Edge<P, C, V, A>>(), align_of::<V>()),
+    ),
   );
 
   /// With this room the size of a block is an `isize` still, whatever lies between its
