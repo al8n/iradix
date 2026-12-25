@@ -2,8 +2,12 @@
 
 use core::{alloc::Allocator, cmp::Ordering, iter::Peekable};
 
-use super::{ptr::Counter, store::Node};
-use crate::RadixKey;
+use super::super::{
+  block::{Label, Node},
+  count::Counter,
+  room::NoRoom,
+};
+use crate::{RadixKey, SharedAllocator};
 
 /// Where a key leads from a node.
 pub(super) enum Step {
@@ -78,4 +82,18 @@ where
     }
   }
   matched
+}
+
+/// Collects what is left of a key.
+#[inline]
+pub(super) fn rest_of<'k, K, I, A>(
+  key: &mut Peekable<I>,
+  alloc: &A,
+) -> Result<Label<K::Owned, A>, NoRoom>
+where
+  K: RadixKey + ?Sized + 'k,
+  I: Iterator<Item = K::Component<'k>>,
+  A: SharedAllocator,
+{
+  Label::collect(key.map(K::to_owned), alloc.clone())
 }

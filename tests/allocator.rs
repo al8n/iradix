@@ -15,7 +15,7 @@ use std::{
   sync::Arc,
 };
 
-use iradix::{BorrowedKey, sync, unsync};
+use iradix::{BorrowedKey, SharedAllocator, sync, unsync};
 
 thread_local! {
   static TRACK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -127,6 +127,9 @@ unsafe impl Allocator for CountingAlloc {
   }
 }
 
+// SAFETY: As above.
+unsafe impl SharedAllocator for CountingAlloc {}
+
 #[derive(Clone)]
 struct LargeAlloc {
   inner: CountingAlloc,
@@ -194,6 +197,9 @@ macro_rules! forward_counting_allocator {
         unsafe { self.inner.deallocate(ptr, layout) }
       }
     }
+
+    // SAFETY: As above. A clone unwinds only where a trie must not make one.
+    unsafe impl SharedAllocator for $ty {}
   };
 }
 
@@ -585,7 +591,7 @@ macro_rules! remove_entry {
 }
 
 #[test]
-fn wide_removal_releases_index_without_cloning_allocator() {
+fn a_removal_from_a_wide_node_does_not_clone_the_allocator() {
   for method in REMOVALS {
     for_both_tries!(|tree, alloc| {
       for i in 0..9 {
@@ -596,7 +602,7 @@ fn wide_removal_releases_index_without_cloning_allocator() {
       alloc.fail_clone.store(true, Relaxed);
       remove_entry!(tree, method, &[4], 4);
       assert_eq!(tree.len(), 8);
-      assert_eq!(alloc.live_allocs(), live - 2); // leaf and packed index
+      assert_eq!(alloc.live_allocs(), live - 1); // the leaf
       assert_eq!(alloc.alloc_calls(), calls);
       for i in 0..9 {
         assert_eq!(tree.get(&[i]), (i != 4).then_some(&i));
@@ -624,7 +630,7 @@ fn clearing_wide_descendants_keeps_prefix_without_cloning_allocator() {
       assert_eq!(tree.get(&[b'p', i]), None);
     }
     assert_eq!(tree.remove_descendants(b"p"), 0);
-    assert_eq!(alloc.live_allocs(), live - 10); // nine leaves and packed index
+    assert_eq!(alloc.live_allocs(), live - 9); // the leaves
     assert_eq!(alloc.alloc_calls(), calls);
   });
 }
@@ -682,7 +688,9 @@ fn exact_lookup_matches_each_component_once_on_a_single_path() {
       self.0.iter()
     }
 
+    // The search for an edge asks for the byte, and the rest of its label compares.
     fn to_owned(c: Self::Component<'_>) -> u8 {
+      c.1.set(c.1.get() + 1);
       c.0
     }
 
@@ -1031,25 +1039,27 @@ macro_rules! check_borrowed_reads {
 
 #[test]
 fn borrowed_reads_do_not_require_clone() {
-  const LOCAL: unsync::Radix<u8, u32, NoCloneAlloc> = unsync::Radix::new_in(NoCloneAlloc);
+  // This allocator is no `SharedAllocator`, but a reference to it is one.
+  const LOCAL: unsync::Radix<u8, u32, &NoCloneAlloc> = unsync::Radix::new_in(&NoCloneAlloc);
   let mut local = LOCAL;
   check_borrowed_reads!(local);
   local.clear();
 
-  fn read_shared(tree: &sync::Radix<u8, u32, NoCloneAlloc>) {
-    check_borrowed_reads!(tree);
-  }
+  const SHARED: sync::Radix<u8, u32, &NoCloneAlloc> = sync::Radix::new_in(&NoCloneAlloc);
+  let shared = SHARED;
+  check_borrowed_reads!(shared);
 
-  // Opening a transaction always clones A. Type-check its nonallocating
-  // methods independently of construction.
+  // Type-check that these functions ask for no more than an allocator.
+  let _check_local = |mut local: unsync::Radix<u8, u32, NoCloneAlloc>| {
+    check_borrowed_reads!(local);
+    local.clear();
+  };
   let _check_txn = |mut txn: sync::Txn<u8, u32, NoCloneAlloc>| {
     check_borrowed_reads!(txn);
     txn.clear();
-    read_shared(&txn.commit());
+    let shared: sync::Radix<u8, u32, NoCloneAlloc> = txn.commit();
+    check_borrowed_reads!(shared);
   };
-
-  const TREE: sync::Radix<u8, u32, NoCloneAlloc> = sync::Radix::new_in(NoCloneAlloc);
-  read_shared(&TREE);
 
   // Verify `Ancestors` / `PathEntries` / `Values` / `RevValues` supertraits
   // compile with a non-cloneable allocator (`NoCloneAlloc`).

@@ -962,14 +962,17 @@ fn split_panic_in_label_clone_keeps_txn_consistent() {
     assert_eq!(t.count_values(), 1);
   }
 
-  // A node of our own moves both halves, so only the rest of the key is cloned.
+  // In a node of our own both halves move. What is cloned is the rest of the key, and
+  // the first component of each edge of the new node, for its list.
   drop(snapshot);
-  KEY_FUSE.with(|c| c.set(Some(0)));
-  let r = catch_unwind(AssertUnwindSafe(|| t.insert(&key(&[1, 2, 4]), 200)));
-  assert!(r.is_err());
-  assert_eq!(t.len(), 1);
-  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
-  KEY_FUSE.with(|c| c.set(Some(1)));
+  for at in 0..3 {
+    KEY_FUSE.with(|c| c.set(Some(at)));
+    let r = catch_unwind(AssertUnwindSafe(|| t.insert(&key(&[1, 2, 4]), 200)));
+    assert!(r.is_err());
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+  }
+  KEY_FUSE.with(|c| c.set(Some(3)));
   assert_eq!(t.insert(&key(&[1, 2, 4]), 200), None);
   KEY_FUSE.with(|c| c.set(None));
   assert_eq!(t.len(), 2);

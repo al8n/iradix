@@ -16,6 +16,13 @@ libfuzzer-sys = "0.4"
 [workspace]
 
 [[bin]]
+name = "nodes"
+path = "fuzz_targets/nodes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ops"
 path = "fuzz_targets/ops.rs"
 test = false

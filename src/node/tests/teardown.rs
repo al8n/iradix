@@ -1,11 +1,15 @@
 //! What happens when the last link to a node goes.
 
 use super::BigAlloc;
-use crate::node::{ArcKind, Link, RcKind, Root, label::Label, ptr::Counter, store::Loose};
-use core::{
-  alloc::Allocator,
-  cell::{Cell, RefCell},
+use crate::{
+  SharedAllocator,
+  node::{
+    ArcKind, Link, RcKind, Root,
+    block::{Label, Loose},
+    count::Counter,
+  },
 };
+use core::cell::{Cell, RefCell};
 use std::{
   alloc::Global,
   panic::{AssertUnwindSafe, catch_unwind},
@@ -64,7 +68,7 @@ impl Drop for Noted<'_> {
 
 type NotedLink<'a, P, C> = Link<P, C, Noted<'a>, BigAlloc>;
 
-/// Builds a node with these edges, and with an index if there are enough of them.
+/// Builds a node with these edges.
 fn node<P, C, V, A>(
   value: Option<V>,
   edges: impl IntoIterator<Item = (Label<C, A>, Link<P, C, V, A>)>,
@@ -73,7 +77,7 @@ fn node<P, C, V, A>(
 where
   P: Counter,
   C: Clone,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   let mut node = Link::with_room(0, alloc).unwrap();
   node.replace_value(value);
@@ -84,7 +88,7 @@ where
 }
 
 fn label_of<C>(len: usize, component: impl Fn() -> C, alloc: &BigAlloc) -> Label<C, BigAlloc> {
-  Label::from_iter_in((0..len).map(|_| component()), alloc.clone()).unwrap()
+  Label::collect((0..len).map(|_| component()), alloc.clone()).unwrap()
 }
 
 /// Every kind of place that a destructor can stand in: a wide node, inner nodes with
@@ -118,8 +122,7 @@ fn check_every_unwind<P: Counter>() {
       break;
     }
   }
-  // Deallocations of blocks, edges, long labels, and of an index, which only components
-  // without a destructor have.
+  // Deallocations of blocks and of long labels.
   for at in 1.. {
     let (log, alloc) = (Log::default(), BigAlloc::default());
     let trie = sample::<P, _>(&log, || 7u8, &alloc);
@@ -205,11 +208,10 @@ fn a_value_can_hold_a_snapshot_of_its_own_trie() {
 #[test]
 fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
   type Tree<'a, P> = Root<P, u8, Noted<'a>, BigAlloc>;
-  fn check<P: Counter>(left: usize, edit: impl Fn(&mut Tree<'_, P>)) {
+  fn check<P: Counter>(width: u8, gone: usize, edit: impl Fn(&mut Tree<'_, P>)) {
     let (log, alloc) = (Log::default(), BigAlloc::default());
     let mut trie = Tree::<P>::new_in(alloc.clone());
-    // Wide enough for an index, before and after the removal of one.
-    for key in 0..12u8 {
+    for key in 0..width {
       trie.insert::<[u8], _>([key].iter(), log.note()).unwrap();
     }
     trie.insert::<[u8], _>([5, 0].iter(), log.note()).unwrap();
@@ -218,6 +220,7 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
       .insert::<[u8], _>([5, 1, 0].iter(), log.note())
       .unwrap();
     log.unwind_at.set(Some(log.dropped.get() + 1));
+    let left = trie.len() - gone;
     assert!(catch_unwind(AssertUnwindSafe(|| edit(&mut trie))).is_err());
     assert_eq!(trie.len(), left);
     assert_eq!(trie.count_values(), left);
@@ -226,25 +229,28 @@ fn a_removal_leaves_the_node_right_when_a_destructor_unwinds() {
     log.assert_each_dropped_once();
     alloc.assert_empty();
   }
-  fn check_both<P: Counter>() {
-    check::<P>(14, |trie| {
+  fn check_all<P: Counter>(width: u8) {
+    check::<P>(width, 1, |trie| {
       trie.delete_prefix::<[u8], _>(b"\x03".iter()).unwrap();
     });
-    check::<P>(14, |trie| {
+    check::<P>(width, 1, |trie| {
       trie.delete_exact::<[u8], _>(b"\x05\x01".iter()).unwrap();
     });
-    check::<P>(13, |trie| {
+    check::<P>(width, 2, |trie| {
       trie.delete_prefix::<[u8], _>(b"\x05\x01".iter()).unwrap();
     });
-    check::<P>(12, |trie| {
+    check::<P>(width, 3, |trie| {
       trie.remove_descendants::<[u8], _>(b"\x05".iter()).unwrap();
     });
-    check::<P>(0, |trie| {
+    check::<P>(width, usize::from(width) + 3, |trie| {
       trie.remove_descendants::<[u8], _>(b"".iter()).unwrap();
     });
   }
-  check_both::<ArcKind>();
-  check_both::<RcKind>();
+  // A node with a list of bytes, and one with a table.
+  for width in [12, 20] {
+    check_all::<ArcKind>(width);
+    check_all::<RcKind>(width);
+  }
 }
 
 #[test]
@@ -274,7 +280,7 @@ fn teardown_allocates_nothing() {
 /// a mutator takes the whole way down for each key. Each node has a value, and with
 /// `bushy` also a leaf that comes after the way down.
 pub(super) fn deep<P: Counter>(depth: usize, bushy: bool) -> Root<P, u8, usize, Global> {
-  let label = |c| Label::from_iter_in([c], Global).unwrap();
+  let label = |c| Label::copy_of(&[c], Global).unwrap();
   let leaf = |value| node(Some(value), [], &Global);
   let mut top = leaf(depth);
   for value in (0..depth).rev() {
@@ -284,11 +290,7 @@ pub(super) fn deep<P: Counter>(depth: usize, bushy: bool) -> Root<P, u8, usize, 
     }
     top = node(Some(value), edges, &Global);
   }
-  Root {
-    root: Some(top),
-    len: if bushy { 2 * depth + 1 } else { depth + 1 },
-    alloc: Global,
-  }
+  Root::over(top, Global)
 }
 
 pub(super) fn on_a_small_stack(run: fn()) {
@@ -306,7 +308,7 @@ fn depth_does_not_need_stack() {
     let depth = if cfg!(miri) { 200 } else { 100_000 };
     for bushy in [false, true] {
       let trie = deep::<P>(depth, bushy);
-      assert_eq!(trie.count_values(), trie.len());
+      assert_eq!(trie.len(), if bushy { 2 * depth + 1 } else { depth + 1 });
       assert!(trie.is_canonical());
       let key = vec![0u8; depth];
       assert_eq!(trie.get::<[u8], _>(key.iter()), Some(&depth));

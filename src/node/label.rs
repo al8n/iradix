@@ -1,381 +1,370 @@
-//! Short compressed paths live directly in the edge. Longer paths retain the
-//! raw parts of a vector so both representations can share one allocator.
+//! The components of an edge: in the edge itself if they fit there, else in a buffer.
+//!
+//! In an edge they are [`Parts`], which have no allocator and so cannot free
+//! themselves. In hand they are a [`Label`], which can.
+//!
+//! # What always holds
+//!
+//! - **L1.** The first `len` components are initialized, and nothing behind them is
+//!   read. They lie in the edge itself exactly if `room` is 0, else in a buffer for
+//!   `room` components, and there is room for all of them.
+//! - **L2.** A buffer comes from an allocator of the trie. All of these are clones of one
+//!   [`SharedAllocator`], so each can free what another one has given: [`Label::lend`] asks
+//!   for that, and so does every new node. The callers in `trie/` have no other allocator
+//!   than that of their `Root`.
+//! - **L3.** Both hold whenever foreign code can run: `Clone` and destructors of
+//!   components, iterators, and all functions of the allocator.
 
 use core::{
   alloc::{Allocator, Layout},
-  mem::{ManuallyDrop, MaybeUninit},
+  iter,
+  mem::{self, ManuallyDrop, MaybeUninit},
   ops::Deref,
   ptr::{self, NonNull},
   slice,
 };
-use std::vec::Vec;
 
-use super::store::{NoRoom, reserve, reserve_exact};
+use super::{bytes::is, room::NoRoom};
+use crate::SharedAllocator;
 
-pub(crate) const LABEL_INLINE: usize = 16;
+#[cfg(test)]
+mod tests;
 
-union LabelData<C> {
-  inline: ManuallyDrop<[MaybeUninit<C>; LABEL_INLINE]>,
-  heap: (NonNull<C>, usize),
+/// The most components of a label.
+const MOST: usize = (1 << 31) - 1;
+
+/// Components as they lie in an edge.
+#[repr(C)]
+pub(super) struct Parts<C> {
+  len: u32,
+  /// The components that the buffer has room for. 0: there is no buffer.
+  room: u32,
+  place: Place<C>,
 }
 
-pub(crate) struct Label<C, A: Allocator> {
-  // 0..=LABEL_INLINE is the initialized inline length. Larger values are
-  // vector capacities, including usize::MAX for zero-sized components.
-  cap_or_len: usize,
-  data: LabelData<C>,
-  alloc: ManuallyDrop<A>,
+#[repr(C)]
+union Place<C> {
+  /// This makes the place 16 bytes large. For components that are bytes all of it is
+  /// initialized.
+  bytes: [MaybeUninit<u8>; 16],
+  /// This makes the place large and aligned enough for one component of any type.
+  #[allow(dead_code, reason = "it is there for its size and alignment")]
+  one: ManuallyDrop<MaybeUninit<C>>,
+  buffer: NonNull<C>,
 }
 
-// SAFETY: The label exclusively owns its elements, buffer and allocator.
-unsafe impl<C: Send, A: Allocator + Send> Send for Label<C, A> {}
-// SAFETY: Shared access exposes only shared borrows of elements and allocator.
-unsafe impl<C: Sync, A: Allocator + Sync> Sync for Label<C, A> {}
+// SAFETY: The parts own their components and their buffer, as a vector does.
+unsafe impl<C: Send> Send for Parts<C> {}
+// SAFETY: A shared borrow gives nothing but shared borrows of the components.
+unsafe impl<C: Sync> Sync for Parts<C> {}
 
-struct InlineGuard<'a, C> {
-  slots: &'a mut [MaybeUninit<C>; LABEL_INLINE],
-  written: usize,
-}
+impl<C> Parts<C> {
+  /// How many components fit in the edge itself.
+  pub(super) const INLINE: usize = match size_of::<C>() {
+    0 => MOST,
+    size => size_of::<Place<C>>() / size,
+  };
 
-impl<C> Drop for InlineGuard<'_, C> {
-  fn drop(&mut self) {
-    // SAFETY: Each successful write advances written exactly once.
-    unsafe {
-      ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-        self.slots.as_mut_ptr().cast::<C>(),
-        self.written,
-      ));
-    }
-  }
-}
-
-struct AllocDropGuard<'a, A>(&'a mut ManuallyDrop<A>);
-
-impl<A> Drop for AllocDropGuard<'_, A> {
-  fn drop(&mut self) {
-    // SAFETY: Only the inline drop path installs this guard, exactly once.
-    unsafe { ManuallyDrop::drop(self.0) }
-  }
-}
-
-struct HeapDropGuard<'a, C, A: Allocator> {
-  ptr: NonNull<C>,
-  cap: usize,
-  alloc: &'a mut ManuallyDrop<A>,
-}
-
-impl<C, A: Allocator> Drop for HeapDropGuard<'_, C, A> {
-  fn drop(&mut self) {
-    // SAFETY: Slice drop has released the elements, even on unwind. This
-    // guard alone owns the remaining buffer and the live allocator.
-    unsafe { deallocate_heap(self.ptr, self.cap, self.alloc) }
-  }
-}
-
-// Keep the by-value allocator off the stack while components drop recursively.
-// SAFETY: The parts must describe an empty vector. The allocator slot must
-// be live on entry and must never be read or dropped again.
-#[inline(never)]
-unsafe fn deallocate_heap<C, A: Allocator>(
-  ptr: NonNull<C>,
-  cap: usize,
-  alloc_slot: &mut ManuallyDrop<A>,
-) {
-  // SAFETY: Both Vec and reserve use the same layout for this capacity.
-  // The empty Vec frees the buffer (if C is nonzero-sized) and drops A once.
-  unsafe {
-    let alloc = ManuallyDrop::take(alloc_slot);
-    drop(Vec::from_parts_in(ptr, 0, cap, alloc));
-  }
-}
-
-/// Pushes what is left of an iterator that need not know its length.
-fn push_all<C, A: Allocator>(
-  vec: &mut Vec<C, A>,
-  iter: impl Iterator<Item = C>,
-) -> Result<(), NoRoom> {
-  for item in iter {
-    reserve(vec, 1)?;
-    vec.push(item);
-  }
-  Ok(())
-}
-
-impl<C, A: Allocator> Label<C, A> {
   #[inline]
-  pub(crate) fn new_in(alloc: A) -> Self {
+  const fn new() -> Self {
     Self {
-      cap_or_len: 0,
-      data: LabelData {
-        inline: ManuallyDrop::new([const { MaybeUninit::uninit() }; LABEL_INLINE]),
+      len: 0,
+      room: 0,
+      place: Place {
+        bytes: [MaybeUninit::new(0); 16],
       },
-      alloc: ManuallyDrop::new(alloc),
     }
   }
 
   #[inline]
-  pub(crate) fn with_capacity_in(cap: usize, alloc: A) -> Result<Self, NoRoom> {
-    if cap <= LABEL_INLINE {
-      Ok(Self::new_in(alloc))
-    } else {
-      let mut vec = Vec::new_in(alloc);
-      reserve_exact(&mut vec, cap)?;
-      Ok(Self::from_heap_vec(vec))
-    }
-  }
-
-  #[inline]
-  fn from_heap_vec(vec: Vec<C, A>) -> Self {
-    debug_assert!(vec.capacity() > LABEL_INLINE);
-    let (ptr, len, cap, alloc) = vec.into_parts_with_allocator();
-    Self {
-      cap_or_len: cap,
-      data: LabelData { heap: (ptr, len) },
-      alloc: ManuallyDrop::new(alloc),
-    }
-  }
-
-  pub(crate) fn from_iter_in<I: IntoIterator<Item = C>>(iter: I, alloc: A) -> Result<Self, NoRoom> {
-    let mut iter = iter.into_iter();
-    let lower = iter.size_hint().0;
-    if lower > LABEL_INLINE {
-      let mut vec = Vec::new_in(alloc);
-      reserve_exact(&mut vec, lower)?;
-      // There is room for so many, so this does not grow the vector, and it is faster.
-      vec.extend(iter.by_ref().take(lower));
-      push_all(&mut vec, iter)?;
-      return Ok(Self::from_heap_vec(vec));
-    }
-
-    // Keep alloc separate from the guard. It belongs to the vector as soon
-    // as there is one, also when the vector finds no room or unwinds.
-    let mut slots = [const { MaybeUninit::uninit() }; LABEL_INLINE];
-    let mut guard = InlineGuard {
-      slots: &mut slots,
-      written: 0,
-    };
-    while let Some(item) = iter.next() {
-      if guard.written == LABEL_INLINE {
-        let mut vec = Vec::new_in(alloc);
-        reserve_exact(&mut vec, LABEL_INLINE * 2)?;
-        // SAFETY: All inline slots are initialized. The fresh vector has
-        // sufficient disjoint space. No user code runs during the transfer.
-        unsafe {
-          ptr::copy_nonoverlapping(
-            guard.slots.as_ptr().cast::<C>(),
-            vec.as_mut_ptr(),
-            LABEL_INLINE,
-          );
-          vec.set_len(LABEL_INLINE);
-        }
-        guard.written = 0;
-        vec.push(item);
-        push_all(&mut vec, iter)?;
-        return Ok(Self::from_heap_vec(vec));
-      }
-      guard.slots[guard.written].write(item);
-      guard.written += 1;
-    }
-    let len = core::mem::take(&mut guard.written);
-    drop(guard);
-    Ok(Self {
-      cap_or_len: len,
-      data: LabelData {
-        inline: ManuallyDrop::new(slots),
-      },
-      alloc: ManuallyDrop::new(alloc),
-    })
-  }
-
-  #[inline]
-  pub(crate) fn from_slice_cloned_in(slice: &[C], alloc: A) -> Result<Self, NoRoom>
-  where
-    C: Clone,
-  {
-    if slice.len() <= LABEL_INLINE {
-      return Self::from_iter_in(slice.iter().cloned(), alloc);
-    }
-    let mut vec = Vec::new_in(alloc);
-    reserve_exact(&mut vec, slice.len())?;
-    vec.extend_from_slice(slice);
-    Ok(Self::from_heap_vec(vec))
-  }
-
-  /// A copy of both slices, one behind the other.
-  pub(crate) fn joined_in(first: &[C], second: &[C], alloc: A) -> Result<Self, NoRoom>
-  where
-    C: Clone,
-  {
-    let len = first.len() + second.len();
-    if len <= LABEL_INLINE {
-      return Self::from_iter_in(first.iter().chain(second).cloned(), alloc);
-    }
-    let mut vec = Vec::new_in(alloc);
-    reserve_exact(&mut vec, len)?;
-    vec.extend_from_slice(first);
-    vec.extend_from_slice(second);
-    Ok(Self::from_heap_vec(vec))
-  }
-
-  #[inline]
-  pub(crate) fn try_clone(&self) -> Result<Self, NoRoom>
-  where
-    C: Clone,
-    A: Clone,
-  {
-    Self::from_slice_cloned_in(self.as_slice(), A::clone(&self.alloc))
-  }
-
-  /// Moves the components from `at` on into a label of their own. Until this has
-  /// made the room for them, nothing has moved.
-  pub(crate) fn split_off(&mut self, at: usize) -> Result<Self, NoRoom>
-  where
-    A: Clone,
-  {
-    let count = self.len().checked_sub(at).expect("split behind the end");
-    let mut tail = Self::with_capacity_in(count, A::clone(&self.alloc))?;
-    // SAFETY: Both labels exclusively own their storage, and the fresh one has
-    // room for count components. They change owner with the two lengths.
-    unsafe {
-      let from = self.as_slice().as_ptr().add(at);
-      ptr::copy_nonoverlapping(from, tail.start(), count);
-      self.set_len(at);
-      tail.set_len(count);
-    }
-    Ok(tail)
-  }
-
-  /// Makes room for a suffix without cloning the allocator or any component. The
-  /// old buffer is freed last, when the label has the new one.
-  pub(crate) fn reserve(&mut self, additional: usize) -> Result<(), NoRoom> {
-    let len = self.len();
-    let required = len
-      .checked_add(additional)
-      .expect("label capacity overflow");
-    if size_of::<C>() == 0 {
-      if !self.is_spilled() && required > LABEL_INLINE {
-        // Match Vec's aligned, allocation-free representation for ZSTs.
-        self.data.heap = (NonNull::dangling(), len);
-        self.cap_or_len = usize::MAX;
-      }
-      return Ok(());
-    }
-
-    let capacity = self.cap_or_len.max(LABEL_INLINE);
-    if required <= capacity {
-      return Ok(());
-    }
-    let layout = Layout::array::<C>(required).expect("label capacity overflow");
-    let Ok(ptr) = self.alloc.allocate(layout) else {
-      return Err(NoRoom::new(layout));
-    };
-    let ptr = ptr.cast::<C>();
-    let old = self.is_spilled().then(|| {
-      let layout = Layout::array::<C>(capacity).expect("label capacity overflow");
-      // SAFETY: The capacity tag selects the heap arm.
-      (unsafe { self.data.heap.0 }, layout)
-    });
-    // SAFETY: The fresh allocation is disjoint and holds at least len
-    // elements. They change owner when the tag and the pointer do.
-    unsafe { ptr::copy_nonoverlapping(self.as_slice().as_ptr(), ptr.as_ptr(), len) };
-    self.data.heap = (ptr, len);
-    self.cap_or_len = required;
-    if let Some((old, layout)) = old {
-      // SAFETY: The old buffer came from this allocator with this layout, and its
-      // elements have moved.
-      unsafe { self.alloc.deallocate(old.cast(), layout) };
-    }
-    Ok(())
-  }
-
-  /// Moves all components of `other` behind the own ones, into reserved space.
-  /// `other` keeps its buffer.
-  pub(crate) fn append(&mut self, other: &mut Self) {
-    let len = self.len();
-    let count = other.len();
-    let capacity = self.cap_or_len.max(LABEL_INLINE);
-    assert!(count <= capacity - len);
-    // SAFETY: Both labels exclusively own their storage. Copy only the
-    // initialized prefix into spare space, then transfer drop responsibility
-    // without changing either heap capacity.
-    unsafe {
-      let to = self.start().add(len);
-      ptr::copy_nonoverlapping(other.as_slice().as_ptr(), to, count);
-      self.set_len(len + count);
-      other.set_len(0);
+  fn room(&self) -> usize {
+    match self.room {
+      0 => Self::INLINE,
+      room => room as usize,
     }
   }
 
   /// The place of the first component, there or not.
   #[inline]
-  fn start(&mut self) -> *mut C {
-    if self.is_spilled() {
-      // SAFETY: The capacity tag selects the heap arm.
-      unsafe { self.data.heap.0 }.as_ptr()
+  fn start(&self) -> *const C {
+    if self.room == 0 {
+      (&raw const self.place).cast()
     } else {
-      (&raw mut self.data.inline).cast::<C>()
+      // SAFETY: L1: there is a buffer.
+      unsafe { self.place.buffer }.as_ptr()
     }
   }
 
-  // SAFETY: The caller must own exactly len initialized elements in the active arm.
-  unsafe fn set_len(&mut self, len: usize) {
-    if !self.is_spilled() {
-      self.cap_or_len = len;
+  #[inline]
+  fn start_mut(&mut self) -> *mut C {
+    if self.room == 0 {
+      (&raw mut self.place).cast()
     } else {
-      // SAFETY: The capacity tag selects the heap arm.
-      self.data.heap = (unsafe { self.data.heap.0 }, len);
+      // SAFETY: L1: there is a buffer.
+      unsafe { self.place.buffer }.as_ptr()
     }
   }
 
   #[inline]
-  fn is_spilled(&self) -> bool {
-    self.cap_or_len > LABEL_INLINE
+  pub(super) fn as_slice(&self) -> &[C] {
+    // SAFETY: L1: so many components are initialized there. The place in the edge is
+    // aligned for them, and so is a buffer.
+    unsafe { slice::from_raw_parts(self.start(), self.len as usize) }
   }
 
+  /// A copy, if these are bytes that lie in the edge itself. It needs no room.
   #[inline]
-  pub(crate) fn as_slice(&self) -> &[C] {
-    // SAFETY: The tag selects the active arm. Only the initialized prefix
-    // is exposed, and the vector pointer retains its original provenance.
-    unsafe {
-      let (ptr, len) = if self.is_spilled() {
-        let (ptr, len) = self.data.heap;
-        (ptr.as_ptr().cast_const(), len)
-      } else {
-        ((&raw const self.data.inline).cast::<C>(), self.cap_or_len)
-      };
-      slice::from_raw_parts(ptr, len)
+  pub(super) fn copy_short(&self) -> Option<Self> {
+    // SAFETY: L1. A copy of bytes is a clone of them, and there is no buffer that would
+    // get a second owner.
+    (is::<C, u8>() && self.room == 0).then(|| unsafe { ptr::read(self) })
+  }
+
+  /// No components, and room for so many.
+  #[inline]
+  fn with_room<A: Allocator>(room: usize, alloc: &A) -> Result<Self, NoRoom> {
+    if room <= Self::INLINE {
+      return Ok(Self::new());
+    }
+    assert!(room <= MOST, "a label is too long");
+    let layout = Layout::array::<C>(room).expect("a label is too long");
+    match alloc.allocate(layout) {
+      Ok(buffer) => Ok(Self {
+        len: 0,
+        room: room as u32,
+        place: Place {
+          buffer: buffer.cast(),
+        },
+      }),
+      Err(_) => Err(NoRoom::new(layout)),
     }
   }
 
+  /// Makes room for `more` components behind those that are there. The old buffer is
+  /// freed last, when the new one is in its place.
+  ///
+  /// # Safety
+  ///
+  /// `alloc` is an allocator of the trie (L2).
+  pub(super) unsafe fn reserve<A: Allocator>(
+    &mut self,
+    more: usize,
+    alloc: &A,
+  ) -> Result<(), NoRoom> {
+    let len = self.len as usize;
+    let room = len.checked_add(more).expect("a label is too long");
+    if room <= self.room() {
+      return Ok(());
+    }
+    let mut new = Self::with_room(room, alloc)?;
+    // SAFETY: The new parts have room for the `len` components and more. They move, and
+    // are not looked at in the old place any more.
+    unsafe { ptr::copy_nonoverlapping(self.start(), new.start_mut(), len) };
+    new.len = self.len;
+    let old = mem::replace(self, new);
+    // SAFETY: By the contract, and the components have moved.
+    unsafe { old.free_buffer(alloc) };
+    Ok(())
+  }
+
+  /// Frees the buffer, if there is one, and not the components.
+  ///
+  /// # Safety
+  ///
+  /// `alloc` is an allocator of the trie (L2), and nobody uses the buffer any more.
   #[inline]
-  pub(crate) fn len(&self) -> usize {
-    if self.is_spilled() {
-      // SAFETY: The capacity tag selects the heap arm.
-      unsafe { self.data.heap.1 }
-    } else {
-      self.cap_or_len
+  unsafe fn free_buffer<A: Allocator>(&self, alloc: &A) {
+    if self.room != 0 {
+      let layout = Layout::array::<C>(self.room as usize).expect("it was made with it");
+      // SAFETY: By the contract. L1 and L2: this is the layout that a clone of `alloc`
+      // gave the buffer for.
+      unsafe { alloc.deallocate(self.place.buffer.cast(), layout) };
     }
   }
 
-  /// Stored edges always have at least one initialized component.
+  /// Drops the components and frees the buffer.
+  ///
+  /// # Safety
+  ///
+  /// `alloc` is an allocator of the trie (L2), and nobody uses the parts after this.
   #[inline]
-  pub(crate) fn first_component(&self) -> &C {
-    // SAFETY: Check the active arm's length before borrowing its first slot.
-    unsafe {
-      if self.is_spilled() {
-        let (ptr, len) = self.data.heap;
-        assert!(len != 0, "empty edge label");
-        ptr.as_ref()
-      } else {
-        assert!(self.cap_or_len != 0, "empty edge label");
-        &*(&raw const self.data.inline).cast::<C>()
+  pub(super) unsafe fn destroy<A: Allocator>(&mut self, alloc: &A) {
+    /// Frees the buffer when the components are gone, also if one of them unwinds.
+    struct Buffer<'a, C, A: Allocator>(&'a mut Parts<C>, &'a A);
+
+    impl<C, A: Allocator> Drop for Buffer<'_, C, A> {
+      #[inline]
+      fn drop(&mut self) {
+        // SAFETY: By the contract of `destroy`.
+        unsafe { self.0.free_buffer(self.1) }
       }
     }
+
+    let len = mem::take(&mut self.len) as usize;
+    let parts = Buffer(self, alloc);
+    if mem::needs_drop::<C>() {
+      let components = ptr::slice_from_raw_parts_mut(parts.0.start_mut(), len);
+      // SAFETY: L1: so many components are initialized, and they are dropped once,
+      // because the length is 0 now.
+      unsafe { ptr::drop_in_place(components) }
+    }
+  }
+
+  /// Moves the components of `from` from index `at` on behind the own ones. There must
+  /// be room for them. `from` keeps its buffer.
+  pub(super) fn append(&mut self, from: &mut Self, at: usize) {
+    let (len, end) = (self.len as usize, from.len as usize);
+    let count = end.checked_sub(at).expect("an index in the label");
+    assert!(count <= self.room() - len, "no room in the label");
+    // SAFETY: L1, and there is room for `count` components behind `len`. They change
+    // owner with the two lengths. No foreign code runs in between.
+    unsafe {
+      let source = from.start().add(at);
+      ptr::copy_nonoverlapping(source, self.start_mut().add(len), count);
+    }
+    from.len = at as u32;
+    self.len = (len + count) as u32;
+  }
+}
+
+/// Components in hand, in no edge. The allocator frees them if they stay in hand: a
+/// clone of that of the trie, or a borrow of it.
+pub(crate) struct Label<C, A: Allocator> {
+  parts: Parts<C>,
+  alloc: A,
+}
+
+impl<C, A: Allocator> Label<C, A> {
+  pub(super) fn with_room(room: usize, alloc: A) -> Result<Self, NoRoom> {
+    let parts = Parts::with_room(room, &alloc)?;
+    Ok(Self { parts, alloc })
   }
 
   #[inline]
-  pub(crate) fn is_empty(&self) -> bool {
-    self.len() == 0
+  fn reserve(&mut self, more: usize) -> Result<(), NoRoom> {
+    // SAFETY: L2: a buffer of this label came from its allocator, or from a clone of it.
+    unsafe { self.parts.reserve(more, &self.alloc) }
+  }
+
+  pub(super) fn collect(mut components: impl Iterator<Item = C>, alloc: A) -> Result<Self, NoRoom> {
+    let mut label = Self::with_room(components.size_hint().0, alloc)?;
+    loop {
+      label.fill(&mut components);
+      let room = label.parts.room();
+      if (label.parts.len as usize) < room {
+        return Ok(label);
+      }
+      let Some(component) = components.next() else {
+        return Ok(label);
+      };
+      label.reserve(room)?;
+      label.fill(&mut iter::once(component));
+    }
+  }
+
+  /// Takes components until they end or the room does.
+  #[inline]
+  fn fill(&mut self, components: &mut impl Iterator<Item = C>) {
+    let left = self.parts.room() - self.parts.len as usize;
+    let start = self.parts.start_mut();
+    let len = &mut self.parts.len;
+    components.take(left).for_each(|component| {
+      // SAFETY: L1: there is room for so many behind the components. Each one counts as
+      // soon as it is there, because the iterator can unwind.
+      unsafe { start.add(*len as usize).write(component) };
+      *len += 1;
+    });
+  }
+
+  /// Copies these components behind the own ones. There must be room for them.
+  #[inline]
+  pub(super) fn extend(&mut self, components: &[C])
+  where
+    C: Clone,
+  {
+    let (len, count) = (self.parts.len as usize, components.len());
+    assert!(count <= self.parts.room() - len, "no room in the label");
+    // SAFETY: L1: this is in the label or at its end.
+    let end = unsafe { self.parts.start_mut().add(len) };
+    if is::<C, u8>() {
+      // SAFETY: There is room for `count` bytes, and nobody else has a borrow of it. A
+      // copy of a byte is a clone.
+      unsafe { ptr::copy_nonoverlapping(components.as_ptr(), end, count) };
+      self.parts.len += count as u32;
+      return;
+    }
+    for (i, component) in components.iter().enumerate() {
+      let component = component.clone();
+      // SAFETY: There is room for `count` components. Each one counts as soon as it is
+      // there, because the next clone can unwind.
+      unsafe { end.add(i).write(component) };
+      self.parts.len += 1;
+    }
+  }
+
+  /// Copies of these components, with no more room than they need.
+  #[inline]
+  pub(super) fn copy_of(components: &[C], alloc: A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+  {
+    let mut label = Self::with_room(components.len(), alloc)?;
+    label.extend(components);
+    Ok(label)
+  }
+
+  /// A copy of the label of an edge.
+  #[inline]
+  pub(super) fn copy_of_parts(parts: &Parts<C>, alloc: A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+  {
+    match parts.copy_short() {
+      Some(parts) => Ok(Self { parts, alloc }),
+      None => Self::copy_of(parts.as_slice(), alloc),
+    }
+  }
+
+  /// See [`Parts::append`].
+  #[inline]
+  pub(super) fn append(&mut self, from: &mut Parts<C>, at: usize) {
+    self.parts.append(from, at);
+  }
+
+  /// The same label, that borrows its allocator. `alloc` is that of the trie, and frees
+  /// from here on what its clone has given (L2).
+  #[inline]
+  pub(super) fn lend(self, alloc: &A) -> Label<C, &A>
+  where
+    A: SharedAllocator,
+  {
+    let label = ManuallyDrop::new(self);
+    // SAFETY: Both fields are moved out once, and `label` is not used any more.
+    let (parts, own) = unsafe { (ptr::read(&label.parts), ptr::read(&label.alloc)) };
+    // The parts have an owner again before the allocator goes, which can unwind.
+    let lent = Label { parts, alloc };
+    drop(own);
+    lent
+  }
+}
+
+impl<'a, C, A: Allocator> Label<C, &'a A> {
+  /// The parts, for an edge. Whoever takes them has to free them.
+  #[inline]
+  pub(super) fn into_parts(self) -> (Parts<C>, &'a A) {
+    let label = ManuallyDrop::new(self);
+    // SAFETY: The parts are moved out once, and `label` is not used any more.
+    (unsafe { ptr::read(&label.parts) }, label.alloc)
+  }
+
+  /// The label of an edge that is not in a node any more.
+  ///
+  /// # Safety
+  ///
+  /// `alloc` is an allocator of the trie (L2), and `parts` have no other owner.
+  #[inline]
+  pub(super) unsafe fn from_parts(parts: Parts<C>, alloc: &'a A) -> Self {
+    Self { parts, alloc }
   }
 }
 
@@ -384,35 +373,14 @@ impl<C, A: Allocator> Deref for Label<C, A> {
 
   #[inline]
   fn deref(&self) -> &[C] {
-    self.as_slice()
+    self.parts.as_slice()
   }
 }
 
 impl<C, A: Allocator> Drop for Label<C, A> {
+  #[inline]
   fn drop(&mut self) {
-    let cap_or_len = core::mem::take(&mut self.cap_or_len);
-    if cap_or_len <= LABEL_INLINE {
-      let _guard = AllocDropGuard(&mut self.alloc);
-      // SAFETY: The old tag is the initialized inline length. Slice drop
-      // also drops the remaining elements if one destructor panics.
-      unsafe {
-        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-          (&raw mut self.data.inline).cast::<C>(),
-          cap_or_len,
-        ));
-      }
-    } else {
-      // SAFETY: The old tag selects the heap arm. The first len elements
-      // are initialized and the pointer is aligned even for ZSTs.
-      unsafe {
-        let (ptr, len) = self.data.heap;
-        let _guard = HeapDropGuard {
-          ptr,
-          cap: cap_or_len,
-          alloc: &mut self.alloc,
-        };
-        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len));
-      }
-    }
+    // SAFETY: L2, and this is the end of the parts.
+    unsafe { self.parts.destroy(&self.alloc) }
   }
 }

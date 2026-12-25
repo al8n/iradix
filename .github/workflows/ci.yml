@@ -220,6 +220,46 @@ jobs:
           LOOM_MAX_PREEMPTIONS: 3
         run: cargo test --release --lib interleavings
 
+  # The whole test suite without an instrumented compiler: what the optimizer has made
+  # of the unsafe code.
+  valgrind:
+    name: valgrind (${{ matrix.os }})
+    strategy:
+      # What one CPU says does not hold for the other.
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-valgrind-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-valgrind-
+      - name: Install Rust
+        run: rustup update stable && rustup default stable
+      - name: Install Valgrind
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+      # Invalid accesses, double frees and leaks, but no values that are not initialised.
+      # Optimized code can test the payload of an `Option` before its tag. That of a `None`
+      # decides nothing then, but Memcheck cannot know that. Miri and the memory sanitizer
+      # look for such values.
+      - name: Memcheck
+        env:
+          PROPTEST_CASES: 16
+        run: |
+          triple="$(rustc -vV | sed -n 's/^host: //p' | tr 'a-z-' 'A-Z_')"
+          export "CARGO_TARGET_${triple}_RUNNER=valgrind --quiet --error-exitcode=1 --undef-value-errors=no --leak-check=full --errors-for-leak-kinds=definite"
+          cargo test --release --all-features --lib --tests
+
   # Ten minutes of random edits against a model, when the node changes.
   fuzz:
     name: fuzz
@@ -247,7 +287,9 @@ jobs:
         run: cargo install cargo-fuzz
       - name: Fuzz
         if: steps.node.outputs.changes == 'true'
-        run: cargo fuzz run ops -- -max_total_time=600 -max_len=4096
+        run: |
+          cargo fuzz run ops -- -max_total_time=300 -max_len=4096
+          cargo fuzz run nodes -- -max_total_time=300 -max_len=4096
 
   miri-tb:
     name: miri-tb-${{ matrix.target }}
@@ -334,6 +376,7 @@ jobs:
       - test
       - sanitizer
       - loom
+      - valgrind
       - miri-tb
       - miri-sb
     steps:
