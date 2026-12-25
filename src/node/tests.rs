@@ -1,6 +1,7 @@
 //! Tests of the trie as a whole, and what the tests of its parts share.
 
 use super::{RcKind, Root};
+use crate::SharedAllocator;
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::Cell,
@@ -122,6 +123,10 @@ unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
     );
   }
 }
+
+// SAFETY: All clones delegate to System, and share their numbers. One can unwind, which the
+// trait forbids: a trie stays right even then, and the tests check that.
+unsafe impl<const N: usize> SharedAllocator for StatefulAlloc<N> {}
 
 /// Counts its drops. The clone of number 3 unwinds, and the drop of the number that it
 /// is told.

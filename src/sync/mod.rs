@@ -30,7 +30,7 @@ use core::{
 };
 
 use crate::{
-  RadixKey,
+  RadixKey, SharedAllocator,
   node::{
     ArcKind, DebugIter, ExactRevValueIter, ExactValueIter, RangeIter, RevRangeIter, RevValueIter,
     Root, SliceIter, ValueIter, collect_in, materialize_bound, or_abort,
@@ -42,9 +42,9 @@ use crate::{
 ///
 /// Keys decompose into stored components `C` via [`RadixKey`]. The allocator
 /// `A` defaults to `Global`. [`Radix::new_in`] selects the allocator for nodes,
-/// labels, traversal state, reconstructed keys and drained values. Cloning a
-/// snapshot or allocating a buffer requires `A: Clone`. Exact lookups and
-/// longest-prefix matches only borrow the trie.
+/// labels, traversal state, reconstructed keys and drained values. Edits and
+/// snapshots require `A:` [`SharedAllocator`], and reads that allocate a buffer
+/// `A: Clone`. Exact lookups and longest-prefix matches only borrow the trie.
 ///
 /// A `Radix` never mutates in place. A [`clone`](Clone::clone) is O(1) and shares
 /// all structure with the original; a committed edit produces a *new* tree that
@@ -90,7 +90,7 @@ pub struct Radix<C, V, A: Allocator = Global> {
 }
 
 // O(1) clone — no `V: Clone` (the pointer is bumped, values are not touched).
-impl<C, V, A: Allocator + Clone> Clone for Radix<C, V, A> {
+impl<C, V, A: SharedAllocator> Clone for Radix<C, V, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -116,8 +116,15 @@ impl<C, V> Radix<C, V, Global> {
 
 impl<C, V, A: Allocator> Radix<C, V, A> {
   /// Creates an empty trie with the given allocator. Storage is allocated on first insertion.
+  ///
+  /// It has to be a [`SharedAllocator`], because the trie frees with one clone of it what
+  /// another one has given. Every allocator can be used by reference, as in
+  /// `Radix::new_in(&arena)`. The trait has an [example](SharedAllocator#examples) of that.
   #[inline]
-  pub const fn new_in(alloc: A) -> Self {
+  pub const fn new_in(alloc: A) -> Self
+  where
+    A: SharedAllocator,
+  {
     Self {
       inner: Root::new_in(alloc),
     }
@@ -150,7 +157,7 @@ impl<C, V, A: Allocator> Radix<C, V, A> {
   #[must_use = "a Txn is an owned working copy with no effect until commit"]
   pub fn txn(&self) -> Txn<C, V, A>
   where
-    A: Clone,
+    A: SharedAllocator,
   {
     Txn {
       working: self.inner.clone(),
@@ -714,7 +721,7 @@ impl<C: Ord, V, A: Allocator + Clone> Txn<C, V, A> {
   }
 }
 
-impl<C, V, A: Allocator + Clone> Txn<C, V, A>
+impl<C, V, A: SharedAllocator> Txn<C, V, A>
 where
   C: Ord + Clone,
   V: Clone,

@@ -2,7 +2,10 @@
 //!
 //! `RUSTFLAGS="--cfg loom" cargo test --release --lib interleavings`
 
-use crate::sync::{Radix, Txn};
+use crate::{
+  SharedAllocator,
+  sync::{Radix, Txn},
+};
 use core::{
   alloc::{AllocError, Allocator, Layout},
   ptr::NonNull,
@@ -40,6 +43,9 @@ unsafe impl Allocator for Live {
     self.0.fetch_sub(1, SeqCst);
   }
 }
+
+// SAFETY: All clones go to Global.
+unsafe impl SharedAllocator for Live {}
 
 /// The node at "a" has a value and two children.
 fn sample(live: &Live) -> Radix<u8, u32, Live> {
