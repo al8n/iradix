@@ -41,7 +41,7 @@ use super::{
   Root,
   walk::{Off, Step, find, rest_of},
 };
-use crate::RadixKey;
+use crate::{RadixKey, SharedAllocator};
 
 /// Room for the edges of a first node. A trie seldom stays at one edge.
 const FIRST_ROOM: usize = 4;
@@ -99,7 +99,7 @@ fn follow<'n, P: Counter, C, V, A: Allocator>(
 /// Copies the shared nodes from `link` down along `path`. `last` makes the copy of
 /// the one at the end, with the change in it. The copies hang in a chain of their
 /// own until all of them are there. Gives back the old link.
-fn carry<P: Counter, C: Clone, V: Clone, A: Allocator + Clone>(
+fn carry<P: Counter, C: Clone, V: Clone, A: SharedAllocator>(
   link: &mut Link<P, C, V, A>,
   path: &[u32],
   alloc: &A,
@@ -122,7 +122,7 @@ enum Gap<C, A: Allocator> {
   Split(usize, usize, Label<C, A>),
 }
 
-impl<C: Ord + Clone, A: Allocator + Clone> Gap<C, A> {
+impl<C: Ord + Clone, A: SharedAllocator> Gap<C, A> {
   fn new<'k, K, I>(off: Off, key: &mut Peekable<I>, alloc: &A) -> Result<Self, NoRoom>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
@@ -186,7 +186,7 @@ impl<C: Ord + Clone, A: Allocator + Clone> Gap<C, A> {
 }
 
 /// The first node of a trie, for the key whose components are `rest`.
-fn first_node<P: Counter, C: Clone, V, A: Allocator + Clone>(
+fn first_node<P: Counter, C: Clone, V, A: SharedAllocator>(
   rest: Label<C, A>,
   value: V,
   alloc: &A,
@@ -335,7 +335,7 @@ impl<'t, 'a, P: Counter, C, V, A: Allocator> Removal<'t, 'a, P, C, V, A> {
   }
 }
 
-impl<'t, P: Counter, C: Clone, V, A: Allocator + Clone> Place<'t, P, C, V, A> {
+impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
   #[inline]
   fn link(&mut self) -> &mut Link<P, C, V, A> {
     match self {
@@ -382,7 +382,7 @@ impl<'t, P: Counter, C: Clone, V, A: Allocator + Clone> Place<'t, P, C, V, A> {
   }
 }
 
-impl<P: Counter, C: Clone, V: Clone, A: Allocator + Clone> Place<'_, P, C, V, A> {
+impl<P: Counter, C: Clone, V: Clone, A: SharedAllocator> Place<'_, P, C, V, A> {
   /// Takes the value out of the node at the end of `path`, below the shared node
   /// here. Everything that a snapshot has stays as it is.
   fn remove_below<'a>(
@@ -450,7 +450,7 @@ where
   K: RadixKey + ?Sized + 'k,
   I: Iterator<Item = K::Component<'k>>,
   P: Counter,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   if key.peek().is_none() {
     return Ok(Spot::Here(Place::Root(root)));
@@ -487,7 +487,7 @@ where
   K: RadixKey + ?Sized + 'k,
   I: Iterator<Item = K::Component<'k>>,
   P: Counter,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   let mut path = Path::new_in(alloc);
   let mut node = place.link().node();
@@ -558,7 +558,7 @@ where
   C: Ord + Clone,
   V: Clone,
   P: Counter,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   /// Puts `value` at `key`, and gives back the value that was there. Of the key only
   /// the components are cloned that are stored.
@@ -935,7 +935,7 @@ where
 }
 
 /// A copy of a node that keeps its value and loses its edges.
-fn bare_copy<P: Counter, C, V: Clone, A: Allocator + Clone>(
+fn bare_copy<P: Counter, C, V: Clone, A: SharedAllocator>(
   link: &Link<P, C, V, A>,
   alloc: &A,
 ) -> Result<Link<P, C, V, A>, NoRoom> {

@@ -7,7 +7,7 @@ use super::super::{
   count::Counter,
   room::NoRoom,
 };
-use crate::RadixKey;
+use crate::{RadixKey, SharedAllocator};
 
 /// Where a key leads from a node.
 pub(super) enum Step {
@@ -93,7 +93,7 @@ pub(super) fn rest_of<'k, K, I, A>(
 where
   K: RadixKey + ?Sized + 'k,
   I: Iterator<Item = K::Component<'k>>,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   Label::collect(key.map(K::to_owned), alloc.clone())
 }

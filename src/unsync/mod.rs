@@ -14,7 +14,7 @@ use core::{
 };
 
 use crate::{
-  RadixKey,
+  RadixKey, SharedAllocator,
   node::{
     DebugIter, ExactRevValueIter, ExactValueIter, RangeIter, RcKind, RevRangeIter, RevValueIter,
     Root, SliceIter, ValueIter, collect_in, materialize_bound, or_abort,
@@ -25,9 +25,9 @@ use crate::{
 ///
 /// Keys decompose into stored components `C` via [`RadixKey`]. The allocator
 /// `A` defaults to `Global`. [`Radix::new_in`] selects the allocator for nodes,
-/// labels, traversal state, reconstructed keys and drained values. Cloning a
-/// snapshot or allocating a buffer requires `A: Clone`. Exact lookups and
-/// longest-prefix matches only borrow the trie.
+/// labels, traversal state, reconstructed keys and drained values. Edits and
+/// snapshots require `A:` [`SharedAllocator`], and reads that allocate a buffer
+/// `A: Clone`. Exact lookups and longest-prefix matches only borrow the trie.
 ///
 /// Every mutation produces a logically new trie. A [`clone`](Clone::clone) is
 /// O(1) and shares all structure with the original; a write copies only the path
@@ -49,7 +49,7 @@ pub struct Radix<C, V, A: Allocator = Global> {
 }
 
 // O(1) clone — no `V: Clone` (the pointer is bumped, values are not touched).
-impl<C, V, A: Allocator + Clone> Clone for Radix<C, V, A> {
+impl<C, V, A: SharedAllocator> Clone for Radix<C, V, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -75,8 +75,15 @@ impl<C, V> Radix<C, V, Global> {
 
 impl<C, V, A: Allocator> Radix<C, V, A> {
   /// Creates an empty trie with the given allocator. Storage is allocated on first insertion.
+  ///
+  /// It has to be a [`SharedAllocator`], because the trie frees with one clone of it what
+  /// another one has given. Every allocator can be used by reference, as in
+  /// `Radix::new_in(&arena)`. The trait has an [example](SharedAllocator#examples) of that.
   #[inline]
-  pub const fn new_in(alloc: A) -> Self {
+  pub const fn new_in(alloc: A) -> Self
+  where
+    A: SharedAllocator,
+  {
     Self {
       inner: Root::new_in(alloc),
     }
@@ -437,7 +444,7 @@ where
   }
 }
 
-impl<C, V, A: Allocator + Clone> Radix<C, V, A>
+impl<C, V, A: SharedAllocator> Radix<C, V, A>
 where
   C: Ord + Clone,
   V: Clone,

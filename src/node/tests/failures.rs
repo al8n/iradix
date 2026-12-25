@@ -2,7 +2,7 @@
 //! one, and key types that lie.
 
 use crate::{
-  RadixKey,
+  RadixKey, SharedAllocator,
   node::{Link, RcKind, Root, count::Counter, room::NoRoom},
 };
 use core::{
@@ -187,6 +187,10 @@ unsafe impl Allocator for Alloc {
     LIVE_BLOCKS.set(LIVE_BLOCKS.get() - 1);
   }
 }
+
+// SAFETY: All clones go to Global. One can unwind, which the trait forbids: an edit has to
+// leave the trie as it was even then.
+unsafe impl SharedAllocator for Alloc {}
 
 fn assert_nothing_lives() {
   assert_eq!((LIVE_BLOCKS.get(), LIVE_ITEMS.get()), (0, 0));

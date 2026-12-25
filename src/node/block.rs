@@ -32,9 +32,10 @@
 //!   as a whole, and a list of other components below `len`. A block without room has
 //!   none, and no place for edges, and nobody looks for them.
 //! - **I4.** The value is there exactly if its bit is set.
-//! - **I5.** All allocators of a trie are clones of one, so each can free what another
-//!   one has given. Where a function takes an allocator, `trie/` gives it that of its
-//!   `Root`.
+//! - **I5.** All allocators of a trie are clones of one [`SharedAllocator`]: that is what
+//!   [`Link::with_room`] asks for, and no node comes from anywhere else. So each of them can
+//!   free what another one has given, and a label stays valid while the block of its node
+//!   has one. Where a function takes an allocator, `trie/` gives it that of its `Root`.
 //! - **I6.** A block is changed only through a `&mut Link` that is the only link to it,
 //!   and all functions that do so assert it. They also check every index and length
 //!   that they are given.
@@ -61,7 +62,7 @@ use super::{
   label::Parts,
   room::NoRoom,
 };
-use crate::RadixKey;
+use crate::{RadixKey, SharedAllocator};
 
 #[cfg(test)]
 mod tests;
@@ -138,7 +139,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
   #[inline]
   pub(crate) fn leaf(label: Label<C, A>, value: V, alloc: &'a A) -> Result<Self, NoRoom>
   where
-    A: Clone,
+    A: SharedAllocator,
   {
     let label = label.lend(alloc);
     let child = Link::leaf(value, alloc)?;
@@ -147,7 +148,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
 
   /// To this node.
   #[cfg(test)]
-  pub(super) fn to(label: Label<C, A>, child: Link<P, C, V, A>, alloc: &'a A) -> Self {
+  pub(super) fn to(label: Label<C, A>, child: Link<P, C, V, A>, alloc: &'a A) -> Self
+  where
+    A: SharedAllocator,
+  {
     Self::new(label.lend(alloc), child)
   }
 
@@ -188,7 +192,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
   ) -> Result<Self, NoRoom>
   where
     C: Ord + Clone,
-    A: Clone,
+    A: SharedAllocator,
   {
     let Middle { mut link, edges } = Middle::new(edge, n, rest, value, alloc)?;
     let (head, tail) = edge.label().split_at(n);
@@ -231,7 +235,7 @@ struct MiddleEdges<'a, P: Counter, C, V, A: Allocator> {
 
 type NewEdge<'a, P, C, V, A> = (Loose<'a, P, C, V, A>, First<C>);
 
-impl<'a, P: Counter, C: Clone, V, A: Allocator + Clone> Middle<'a, P, C, V, A> {
+impl<'a, P: Counter, C: Clone, V, A: SharedAllocator> Middle<'a, P, C, V, A> {
   /// For the place after `n` components of `edge`.
   fn new(
     edge: &Edge<P, C, V, A>,
@@ -813,7 +817,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   /// A node without a value and without edges, with room for this many edges.
   pub(crate) fn with_room(room: usize, alloc: &A) -> Result<Self, NoRoom>
   where
-    A: Clone,
+    A: SharedAllocator,
   {
     let alloc = alloc.clone();
     let block = Block::<P, C, V, A>::allocate(room, &alloc)?;
@@ -828,7 +832,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   /// A node that has only a value.
   pub(crate) fn leaf(value: V, alloc: &A) -> Result<Self, NoRoom>
   where
-    A: Clone,
+    A: SharedAllocator,
   {
     let mut link = Self::with_room(0, alloc)?;
     link.replace_value(Some(value));
@@ -845,7 +849,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   ) -> Result<Self, NoRoom>
   where
     C: Clone,
-    A: Clone,
+    A: SharedAllocator,
   {
     let edges = self.node().edges();
     // What a table has to follow. An edge in the place of another one begins like it.
@@ -941,8 +945,8 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   pub(crate) fn reserve_label(&mut self, i: usize, more: usize) -> Result<(), NoRoom> {
     let block = self.block();
     let edge = self.edge_mut(i);
-    // SAFETY: The allocator is another place in the block than the edges, and it is
-    // that of the trie.
+    // SAFETY: The allocator is another place in the block than the edges, and it is one of
+    // the trie (I5).
     unsafe { edge.parts.reserve(more, block.alloc().as_ref()) }
   }
 
@@ -1019,7 +1023,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   ) -> Result<(), NoRoom>
   where
     C: Ord + Clone,
-    A: Clone,
+    A: SharedAllocator,
   {
     let edge = self.edge_mut(i);
     let Middle { link, edges } = Middle::new(edge, n, rest, value, alloc)?;
@@ -1510,7 +1514,7 @@ struct Dying<'a, C, A: Allocator>(&'a mut Parts<C>, &'a A);
 impl<C, A: Allocator> Drop for Dying<'_, C, A> {
   #[inline]
   fn drop(&mut self) {
-    // SAFETY: Whoever makes this hands over the parts, with the allocator of the trie
+    // SAFETY: Whoever makes this hands over the parts, with an allocator of the trie
     // (I5).
     unsafe { self.0.destroy(self.1) }
   }

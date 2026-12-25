@@ -15,6 +15,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **BREAKING:** `new_in`, snapshots and edits ask for a `SharedAllocator`. This new trait
+  is for an allocator whose clones are the same allocator: a trie frees with one of them
+  what another one has given, and `Allocator + Clone` does not promise that this is right.
+  `Global` is such an allocator, and `System` is one with the feature `std`. Every other
+  one can be used by reference, `Radix::new_in(&arena)`, or in an `Rc` or an `Arc`.
 - An edit copies each node that a snapshot shares once, with the change already in the
   copy. A removal under a snapshot allocates between a third and an eighth of what it
   did, and an insertion moves the halves of a label that it splits.
@@ -24,8 +29,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it loses edges.
 - Everything that can fail in an edit comes before the first change, the allocator's
   calls too.
-- `sync::Radix::new` and `new_in` are `const` in every build, and `new_in` and
-  `Txn::commit` ask for nothing more than `A: Allocator`.
+- `sync::Radix::new` and `new_in` are `const` in every build, and `Txn::commit` asks for
+  nothing more than `A: Allocator`.
 - No feature brings a dependency any more: `std` and `alloc` are left.
 - The values of a trie that is dropped go in another order. It was never promised.
 
