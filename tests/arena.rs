@@ -4,6 +4,7 @@
 use core::{
   alloc::{AllocError, Allocator, Layout},
   array,
+  fmt::Debug,
   marker::PhantomData,
   ptr::NonNull,
   sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -113,7 +114,13 @@ const _: () = {
   assert!(!Is::<Arena>::SHARED && !Is::<Box<Arena>>::SHARED);
 };
 
-type Trie<A> = unsync::Radix<u8, Box<usize>, A>;
+type Trie<V, A> = unsync::Radix<u8, V, A>;
+
+/// The value of key `i` is made of `i`.
+trait Value: From<usize> + Clone + PartialEq + Debug {}
+
+impl Value for usize {}
+impl Value for Box<usize> {}
 
 const KEYS: usize = 5;
 
@@ -127,8 +134,8 @@ fn key(i: usize) -> Vec<u8> {
   }
 }
 
-/// Some orders of the keys: from each of them on, with each step. There are all keys in each
-/// order, because their number is a prime.
+/// Some orders of the keys: from each of them on, with each step. All keys are in each order,
+/// because their number is a prime.
 fn orders() -> impl Iterator<Item = [usize; KEYS]> {
   let orders = (0..KEYS)
     .flat_map(|first| (1..KEYS).map(move |step| array::from_fn(|i| (first + i * step) % KEYS)));
@@ -137,32 +144,31 @@ fn orders() -> impl Iterator<Item = [usize; KEYS]> {
 
 /// Puts all keys in, which splits labels. With `shares` there is a snapshot before each
 /// edit, so that the edit copies them.
-fn fill<A: SharedAllocator>(trie: &mut Trie<A>, order: [usize; KEYS], shares: bool) {
+fn fill<V: Value, A: SharedAllocator>(trie: &mut Trie<V, A>, order: [usize; KEYS], shares: bool) {
   let mut snapshots = Vec::new();
   for i in order {
     snapshots.extend(shares.then(|| trie.clone()));
-    assert_eq!(trie.insert(&key(i), Box::new(i)), None);
+    assert_eq!(trie.insert(&key(i), V::from(i)), None);
   }
   assert_eq!(trie.len(), KEYS);
   assert!(snapshots.iter().map(Trie::len).eq(0..snapshots.len()));
 }
 
 /// Takes all keys out again, which joins labels.
-fn empty<A: SharedAllocator>(trie: &mut Trie<A>, order: [usize; KEYS], shares: bool) {
+fn empty<V: Value, A: SharedAllocator>(trie: &mut Trie<V, A>, order: [usize; KEYS], shares: bool) {
   let mut snapshots = Vec::new();
   for i in order {
     snapshots.extend(shares.then(|| trie.clone()));
-    assert_eq!(trie.remove(&key(i)), Some(Box::new(i)));
+    assert_eq!(trie.remove(&key(i)), Some(V::from(i)));
   }
   assert!(trie.is_empty());
   let lens = (1..=KEYS).rev().take(snapshots.len());
   assert!(snapshots.iter().map(Trie::len).eq(lens));
 }
 
-#[test]
-fn every_arena_gets_back_what_it_has_given() {
+fn check_two_arenas<V: Value>() {
   let arenas = [Arena::default(), Arena::default()];
-  let mut tries = arenas.each_ref().map(Trie::new_in);
+  let mut tries = arenas.each_ref().map(Trie::<V, _>::new_in);
   for way_in in orders() {
     for way_out in orders() {
       for shares in [false, true] {
@@ -196,10 +202,16 @@ fn every_arena_gets_back_what_it_has_given() {
 }
 
 #[test]
+fn every_arena_gets_back_what_it_has_given() {
+  check_two_arenas::<usize>();
+  check_two_arenas::<Box<usize>>();
+}
+
+#[test]
 fn a_trie_keeps_its_arena() {
   let arena = Rc::new(Arena::default());
   let log = arena.log.clone();
-  let mut trie = Trie::new_in(arena.clone());
+  let mut trie = Trie::<Box<usize>, _>::new_in(arena.clone());
   fill(&mut trie, [3, 1, 4, 0, 2], false);
   // The first handle goes, and then the version that has asked for all these blocks.
   drop(arena);
