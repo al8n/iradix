@@ -3,56 +3,87 @@
 use super::teardown::{deep, on_a_small_stack};
 use crate::node::{ArcKind, Link, RcKind, Root, count::Counter};
 use core::cell::Cell;
-use std::{alloc::Global, collections::BTreeMap, vec, vec::Vec};
+use std::{alloc::Global, collections::BTreeMap, string::String, vec, vec::Vec};
 
-type Trie = Root<RcKind, u8, u32, Global>;
+type Trie<V> = Root<RcKind, u8, V, Global>;
 
 /// All nodes, by their keys.
-fn nodes(trie: &Trie) -> BTreeMap<Vec<u8>, Link<RcKind, u8, u32, Global>> {
+fn nodes<V>(trie: &Trie<V>) -> BTreeMap<Vec<u8>, Link<RcKind, u8, V, Global>> {
   let mut found = BTreeMap::new();
   let mut waiting: Vec<_> = trie.link().map(|link| (vec![], link)).into_iter().collect();
   while let Some((key, link)) = waiting.pop() {
     for edge in link.node().edges() {
-      waiting.push(([key.as_slice(), edge.label()].concat(), edge.child()));
+      if let Some(child) = edge.child() {
+        waiting.push(([key.as_slice(), edge.label()].concat(), child));
+      }
     }
     found.insert(key, link.clone());
   }
   found
 }
 
-fn insert(trie: &mut Trie, key: &[u8]) {
-  let _ = trie.insert::<[u8], _>(key.iter(), 99).unwrap();
+fn insert<V: Clone + Default>(trie: &mut Trie<V>, key: &[u8]) {
+  let _ = trie.insert::<[u8], _>(key.iter(), V::default()).unwrap();
 }
 
-fn remove(trie: &mut Trie, key: &[u8]) {
+fn remove<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
   let _ = trie.remove::<[u8], _>(key.iter()).unwrap();
 }
 
-fn take_out(trie: &mut Trie, key: &[u8]) {
+fn take_out<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
   trie
     .upsert_with::<[u8], _, _>(key.iter(), |_| None)
     .unwrap();
 }
 
-fn remove_descendants(trie: &mut Trie, key: &[u8]) {
+fn replace<V: Clone + Default>(trie: &mut Trie<V>, key: &[u8]) {
+  let value = |_| Some(V::default());
+  trie.upsert_with::<[u8], _, _>(key.iter(), value).unwrap();
+}
+
+fn remove_descendants<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
   trie.remove_descendants::<[u8], _>(key.iter()).unwrap();
 }
 
-fn delete_prefix(trie: &mut Trie, key: &[u8]) {
+fn delete_prefix<V: Clone>(trie: &mut Trie<V>, key: &[u8]) {
   trie.delete_prefix::<[u8], _>(key.iter()).unwrap();
 }
 
-/// A snapshot shares all nodes at first. After an edit it shares all but those on the
-/// way to the change, and an edit that changes nothing copies nothing.
+/// An edit, its key, and the nodes that are new after it.
+type Case<V> = (
+  fn(&mut Trie<V>, &[u8]),
+  &'static [u8],
+  &'static [&'static [u8]],
+);
+
+/// A snapshot shares all nodes at first. After an edit it shares all but the new ones.
+fn check_copies<V: Clone + Default>(cases: &[Case<V>]) {
+  let keys: [&[u8]; 8] = [b"a", b"ab", b"abc", b"abd", b"b", b"bcd", b"bce", b"longer"];
+  for (edit, key, expected) in cases {
+    let mut trie = Trie::<V>::new_in(Global);
+    for key in keys {
+      insert(&mut trie, key);
+    }
+    let snapshot = trie.clone();
+    let before = nodes(&trie);
+    edit(&mut trie, key);
+    let after = nodes(&trie);
+    let new: Vec<_> = after
+      .iter()
+      .filter(|(key, link)| before.get(*key).is_none_or(|old| !old.ptr_eq(link)))
+      .map(|(key, _)| key)
+      .collect();
+    assert_eq!(new, *expected, "at {key:?}");
+    assert!(trie.is_canonical());
+    drop(snapshot);
+  }
+}
+
+/// All nodes are shared but those on the way to the change, and an edit that changes
+/// nothing copies nothing.
 #[test]
 fn an_edit_copies_the_way_down_and_nothing_else() {
-  /// An edit, its key, and the nodes that are new after it.
-  type Case = (
-    fn(&mut Trie, &[u8]),
-    &'static [u8],
-    &'static [&'static [u8]],
-  );
-  let cases: &[Case] = &[
+  check_copies::<String>(&[
     (remove, b"x", &[]),
     (remove, b"bc", &[]),
     (remove, b"abcx", &[]),
@@ -62,6 +93,7 @@ fn an_edit_copies_the_way_down_and_nothing_else() {
     (delete_prefix, b"abx", &[]),
     (insert, b"", &[b""]),
     (insert, b"ab", &[b"", b"a", b"ab"]),
+    (replace, b"abc", &[b"", b"a", b"ab", b"abc"]),
     (insert, b"bc", &[b"", b"b", b"bc"]),
     (insert, b"abx", &[b"", b"a", b"ab", b"abx"]),
     (insert, b"abcd", &[b"", b"a", b"ab", b"abc", b"abcd"]),
@@ -81,26 +113,39 @@ fn an_edit_copies_the_way_down_and_nothing_else() {
     (remove_descendants, b"b", &[b"", b"b"]),
     (delete_prefix, b"bc", &[b"", b"b"]),
     (delete_prefix, b"lo", &[b""]),
-  ];
-  let keys: [&[u8]; 8] = [b"a", b"ab", b"abc", b"abd", b"b", b"bcd", b"bce", b"longer"];
-  for (edit, key, expected) in cases {
-    let mut trie = Trie::new_in(Global);
-    for key in keys {
-      insert(&mut trie, key);
-    }
-    let snapshot = trie.clone();
-    let before = nodes(&trie);
-    edit(&mut trie, key);
-    let after = nodes(&trie);
+  ]);
+}
 
-    let is_new = |(key, link): &(&Vec<u8>, &Link<_, _, _, _>)| {
-      before.get(*key).is_none_or(|old| !old.ptr_eq(link))
-    };
-    let new: Vec<_> = after.iter().filter(is_new).map(|(key, _)| key).collect();
-    assert_eq!(new, *expected, "at {key:?}");
-    assert!(trie.is_canonical());
-    drop(snapshot);
-  }
+/// Without a node of its own for a value at the end of a key.
+#[test]
+fn an_edit_copies_no_node_for_a_plain_value() {
+  check_copies::<u32>(&[
+    (remove, b"bc", &[]),
+    (remove, b"abcx", &[]),
+    (take_out, b"longerx", &[]),
+    (remove_descendants, b"abc", &[]),
+    (insert, b"abc", &[b"", b"a", b"ab"]),
+    (replace, b"abc", &[b"", b"a", b"ab"]),
+    (replace, b"longer", &[b""]),
+    (insert, b"abx", &[b"", b"a", b"ab"]),
+    // The value of `abc` gets a node, because a key goes on behind it.
+    (insert, b"abcd", &[b"", b"a", b"ab", b"abc"]),
+    (replace, b"abcd", &[b"", b"a", b"ab", b"abc"]),
+    (insert, b"longe", &[b"", b"longe"]),
+    (insert, b"lonx", &[b"", b"lon"]),
+    (remove, b"ab", &[b"", b"a", b"ab"]),
+    (remove, b"abc", &[b"", b"a", b"ab"]),
+    (take_out, b"abc", &[b"", b"a", b"ab"]),
+    (remove, b"longer", &[b""]),
+    (remove, b"a", &[b""]),
+    (remove, b"bcd", &[b"", b"b"]),
+    // A node that is left with its value alone goes, and the value into the edge.
+    (delete_prefix, b"ab", &[b""]),
+    (delete_prefix, b"bc", &[b""]),
+    (remove_descendants, b"b", &[b""]),
+    (remove_descendants, b"ab", &[b"", b"a"]),
+    (delete_prefix, b"lo", &[b""]),
+  ]);
 }
 
 /// What an edit has copied is ours, so the next one on the same way changes it in place.

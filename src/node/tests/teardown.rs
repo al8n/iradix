@@ -281,16 +281,21 @@ fn teardown_allocates_nothing() {
 /// `bushy` also a leaf that comes after the way down.
 pub(super) fn deep<P: Counter>(depth: usize, bushy: bool) -> Root<P, u8, usize, Global> {
   let label = |c| Label::copy_of(&[c], Global).unwrap();
-  let leaf = |value| node(Some(value), [], &Global);
-  let mut top = leaf(depth);
+  let leaf = |c, value| Loose::leaf(label(c), value, &Global).unwrap();
+  let mut way_down = leaf(0, depth);
   for value in (0..depth).rev() {
-    let mut edges = vec![(label(0), top)];
+    let mut node = Link::with_room(2, &Global).unwrap();
+    node.replace_value(Some(value));
+    node.insert_edge(0, way_down).unwrap();
     if bushy {
-      edges.push((label(1), leaf(value)));
+      node.insert_edge(1, leaf(1, value)).unwrap();
     }
-    top = node(Some(value), edges, &Global);
+    if value == 0 {
+      return Root::over(node, Global);
+    }
+    way_down = Loose::to(label(0), node, &Global);
   }
-  Root::over(top, Global)
+  panic!("no depth");
 }
 
 pub(super) fn on_a_small_stack(run: fn()) {

@@ -3,7 +3,7 @@
 
 use crate::{
   RadixKey, SharedAllocator,
-  node::{Link, RcKind, Root, count::Counter, room::NoRoom},
+  node::{Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter, room::NoRoom},
 };
 use core::{
   alloc::{AllocError, Allocator, Layout},
@@ -145,9 +145,13 @@ impl<E> Ord for Comp<E> {
 
 struct Val(u32, #[allow(dead_code, reason = "it counts")] Item);
 
-impl Val {
+impl Stored for Val {
   fn new(value: u32) -> Self {
     Self(value, Item::default())
+  }
+
+  fn get(&self) -> u32 {
+    self.0
   }
 }
 
@@ -156,6 +160,34 @@ impl Clone for Val {
     step();
     Self::new(self.0)
   }
+}
+
+/// A value. A plain one lies in the edge that leads to it.
+trait Stored: Clone + 'static {
+  fn new(value: u32) -> Self;
+  fn get(&self) -> u32;
+}
+
+impl Stored for u32 {
+  fn new(value: u32) -> Self {
+    value
+  }
+
+  fn get(&self) -> u32 {
+    *self
+  }
+}
+
+/// Runs a check for all kinds of nodes and values.
+macro_rules! for_all_kinds {
+  ($check:ident) => {
+    $check::<u8, u32>();
+    $check::<u8, Val>();
+    $check::<Comp<()>, u32>();
+    $check::<Comp<()>, Val>();
+    $check::<Comp<Item>, u32>();
+    $check::<Comp<Item>, Val>();
+  };
 }
 
 struct Alloc;
@@ -224,7 +256,7 @@ impl Counter for StepKind {
   fn assert_alone(_: &mut Cell<usize>) {}
 }
 
-type Trie<P, C> = Root<P, C, Val, Alloc>;
+type Trie<P, C, V> = Root<P, C, V, Alloc>;
 type Model = BTreeMap<Vec<u8>, u32>;
 
 fn comps<C: Letter>(key: &[u8]) -> Vec<C> {
@@ -232,10 +264,10 @@ fn comps<C: Letter>(key: &[u8]) -> Vec<C> {
 }
 
 /// Checks what holds for every trie, and gives back the entries.
-fn entries<P: Counter, C: Letter>(trie: &Trie<P, C>) -> Model {
+fn entries<P: Counter, C: Letter, V: Stored>(trie: &Trie<P, C, V>) -> Model {
   let found: Model = trie
     .range(Bound::Unbounded, Bound::Unbounded)
-    .map(|(key, value)| (key.iter().map(C::letter).collect(), value.0))
+    .map(|(key, value)| (key.iter().map(C::letter).collect(), value.get()))
     .collect();
   assert_eq!(trie.len(), found.len());
   assert_eq!(trie.count_values(), found.len());
@@ -276,32 +308,32 @@ const NEW: u32 = 1000;
 /// How many entries an edit says that it met, and the values that it gave back.
 type Outcome = (usize, Vec<u32>);
 
-fn edit<P: Counter, C: Letter>(
+fn edit<P: Counter, C: Letter, V: Stored>(
   op: Op,
-  trie: &mut Trie<P, C>,
+  trie: &mut Trie<P, C, V>,
   key: &[C],
 ) -> Result<Outcome, NoRoom> {
   let key = key.iter();
-  let one = |value: Option<Val>| {
+  let one = |value: Option<V>| {
     (
       usize::from(value.is_some()),
-      value.iter().map(|v| v.0).collect(),
+      value.iter().map(V::get).collect(),
     )
   };
-  let all = |values: Vec<Val, Alloc>| (values.len(), values.iter().map(|v| v.0).collect());
+  let all = |values: Vec<V, Alloc>| (values.len(), values.iter().map(V::get).collect());
   let some = |count| (count, vec![]);
   Ok(match op {
-    Op::Insert => one(trie.insert::<[C], _>(key, Val::new(NEW))?),
+    Op::Insert => one(trie.insert::<[C], _>(key, V::new(NEW))?),
     Op::Remove => one(trie.remove::<[C], _>(key)?),
     Op::DeleteExact => some(usize::from(trie.delete_exact::<[C], _>(key)?)),
     Op::Replace | Op::TakeOut => {
       let mut seen = None;
       trie.upsert_with::<[C], _, _>(key, |old| {
         step();
-        seen = old.as_ref().map(|old| old.0);
+        seen = old.as_ref().map(V::get);
         drop(old);
         step();
-        (op == Op::Replace).then(|| Val::new(NEW))
+        (op == Op::Replace).then(|| V::new(NEW))
       })?;
       (usize::from(seen.is_some()), seen.into_iter().collect())
     }
@@ -343,18 +375,18 @@ enum Sharing {
   AllBut(usize),
 }
 
+/// A trie, a snapshot of it, and its entries.
+type World<P, C, V> = (Trie<P, C, V>, Option<Trie<P, C, V>>, Model);
+
 /// A trie with these keys, and a snapshot of it.
-fn world<P: Counter, C: Letter>(
-  keys: &[&[u8]],
-  sharing: Sharing,
-) -> (Trie<P, C>, Option<Trie<P, C>>, Model) {
-  let mut trie = Trie::<P, C>::new_in(Alloc);
+fn world<P: Counter, C: Letter, V: Stored>(keys: &[&[u8]], sharing: Sharing) -> World<P, C, V> {
+  let mut trie = Trie::<P, C, V>::new_in(Alloc);
   let mut model = Model::new();
-  let mut insert = |trie: &mut Trie<P, C>, i: usize| {
+  let mut insert = |trie: &mut Trie<P, C, V>, i: usize| {
     let value = i as u32;
     model.insert(keys[i].to_vec(), value);
     trie
-      .insert::<[C], _>(comps(keys[i]).iter(), Val::new(value))
+      .insert::<[C], _>(comps(keys[i]).iter(), V::new(value))
       .unwrap();
   };
   for i in 0..keys.len() {
@@ -451,11 +483,11 @@ fn for_each_case(mut check: impl FnMut(&[&[u8]], Op, &[u8], Sharing)) {
   }
 }
 
-fn check_unwinding<C: Letter>() {
+fn check_unwinding<C: Letter, V: Stored>() {
   for_each_case(|keys, op, place, sharing| {
     let key = comps::<C>(place);
     for at in steps() {
-      let (mut trie, snapshot, mut model) = world::<RcKind, C>(keys, sharing);
+      let (mut trie, snapshot, mut model) = world::<RcKind, C, V>(keys, sharing);
       let before = entries(&trie);
       let kept = snapshot.as_ref().map(entries);
 
@@ -470,10 +502,12 @@ fn check_unwinding<C: Letter>() {
           assert_eq!(now, model);
         }
         Err(_) => {
-          // A value of the trie's own that the closure has had is gone.
+          // A value of the trie's own that the closure has had is gone. Of a plain one it
+          // has a copy.
           let mut without = before.clone();
           without.remove(place);
-          let is_lent = matches!(op, Op::Replace | Op::TakeOut) && sharing != Sharing::All;
+          let is_lent =
+            matches!(op, Op::Replace | Op::TakeOut) && sharing != Sharing::All && !is_plain::<V>();
           assert!(
             now == before || (is_lent && now == without),
             "{op:?} at {place:?} in {keys:?}, {sharing:?}, step {at}: {now:?}"
@@ -493,16 +527,14 @@ fn check_unwinding<C: Letter>() {
 
 #[test]
 fn an_edit_that_unwinds_changes_nothing() {
-  check_unwinding::<u8>();
-  check_unwinding::<Comp<()>>();
-  check_unwinding::<Comp<Item>>();
+  for_all_kinds!(check_unwinding);
 }
 
-fn check_a_full_allocator<C: Letter>() {
+fn check_a_full_allocator<C: Letter, V: Stored>() {
   for_each_case(|keys, op, place, sharing| {
     let key = comps::<C>(place);
     for at in steps() {
-      let (mut trie, snapshot, mut model) = world::<RcKind, C>(keys, sharing);
+      let (mut trie, snapshot, mut model) = world::<RcKind, C, V>(keys, sharing);
       let before = entries(&trie);
       ROOM.set(at);
       let result = edit(op, &mut trie, &key);
@@ -533,17 +565,15 @@ fn check_a_full_allocator<C: Letter>() {
 
 #[test]
 fn an_edit_without_room_changes_nothing() {
-  check_a_full_allocator::<u8>();
-  check_a_full_allocator::<Comp<()>>();
-  check_a_full_allocator::<Comp<Item>>();
+  for_all_kinds!(check_a_full_allocator);
 }
 
 /// A node can turn from shared to ours at every step of an edit.
-fn check_a_snapshot_that_goes<C: Letter>() {
+fn check_a_snapshot_that_goes<C: Letter, V: Stored>() {
   for_each_case(|keys, op, place, sharing| {
     let key = comps::<C>(place);
     for at in steps() {
-      let (mut trie, snapshot, mut model) = world::<StepKind, C>(keys, sharing);
+      let (mut trie, snapshot, mut model) = world::<StepKind, C, V>(keys, sharing);
       let Some(snapshot) = snapshot else {
         return;
       };
@@ -567,9 +597,7 @@ fn check_a_snapshot_that_goes<C: Letter>() {
 
 #[test]
 fn an_edit_is_right_when_the_last_snapshot_goes_on_the_way() {
-  check_a_snapshot_that_goes::<u8>();
-  check_a_snapshot_that_goes::<Comp<()>>();
-  check_a_snapshot_that_goes::<Comp<Item>>();
+  for_all_kinds!(check_a_snapshot_that_goes);
 }
 
 thread_local! {
@@ -624,20 +652,21 @@ impl<C: Letter> RadixKey for Shifty<C> {
   }
 }
 
-fn check_a_key_type_that_lies<C: Letter>() {
-  let check = |trie: &Trie<RcKind, C>| {
+fn check_a_key_type_that_lies<C: Letter, V: Stored>() {
+  let check = |trie: &Trie<RcKind, C, V>| {
     assert_eq!(trie.count_values(), trie.len());
     let mut nodes: Vec<_> = trie.link().map(Link::node).into_iter().collect();
     while let Some(node) = nodes.pop() {
       assert!(node.edges().iter().all(|edge| !edge.label().is_empty()));
-      nodes.extend(node.edges().iter().map(|edge| edge.child().node()));
+      let children = node.edges().iter().filter_map(Edge::child);
+      nodes.extend(children.map(Link::node));
     }
   };
 
   RANDOM.set(0x2545_f491_4f6c_dd1d);
   let worlds = if cfg!(miri) { 4 } else { 600 };
   for world in 0..worlds {
-    let mut trie = Trie::<RcKind, C>::new_in(Alloc);
+    let mut trie = Trie::<RcKind, C, V>::new_in(Alloc);
     let mut snapshots = Vec::new();
     let liars = [1, 2, 4, 8, 15][world % 5];
     for _ in 0..60 {
@@ -652,12 +681,12 @@ fn check_a_key_type_that_lies<C: Letter>() {
       LIES.set(if random(4) == 0 { 0 } else { liars });
       // An assertion may refuse the edit, before anything has changed.
       let _ = catch_unwind(AssertUnwindSafe(|| match random(10) {
-        0..5 => trie.insert::<Shifty<C>, _>(walk, Val::new(1)).map(|_| ()),
+        0..5 => trie.insert::<Shifty<C>, _>(walk, V::new(1)).map(|_| ()),
         5 => trie.remove::<Shifty<C>, _>(walk).map(|_| ()),
         6 => trie.delete_exact::<Shifty<C>, _>(walk).map(|_| ()),
         7 => {
           let keeps = random(2) == 0;
-          trie.upsert_with::<Shifty<C>, _, _>(walk, |_| keeps.then(|| Val::new(2)))
+          trie.upsert_with::<Shifty<C>, _, _>(walk, |_| keeps.then(|| V::new(2)))
         }
         8 => trie.remove_descendants::<Shifty<C>, _>(walk).map(|_| ()),
         _ => trie.drain_prefix::<Shifty<C>, _>(walk).map(|_| ()),
@@ -675,9 +704,7 @@ fn check_a_key_type_that_lies<C: Letter>() {
 /// number of values, no label is empty, and everything is freed once.
 #[test]
 fn a_key_type_that_lies_breaks_nothing() {
-  check_a_key_type_that_lies::<u8>();
-  check_a_key_type_that_lies::<Comp<()>>();
-  check_a_key_type_that_lies::<Comp<Item>>();
+  for_all_kinds!(check_a_key_type_that_lies);
 }
 
 /// A key type that lies can fill a node of bytes with edges for one byte. The node
@@ -707,7 +734,7 @@ fn a_node_has_no_more_edges_than_there_are_bytes() {
     }
   }
 
-  let mut trie = Trie::<RcKind, u8>::new_in(Alloc);
+  let mut trie = Trie::<RcKind, u8, Val>::new_in(Alloc);
   let mut insert = |is_search| {
     IS_SEARCH.set(is_search);
     trie.insert::<TwoFaced, _>(TwoFaced.components(), Val::new(1))

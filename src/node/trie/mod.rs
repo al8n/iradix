@@ -5,7 +5,7 @@ use core::{alloc::Allocator, cmp::Ordering, fmt, iter::FusedIterator, ops::Bound
 use std::vec::Vec;
 
 use super::{
-  block::{Edge, Link, Node},
+  block::{Edge, Link, Node, Target},
   count::Counter,
   room::{NoRoom, reserve},
 };
@@ -35,7 +35,7 @@ pub(crate) fn materialize_bound<K: RadixKey + ?Sized, A: Allocator + Clone>(
 
 /// Subtree root and reconstructed prefix key returned by [`Node::prefix_anchor`].
 struct PrefixAnchor<'a, P: Counter, C, V, A: Allocator> {
-  node: Node<'a, P, C, V, A>,
+  top: Target<'a, P, C, V, A>,
   key: Vec<C, A>,
   include_self: bool,
 }
@@ -109,11 +109,13 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
         }
         continue;
       };
-      let child = edge.child().node();
-      if let Some(value) = child.value() {
+      let target = edge.target();
+      if let Some(value) = target.value() {
         each(value);
       }
-      if child.len() > 0 {
+      if let Target::Node(child) = target
+        && child.len() > 0
+      {
         let above = core::mem::replace(&mut edges, child.edges().iter());
         // Nothing to come back for behind a last edge, so a chain needs no stack.
         if !above.as_slice().is_empty() {
@@ -129,7 +131,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   where
     A: Clone,
   {
-    ValueIter::from_stack(collect_in([self], self.allocator().clone()), max_remaining)
+    ValueIter::from_stack(
+      collect_in([Target::Node(self)], self.allocator().clone()),
+      max_remaining,
+    )
   }
 
   /// Iterates references to every value in this subtree, in reverse key order.
@@ -138,7 +143,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   where
     A: Clone,
   {
-    RevValueIter::from_nodes(collect_in([self], self.allocator().clone()), max_remaining)
+    RevValueIter::from_nodes(
+      collect_in([Target::Node(self)], self.allocator().clone()),
+      max_remaining,
+    )
   }
 
   /// The number of values here and below.
@@ -151,8 +159,8 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
 
   /// Checks the canonical (path-compressed) invariants for a subtree rooted here:
   /// no edge label is empty, the index is right, and every non-root node without a
-  /// value has two children or more. `is_root` exempts the root, which is never
-  /// merged.
+  /// value has two edges or more. A node with a plain value has one at least. `is_root`
+  /// exempts the root, which is never merged.
   #[cfg(any(test, fuzzing))]
   pub(crate) fn is_canonical(self, is_root: bool) -> bool
   where
@@ -160,7 +168,11 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   {
     let mut nodes = std::vec![(self, is_root)];
     while let Some((node, is_root)) = nodes.pop() {
-      if !is_root && node.value().is_none() && node.len() < 2 {
+      let least = match node.value() {
+        None => 2,
+        Some(_) => usize::from(super::bytes::is_plain::<V>()),
+      };
+      if !is_root && node.len() < least {
         return false;
       }
       if !node.index_is_right() {
@@ -170,7 +182,9 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
         if edge.label().is_empty() {
           return false;
         }
-        nodes.push((edge.child().node(), false));
+        if let Target::Node(child) = edge.target() {
+          nodes.push((child, false));
+        }
       }
     }
     true
@@ -202,7 +216,10 @@ where
           return None;
         }
       }
-      node = edge.child().node();
+      match edge.target() {
+        Target::Node(child) => node = child,
+        Target::Value(value) => return key.next().is_none().then_some(value),
+      }
     }
     node.value()
   }
@@ -223,7 +240,10 @@ where
       }
       match find::<K, _, _, _, _>(node, &mut key) {
         Step::Down(i) => node = node.child(i),
-        Step::End | Step::Off(_) => return deepest,
+        // A value that the key goes on behind belongs to a shorter key.
+        Step::Off(Off::Below(i)) => return node.edges()[i].target().value(),
+        Step::Leaf(i) if inclusive => return node.edges()[i].target().value(),
+        Step::End | Step::Leaf(_) | Step::Off(_) => return deepest,
       }
     }
   }
@@ -240,9 +260,9 @@ where
       match find::<K, _, _, _, _>(node, &mut key) {
         Step::Down(i) => node = node.child(i),
         Step::End => return node.edges(),
-        // The prefix ends mid-edge, so the child itself is a strict descendant.
+        // The prefix ends mid-edge, so what the edge leads to is a strict descendant.
         Step::Off(Off::Inside(i, _)) => return &node.edges()[i..=i],
-        Step::Off(_) => return &[],
+        Step::Leaf(_) | Step::Off(_) => return &[],
       }
     }
   }
@@ -265,6 +285,10 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
       }
       match find::<K, _, _, _, _>(node, &mut key) {
         Step::Down(i) => node = node.child(i),
+        Step::Leaf(i) | Step::Off(Off::Below(i)) => {
+          found.extend(node.edges()[i].target().value());
+          return found;
+        }
         Step::End | Step::Off(_) => return found,
       }
     }
@@ -292,6 +316,14 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
           acc.extend_from_slice(node.edges()[i].label());
           node = node.child(i);
         }
+        Step::Leaf(i) | Step::Off(Off::Below(i)) => {
+          let edge = &node.edges()[i];
+          if let Some(value) = edge.target().value() {
+            acc.extend_from_slice(edge.label());
+            found.push((acc, value));
+          }
+          return found;
+        }
         Step::End | Step::Off(_) => return found,
       }
     }
@@ -317,16 +349,13 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
 
   /// Returns the subtree roots whose union is exactly the *strict* descendants of
   /// `key` (the value at `key` itself is excluded).
-  fn descendant_roots<'k, K, I>(self, key: I) -> Vec<Self, A>
+  fn descendant_roots<'k, K, I>(self, key: I) -> Vec<Target<'a, P, C, V, A>, A>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
     let edges = self.descendant_edges::<K, _>(key);
-    collect_in(
-      edges.iter().map(|edge| edge.child().node()),
-      self.allocator().clone(),
-    )
+    collect_in(edges.iter().map(Edge::target), self.allocator().clone())
   }
 
   /// Returns the smallest key in this subtree (component lexicographic order) and
@@ -345,7 +374,10 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
       }
       let edge = node.edges().first()?;
       key.extend_from_slice(edge.label());
-      node = edge.child().node();
+      match edge.target() {
+        Target::Node(child) => node = child,
+        Target::Value(value) => return Some((key, value)),
+      }
     }
   }
 
@@ -363,7 +395,10 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
       match node.edges().last() {
         Some(edge) => {
           key.extend_from_slice(edge.label());
-          node = edge.child().node();
+          match edge.target() {
+            Target::Node(child) => node = child,
+            Target::Value(value) => return Some((key, value)),
+          }
         }
         None => return node.value().map(|v| (key, v)),
       }
@@ -446,11 +481,11 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     }
   }
 
-  /// Descends to the node whose subtree is exactly the keys having `key` as a
-  /// prefix (inclusive of the key itself): the node reached when `key` is fully
-  /// consumed at a node boundary, or the child at the far end of the edge when
-  /// `key` ends mid-edge. `None` if no key has `key` as a prefix.
-  fn prefix_node<'k, K, I>(self, key: I) -> Option<Self>
+  /// Descends to the place below which are exactly the keys having `key` as a prefix
+  /// (inclusive of the key itself): the one reached when `key` is fully consumed at the
+  /// end of an edge, or the end of the edge when `key` ends mid-edge. `None` if no key
+  /// has `key` as a prefix.
+  fn prefix_top<'k, K, I>(self, key: I) -> Option<Target<'a, P, C, V, A>>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
@@ -460,9 +495,9 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     loop {
       match find::<K, _, _, _, _>(node, &mut key) {
         Step::Down(i) => node = node.child(i),
-        Step::End => return Some(node),
-        // `key` ends mid-edge: the whole child subtree carries the prefix.
-        Step::Off(Off::Inside(i, _)) => return Some(node.child(i)),
+        Step::End => return Some(Target::Node(node)),
+        // `key` ends mid-edge: all that the edge leads to carries the prefix.
+        Step::Leaf(i) | Step::Off(Off::Inside(i, _)) => return Some(node.edges()[i].target()),
         Step::Off(_) => return None,
       }
     }
@@ -481,10 +516,10 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     K: RadixKey<Owned = C> + ?Sized + 'k,
     I: Iterator<Item = K::Component<'k>>,
   {
-    let Some(node) = self.prefix_node::<K, _>(key) else {
+    let Some(top) = self.prefix_top::<K, _>(key) else {
       return ValueIter::empty(self.allocator().clone());
     };
-    ValueIter::from_stack(collect_in([node], self.allocator().clone()), max_remaining)
+    ValueIter::from_stack(collect_in([top], self.allocator().clone()), max_remaining)
   }
 
   /// Descends to the subtree root covering entries with `key` as a prefix.
@@ -509,17 +544,19 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
             return None;
           }
           return Some(PrefixAnchor {
-            node,
+            top: Target::Node(node),
             key: acc,
             include_self: inclusive,
           });
         }
-        Step::Off(Off::Inside(i, _)) => {
-          // `key` ends mid-edge: the whole child subtree carries the prefix, and its
-          // key strictly extends `key`, so inclusive and strict agree here.
-          acc.extend_from_slice(node.edges()[i].label());
+        Step::Leaf(_) if !inclusive => return None,
+        Step::Leaf(i) | Step::Off(Off::Inside(i, _)) => {
+          // If `key` ends mid-edge, all that the edge leads to carries the prefix with a
+          // key that strictly extends `key`, so inclusive and strict agree here.
+          let edge = &node.edges()[i];
+          acc.extend_from_slice(edge.label());
           return Some(PrefixAnchor {
-            node: node.child(i),
+            top: edge.target(),
             key: acc,
             include_self: true,
           });
@@ -545,24 +582,17 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     let Some(anchor) = self.prefix_anchor::<K, _>(key, inclusive) else {
       return RangeIter::empty(self.allocator().clone());
     };
-    let front = if anchor.include_self {
-      collect_in(
-        [RangeFrame::Node {
-          node: anchor.node,
-          key: anchor.key,
-        }],
-        self.allocator().clone(),
-      )
-    } else {
+    let front = match anchor.top {
       // `RangeIter` pops from the top, so push children largest-first for ascending output.
-      let mut stack = Vec::with_capacity_in(anchor.node.len(), self.allocator().clone());
-      for edge in anchor.node.edges().iter().rev() {
-        stack.push(RangeFrame::Node {
-          node: edge.child().node(),
-          key: key_with_label(&anchor.key, edge.label()),
-        });
-      }
-      stack
+      Target::Node(node) if !anchor.include_self => collect_in(
+        node
+          .edges()
+          .iter()
+          .rev()
+          .map(|edge| RangeFrame::new(edge.target(), key_with_label(&anchor.key, edge.label()))),
+        self.allocator().clone(),
+      ),
+      top => collect_in([RangeFrame::new(top, anchor.key)], self.allocator().clone()),
     };
     RangeIter {
       front,
@@ -589,24 +619,17 @@ impl<'a, P: Counter, C: Ord, V, A: Allocator + Clone> Node<'a, P, C, V, A> {
     let Some(anchor) = self.prefix_anchor::<K, _>(key, inclusive) else {
       return RevRangeIter::empty(self.allocator().clone());
     };
-    let stack = if anchor.include_self {
-      collect_in(
-        [RangeFrame::Node {
-          node: anchor.node,
-          key: anchor.key,
-        }],
+    let stack = match anchor.top {
+      // `RevRangeIter` pops from the top, so push children smallest-first for descending
+      // output.
+      Target::Node(node) if !anchor.include_self => collect_in(
+        node
+          .edges()
+          .iter()
+          .map(|edge| RangeFrame::new(edge.target(), key_with_label(&anchor.key, edge.label()))),
         self.allocator().clone(),
-      )
-    } else {
-      // `RevRangeIter` pops from the top, so push children smallest-first for descending output.
-      let mut stack = Vec::with_capacity_in(anchor.node.len(), self.allocator().clone());
-      for edge in anchor.node.edges() {
-        stack.push(RangeFrame::Node {
-          node: edge.child().node(),
-          key: key_with_label(&anchor.key, edge.label()),
-        });
-      }
-      stack
+      ),
+      top => collect_in([RangeFrame::new(top, anchor.key)], self.allocator().clone()),
     };
     RevRangeIter {
       stack,
@@ -949,22 +972,24 @@ where
   }
 
   /// Test-only: the child subtree pointer for the root edge starting with
-  /// component `first`, for structural-sharing (`ptr_eq`) assertions.
+  /// component `first`, for structural-sharing (`ptr_eq`) assertions. The edge must not
+  /// lead to a plain value.
   pub(crate) fn edge_child(&self, first: &C) -> Option<Link<P, C, V, A>> {
     let root = self.top()?;
     let i = root.search_owned(first).ok()?;
-    Some(root.edges()[i].child().clone())
+    root.edges()[i].child().cloned()
   }
 }
 
 /// Depth-first iterator over references to every value in a forest of subtrees,
 /// in key order. Shared by the public `descendants` iterators and [`ExactValueIter`].
+/// A subtree can be a single value in an edge.
 pub(crate) struct ValueIter<'a, P, C, V, A>
 where
   P: Counter,
   A: Allocator,
 {
-  stack: Vec<Node<'a, P, C, V, A>, A>,
+  stack: Vec<Target<'a, P, C, V, A>, A>,
   max_remaining: usize,
 }
 
@@ -997,7 +1022,7 @@ where
 
   #[inline]
   pub(crate) const fn from_stack(
-    stack: Vec<Node<'a, P, C, V, A>, A>,
+    stack: Vec<Target<'a, P, C, V, A>, A>,
     max_remaining: usize,
   ) -> Self {
     Self {
@@ -1015,12 +1040,14 @@ where
   type Item = &'a V;
 
   fn next(&mut self) -> Option<Self::Item> {
-    while let Some(node) = self.stack.pop() {
-      // push children in reverse so the smallest is visited first (key order)
-      for edge in node.edges().iter().rev() {
-        self.stack.push(edge.child().node());
+    while let Some(target) = self.stack.pop() {
+      if let Target::Node(node) = target {
+        // push children in reverse so the smallest is visited first (key order)
+        self
+          .stack
+          .extend(node.edges().iter().rev().map(Edge::target));
       }
-      if let Some(v) = node.value() {
+      if let Some(v) = target.value() {
         return Some(v);
       }
     }
@@ -1031,13 +1058,13 @@ where
     if self.stack.is_empty() {
       return (0, Some(0));
     }
-    // Every non-empty node on the stack has disjoint child subtrees, each
-    // holding at least one value; an empty root contributes (0, exact=true).
+    // Every target on the stack has disjoint child subtrees, each holding at least
+    // one value; an empty root contributes (0, exact=true).
     let mut lower = 0usize;
     let mut exact = true;
-    for &node in &self.stack {
-      let own = usize::from(node.value().is_some());
-      let children = node.edges().len();
+    for target in &self.stack {
+      let own = usize::from(target.value().is_some());
+      let children = target.len();
       lower += own + children;
       if children > 0 {
         exact = false;
@@ -1055,11 +1082,13 @@ where
   where
     F: FnMut(B, Self::Item) -> B,
   {
-    while let Some(node) = self.stack.pop() {
-      for edge in node.edges().iter().rev() {
-        self.stack.push(edge.child().node());
+    while let Some(target) = self.stack.pop() {
+      if let Target::Node(node) = target {
+        self
+          .stack
+          .extend(node.edges().iter().rev().map(Edge::target));
       }
-      if let Some(v) = node.value() {
+      if let Some(v) = target.value() {
         accum = f(accum, v);
       }
     }
@@ -1196,13 +1225,14 @@ where
   {
     let mut rem = self.remaining;
     while rem > 0 {
-      let Some(node) = self.front.stack.pop() else {
+      let Some(target) = self.front.stack.pop() else {
         break;
       };
-      for edge in node.edges().iter().rev() {
-        self.front.stack.push(edge.child().node());
+      if let Target::Node(node) = target {
+        let targets = node.edges().iter().rev().map(Edge::target);
+        self.front.stack.extend(targets);
       }
-      if let Some(v) = node.value() {
+      if let Some(v) = target.value() {
         rem -= 1;
         accum = f(accum, v);
       }
@@ -1250,7 +1280,7 @@ where
             self.back.stack.push(RevFrame::Value(v));
           }
           for edge in node.edges() {
-            self.back.stack.push(RevFrame::Node(edge.child().node()));
+            self.back.stack.push(edge.target().into());
           }
         }
         RevFrame::Value(v) => {
@@ -1442,6 +1472,16 @@ where
   Value(&'a V),
 }
 
+impl<'a, P: Counter, C, V, A: Allocator> From<Target<'a, P, C, V, A>> for RevFrame<'a, P, C, V, A> {
+  #[inline]
+  fn from(target: Target<'a, P, C, V, A>) -> Self {
+    match target {
+      Target::Node(node) => Self::Node(node),
+      Target::Value(value) => Self::Value(value),
+    }
+  }
+}
+
 impl<P: Counter, C, V, A: Allocator> Copy for RevFrame<'_, P, C, V, A> {}
 
 impl<P: Counter, C, V, A: Allocator> Clone for RevFrame<'_, P, C, V, A> {
@@ -1495,13 +1535,13 @@ where
   /// order; iteration then yields them in descending order (the last/largest root
   /// is processed first).
   #[inline]
-  fn from_nodes(nodes: Vec<Node<'a, P, C, V, A>, A>, max_remaining: usize) -> Self
+  fn from_nodes(nodes: Vec<Target<'a, P, C, V, A>, A>, max_remaining: usize) -> Self
   where
     A: Clone,
   {
     Self {
       stack: collect_in(
-        nodes.iter().copied().map(RevFrame::Node),
+        nodes.iter().copied().map(RevFrame::from),
         nodes.allocator().clone(),
       ),
       max_remaining,
@@ -1527,7 +1567,7 @@ where
             self.stack.push(RevFrame::Value(v));
           }
           for edge in node.edges() {
-            self.stack.push(RevFrame::Node(edge.child().node()));
+            self.stack.push(edge.target().into());
           }
         }
         RevFrame::Value(v) => return Some(v),
@@ -1573,7 +1613,7 @@ where
             self.stack.push(RevFrame::Value(v));
           }
           for edge in node.edges() {
-            self.stack.push(RevFrame::Node(edge.child().node()));
+            self.stack.push(edge.target().into());
           }
         }
         RevFrame::Value(v) => accum = f(accum, v),
@@ -1715,6 +1755,16 @@ where
     key: Vec<C, A>,
     value: &'a V,
   },
+}
+
+impl<'a, P: Counter, C, V, A: Allocator> RangeFrame<'a, P, C, V, A> {
+  #[inline]
+  fn new(target: Target<'a, P, C, V, A>, key: Vec<C, A>) -> Self {
+    match target {
+      Target::Node(node) => Self::Node { node, key },
+      Target::Value(value) => Self::Yield { key, value },
+    }
+  }
 }
 
 impl<P, C, V, A> Clone for RangeFrame<'_, P, C, V, A>
@@ -1873,10 +1923,7 @@ where
             // then the node's own value on top so it precedes its descendants.
             for edge in node.edges().iter().rev() {
               let child_key = key_with_label(&key, edge.label());
-              self.front.push(RangeFrame::Node {
-                node: edge.child().node(),
-                key: child_key,
-              });
+              self.front.push(RangeFrame::new(edge.target(), child_key));
             }
             if let Some(value) = node.value() {
               self.front.push(RangeFrame::Yield { key, value });
@@ -2018,10 +2065,7 @@ where
           RangeFrame::Node { node, key } => {
             for edge in node.edges().iter().rev() {
               let child_key = key_with_label(&key, edge.label());
-              self.front.push(RangeFrame::Node {
-                node: edge.child().node(),
-                key: child_key,
-              });
+              self.front.push(RangeFrame::new(edge.target(), child_key));
             }
             if let Some(value) = node.value() {
               self.front.push(RangeFrame::Yield { key, value });
@@ -2075,10 +2119,7 @@ where
             }
             for edge in node.edges().iter() {
               let child_key = key_with_label(&key, edge.label());
-              back.push(RangeFrame::Node {
-                node: edge.child().node(),
-                key: child_key,
-              });
+              back.push(RangeFrame::new(edge.target(), child_key));
             }
           }
           RangeFrame::Yield { key, value } => return Some((key, value)),
@@ -2124,10 +2165,7 @@ where
             }
             for edge in node.edges().iter() {
               let child_key = key_with_label(&key, edge.label());
-              back.push(RangeFrame::Node {
-                node: edge.child().node(),
-                key: child_key,
-              });
+              back.push(RangeFrame::new(edge.target(), child_key));
             }
           }
           RangeFrame::Yield { key, value } => accum = f(accum, (key, value)),
@@ -2180,10 +2218,7 @@ fn seed_lower<'a, P, C, V, A>(
       } else {
         for edge in node.edges().iter().rev() {
           let child_key = key_with_label(&key, edge.label());
-          stack.push(RangeFrame::Node {
-            node: edge.child().node(),
-            key: child_key,
-          });
+          stack.push(RangeFrame::new(edge.target(), child_key));
         }
       }
       return;
@@ -2203,10 +2238,7 @@ fn seed_lower<'a, P, C, V, A>(
     // so the smallest of them is popped first.
     for edge in node.edges()[gt_start..].iter().rev() {
       let child_key = key_with_label(&key, edge.label());
-      stack.push(RangeFrame::Node {
-        node: edge.child().node(),
-        key: child_key,
-      });
+      stack.push(RangeFrame::new(edge.target(), child_key));
     }
     // Children whose first component is below `first` are wholly below the bound and
     // excluded. The matching child (if any) is seeded last, so its frames sit on top.
@@ -2218,17 +2250,23 @@ fn seed_lower<'a, P, C, V, A>(
     if shared == edge.label().len() {
       // Whole edge matched: extend `key` in place and continue descending.
       key.extend_from_slice(edge.label());
-      node = edge.child().node();
       suffix = &suffix[shared..];
+      match edge.target() {
+        Target::Node(child) => node = child,
+        Target::Value(value) => {
+          // It is the bound itself, or it lies before it.
+          if included && suffix.is_empty() {
+            stack.push(RangeFrame::Yield { key, value });
+          }
+          return;
+        }
+      }
       continue;
     }
     if shared == suffix.len() || suffix[shared] < edge.label()[shared] {
       // The bound ends mid-edge or diverges below it. Include the entire subtree.
       key.extend_from_slice(edge.label());
-      stack.push(RangeFrame::Node {
-        node: edge.child().node(),
-        key,
-      });
+      stack.push(RangeFrame::new(edge.target(), key));
     }
     // Otherwise the edge diverges below `lower`: the whole subtree is excluded.
     return;
@@ -2279,10 +2317,7 @@ fn seed_upper<'a, P, C, V, A>(
     // largest lands higher and is popped first).
     for edge in node.edges()[..lt_end].iter() {
       let child_key = key_with_label(&key, edge.label());
-      stack.push(RangeFrame::Node {
-        node: edge.child().node(),
-        key: child_key,
-      });
+      stack.push(RangeFrame::new(edge.target(), child_key));
     }
     // The matching child (if any) holds the keys nearest `upper`; seed it last so its
     // frames sit on top and are popped first. Children whose first component exceeds
@@ -2295,17 +2330,23 @@ fn seed_upper<'a, P, C, V, A>(
     if shared == edge.label().len() {
       // Whole edge matched: extend `key` in place and continue descending.
       key.extend_from_slice(edge.label());
-      node = edge.child().node();
       suffix = &suffix[shared..];
+      match edge.target() {
+        Target::Node(child) => node = child,
+        Target::Value(value) => {
+          // It is the bound itself, or it lies before it.
+          if included || !suffix.is_empty() {
+            stack.push(RangeFrame::Yield { key, value });
+          }
+          return;
+        }
+      }
       continue;
     }
     if shared < suffix.len() && suffix[shared] > edge.label()[shared] {
       // The edge diverges below `upper`: the whole subtree is below it — include it.
       key.extend_from_slice(edge.label());
-      stack.push(RangeFrame::Node {
-        node: edge.child().node(),
-        key,
-      });
+      stack.push(RangeFrame::new(edge.target(), key));
     }
     // Otherwise the edge diverges above `upper`: the whole subtree is excluded.
     return;
@@ -2389,10 +2430,7 @@ where
           }
           for edge in node.edges().iter() {
             let child_key = key_with_label(&key, edge.label());
-            self.stack.push(RangeFrame::Node {
-              node: edge.child().node(),
-              key: child_key,
-            });
+            self.stack.push(RangeFrame::new(edge.target(), child_key));
           }
         }
         RangeFrame::Yield { key, value } => {
@@ -2499,10 +2537,7 @@ where
           }
           for edge in node.edges().iter() {
             let child_key = key_with_label(&key, edge.label());
-            self.stack.push(RangeFrame::Node {
-              node: edge.child().node(),
-              key: child_key,
-            });
+            self.stack.push(RangeFrame::new(edge.target(), child_key));
           }
         }
         RangeFrame::Yield { key, value } => {

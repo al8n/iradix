@@ -6,8 +6,8 @@
 //! # What always holds
 //!
 //! - **L1.** The first `len` components are initialized, and nothing behind them is
-//!   read. They lie in the edge itself exactly if `room` is 0, else in a buffer for
-//!   `room` components, and there is room for all of them.
+//!   read. They lie in the edge itself exactly if `room` without its top bit is 0, else
+//!   in a buffer for so many components, and there is room for all of them.
 //! - **L2.** A buffer comes from an allocator of the trie. All of these are clones of one
 //!   [`SharedAllocator`], so each can free what another one has given: [`Label::lend`] asks
 //!   for that, and so does every new node. The callers in `trie/` have no other allocator
@@ -33,11 +33,15 @@ mod tests;
 /// The most components of a label.
 const MOST: usize = (1 << 31) - 1;
 
+/// The top bit of `room`.
+const MARK: u32 = 1 << 31;
+
 /// Components as they lie in an edge.
 #[repr(C)]
 pub(super) struct Parts<C> {
   len: u32,
-  /// The components that the buffer has room for. 0: there is no buffer.
+  /// The components that the buffer has room for. 0: there is no buffer. The top bit is
+  /// a mark for the edge around this, and means nothing here.
   room: u32,
   place: Place<C>,
 }
@@ -76,18 +80,34 @@ impl<C> Parts<C> {
     }
   }
 
+  /// The room in the buffer. 0: there is none.
+  #[inline]
+  const fn buffer_room(&self) -> usize {
+    (self.room & !MARK) as usize
+  }
+
   #[inline]
   fn room(&self) -> usize {
-    match self.room {
+    match self.buffer_room() {
       0 => Self::INLINE,
-      room => room as usize,
+      room => room,
     }
+  }
+
+  #[inline]
+  pub(super) const fn mark(&self) -> bool {
+    self.room & MARK != 0
+  }
+
+  #[inline]
+  pub(super) const fn set_mark(&mut self, mark: bool) {
+    self.room = self.room & !MARK | if mark { MARK } else { 0 };
   }
 
   /// The place of the first component, there or not.
   #[inline]
   fn start(&self) -> *const C {
-    if self.room == 0 {
+    if self.buffer_room() == 0 {
       (&raw const self.place).cast()
     } else {
       // SAFETY: L1: there is a buffer.
@@ -97,7 +117,7 @@ impl<C> Parts<C> {
 
   #[inline]
   fn start_mut(&mut self) -> *mut C {
-    if self.room == 0 {
+    if self.buffer_room() == 0 {
       (&raw mut self.place).cast()
     } else {
       // SAFETY: L1: there is a buffer.
@@ -112,12 +132,13 @@ impl<C> Parts<C> {
     unsafe { slice::from_raw_parts(self.start(), self.len as usize) }
   }
 
-  /// A copy, if these are bytes that lie in the edge itself. It needs no room.
+  /// A copy, with the mark, if these are bytes that lie in the edge itself. It needs no
+  /// room.
   #[inline]
   pub(super) fn copy_short(&self) -> Option<Self> {
     // SAFETY: L1. A copy of bytes is a clone of them, and there is no buffer that would
     // get a second owner.
-    (is::<C, u8>() && self.room == 0).then(|| unsafe { ptr::read(self) })
+    (is::<C, u8>() && self.buffer_room() == 0).then(|| unsafe { ptr::read(self) })
   }
 
   /// No components, and room for so many.
@@ -161,6 +182,7 @@ impl<C> Parts<C> {
     // are not looked at in the old place any more.
     unsafe { ptr::copy_nonoverlapping(self.start(), new.start_mut(), len) };
     new.len = self.len;
+    new.set_mark(self.mark());
     let old = mem::replace(self, new);
     // SAFETY: By the contract, and the components have moved.
     unsafe { old.free_buffer(alloc) };
@@ -174,8 +196,9 @@ impl<C> Parts<C> {
   /// `alloc` is an allocator of the trie (L2), and nobody uses the buffer any more.
   #[inline]
   unsafe fn free_buffer<A: Allocator>(&self, alloc: &A) {
-    if self.room != 0 {
-      let layout = Layout::array::<C>(self.room as usize).expect("it was made with it");
+    let room = self.buffer_room();
+    if room != 0 {
+      let layout = Layout::array::<C>(room).expect("it was made with it");
       // SAFETY: By the contract. L1 and L2: this is the layout that a clone of `alloc`
       // gave the buffer for.
       unsafe { alloc.deallocate(self.place.buffer.cast(), layout) };
@@ -349,6 +372,14 @@ impl<C, A: Allocator> Label<C, A> {
 }
 
 impl<'a, C, A: Allocator> Label<C, &'a A> {
+  #[inline]
+  pub(super) const fn empty(alloc: &'a A) -> Self {
+    Self {
+      parts: Parts::new(),
+      alloc,
+    }
+  }
+
   /// The parts, for an edge. Whoever takes them has to free them.
   #[inline]
   pub(super) fn into_parts(self) -> (Parts<C>, &'a A) {

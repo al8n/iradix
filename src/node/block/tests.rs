@@ -7,6 +7,7 @@ use core::{cell::Cell, fmt::Debug};
 #[cfg(target_pointer_width = "64")]
 use std::{alloc::Global, ffi::OsString, string::String, sync::Arc};
 use std::{
+  boxed::Box,
   format,
   panic::{AssertUnwindSafe, catch_unwind},
   vec,
@@ -109,32 +110,50 @@ fn a_large_allocator_and_an_unwinding_value_leak_nothing() {
 /// The numbers of edges at which something changes.
 const BORDERS: [usize; 13] = [0, 1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 128, 256];
 
-/// Nodes whose edges begin with these components. The label of edge `i` has
-/// `i % 20 + 1` of them, and the value behind it is `i`.
-struct Edges<'a, C> {
-  components: &'a [C],
-  alloc: BigAlloc,
+/// A plain value, or one with a node of its own.
+trait Value: PartialEq + Debug {
+  fn of(i: usize) -> Self;
 }
 
-impl<C: Ord + Clone + Debug> Edges<'_, C> {
+impl Value for u16 {
+  fn of(i: usize) -> Self {
+    i as u16
+  }
+}
+
+impl Value for Box<usize> {
+  fn of(i: usize) -> Self {
+    Box::new(i)
+  }
+}
+
+/// Nodes whose edges begin with these components. The label of edge `i` has
+/// `i % 20 + 1` of them, and the value behind it is that of `i`.
+struct Edges<'a, C, V> {
+  components: &'a [C],
+  alloc: BigAlloc,
+  value: PhantomData<V>,
+}
+
+impl<C: Ord + Clone + Debug, V: Value> Edges<'_, C, V> {
   fn label(&self, i: usize) -> Vec<C> {
     vec![self.components[i].clone(); i % 20 + 1]
   }
 
-  fn edge(&self, i: usize) -> Loose<'_, RcKind, C, usize, BigAlloc> {
+  fn edge(&self, i: usize) -> Loose<'_, RcKind, C, V, BigAlloc> {
     let label = Label::copy_of(&self.label(i), self.alloc.clone()).unwrap();
-    Loose::leaf(label, i, &self.alloc).unwrap()
+    Loose::leaf(label, V::of(i), &self.alloc).unwrap()
   }
 
   /// `there` has the numbers of the edges, in the order of their components.
-  fn check(&self, node: &Local<C, usize>, there: &[usize]) {
+  fn check(&self, node: &Local<C, V>, there: &[usize]) {
     let node = node.node();
     assert!(node.index_is_right());
     assert_eq!(node.len(), there.len());
-    for ((i, edge), at) in there.iter().zip(node.edges()).zip(0..) {
+    for (i, edge) in there.iter().zip(node.edges()) {
       assert_eq!(edge.label(), self.label(*i));
-      assert_eq!(edge.child().node().value(), Some(i));
-      assert_eq!(node.child(at).value(), Some(i));
+      assert_eq!(edge.target().value(), Some(&V::of(*i)));
+      assert_eq!(edge.child().is_none(), is_plain::<V>());
     }
     for component in self.components {
       let expected = there.binary_search_by(|i| self.components[*i].cmp(component));
@@ -144,21 +163,20 @@ impl<C: Ord + Clone + Debug> Edges<'_, C> {
   }
 
   /// Every change in a copy, at every place.
-  fn check_copies(&self, node: &Local<C, usize>, there: &[usize], new: usize) {
-    let copy = |change| node.copy(Some(7), change, &self.alloc).unwrap();
+  fn check_copies(&self, node: &Local<C, V>, there: &[usize], new: usize) {
+    let copy = |change| node.copy(Some(V::of(7)), change, &self.alloc).unwrap();
     self.check(&copy(Change::None), there);
     for at in 0..there.len() {
       let mut changed = there.to_vec();
       changed.remove(at);
       self.check(&copy(Change::Cut(at)), &changed);
       // The same edge again, but a new one.
-      let edge = copy(Change::Put(at, self.edge(there[at])));
-      self.check(&edge, there);
-      assert!(
-        !edge.node().edges()[at]
-          .child()
-          .ptr_eq(node.node().edges()[at].child())
-      );
+      let copy = copy(Change::Put(at, self.edge(there[at])));
+      self.check(&copy, there);
+      let children = [&copy, node].map(|node| node.node().edges()[at].child());
+      if let [Some(new), Some(old)] = children {
+        assert!(!new.ptr_eq(old));
+      }
     }
     let component = &self.components[new];
     if let Err(at) = there.binary_search_by(|i| self.components[*i].cmp(component)) {
@@ -173,13 +191,19 @@ impl<C: Ord + Clone + Debug> Edges<'_, C> {
 /// Puts edges with all of these components into a node, one after the other, and
 /// takes them out again in another order.
 fn check_edges<C: Ord + Clone + Debug>(components: &[C]) {
+  check_edges_to::<C, u16>(components);
+  check_edges_to::<C, Box<usize>>(components);
+}
+
+fn check_edges_to<C: Ord + Clone + Debug, V: Value>(components: &[C]) {
   let edges = Edges {
     components,
     alloc: BigAlloc::default(),
+    value: PhantomData::<V>,
   };
   let count = components.len();
   let mut node = Link::with_room(0, &edges.alloc).unwrap();
-  node.replace_value(Some(1000));
+  node.replace_value(Some(V::of(1000)));
   let mut there = Vec::new();
   for (i, component) in components.iter().enumerate() {
     if BORDERS.contains(&i) {
@@ -200,7 +224,7 @@ fn check_edges<C: Ord + Clone + Debug>(components: &[C]) {
     drop(edge);
     edges.check(&node, &there);
   }
-  assert_eq!(node.replace_value(None), Some(1000));
+  assert_eq!(node.replace_value(None), Some(V::of(1000)));
   drop(node);
   edges.alloc.assert_empty();
 }
@@ -246,7 +270,7 @@ fn an_edge_is_split_and_joined_again() {
         node
           .insert_edge(0, Loose::leaf(whole, "old", &alloc).unwrap())
           .unwrap();
-        let old = node.node().edges()[0].child().clone();
+        let old = node.node().edges()[0].child().unwrap().clone();
 
         let rest = |other| Label::copy_of(&[other, 1], alloc.clone()).unwrap();
         // The same in a copy, before the node changes.
@@ -260,7 +284,7 @@ fn an_edge_is_split_and_joined_again() {
         for node in [&copy, &node] {
           let edge = &node.node().edges()[0];
           assert_eq!(edge.label(), &key[..n]);
-          let middle = edge.child().node();
+          let middle = edge.child().unwrap().node();
           assert!(middle.index_is_right());
           assert_eq!(middle.value(), other.is_none().then_some(&"new"));
           let mut edges = middle.edges().iter();
@@ -269,11 +293,11 @@ fn an_edge_is_split_and_joined_again() {
           }
           let below = edges.next().unwrap();
           assert_eq!(below.label(), &key[n..len]);
-          assert!(below.child().ptr_eq(&old));
+          assert!(below.child().unwrap().ptr_eq(&old));
           if other == Some(200) {
             let new = edges.next().unwrap();
             assert_eq!(new.label(), [200, 1]);
-            assert_eq!(new.child().node().value(), Some(&"new"));
+            assert_eq!(new.target().value(), Some(&"new"));
           }
           assert!(edges.next().is_none());
         }
@@ -287,12 +311,60 @@ fn an_edge_is_split_and_joined_again() {
         drop(node.join_edge(0, low));
         assert_eq!(alloc.allocations(), allocations);
         assert_eq!(node.node().edges()[0].label(), &key[..len]);
-        assert!(node.node().edges()[0].child().ptr_eq(&old));
+        assert!(node.node().edges()[0].child().unwrap().ptr_eq(&old));
         drop((node, old));
         alloc.assert_empty();
       }
     }
   }
+}
+
+/// A plain value lies in the edge, comes into a node when a longer key needs one, and
+/// goes back when that key goes.
+#[test]
+fn a_plain_value_needs_a_node_only_for_edges() {
+  let alloc = BigAlloc::default();
+  let label = |components: &[u8]| Label::copy_of(components, alloc.clone()).unwrap();
+  let mut node = Local::with_room(2, &alloc).unwrap();
+  let leaf = Loose::leaf(label(b"ab"), 'x', &alloc).unwrap();
+  node.insert_edge(0, leaf).unwrap();
+  let leaf = Loose::leaf(label(b"b"), 'y', &alloc).unwrap();
+  node.insert_edge(1, leaf).unwrap();
+  // Neither value has a block.
+  assert_eq!(alloc.live(), 1);
+  assert_eq!(node.replace_leaf(0, 'z'), 'x');
+
+  // The same in a copy, before the node changes.
+  let edge = Loose::below(&node.node().edges()[0], label(b"c"), 'c', &alloc).unwrap();
+  let copy = node.copy(None, Change::Put(0, edge), &alloc).unwrap();
+  node.split_leaf(0, label(b"c"), 'c', &alloc).unwrap();
+  for node in [&copy, &node] {
+    let edges = node.node().edges();
+    assert_eq!(edges[0].label(), b"ab");
+    let below = edges[0].child().unwrap().node();
+    assert!(below.index_is_right());
+    assert_eq!(below.value(), Some(&'z'));
+    assert_eq!(below.len(), 1);
+    assert_eq!(below.edges()[0].label(), b"c");
+    assert_eq!(below.edges()[0].target().value(), Some(&'c'));
+    assert_eq!(edges[1].target().value(), Some(&'y'));
+  }
+
+  // Back into the edge, from a node of ours and from one that is shared.
+  let shared = node.node().edges()[0].child().unwrap().clone();
+  for mut node in [copy, node] {
+    let old = node.fold_node(0, &alloc);
+    assert!(old.label().is_empty());
+    drop(old);
+    let edges = node.node().edges();
+    assert_eq!(edges[0].label(), b"ab");
+    assert!(edges[0].child().is_none());
+    assert_eq!(edges[0].target().value(), Some(&'z'));
+  }
+  assert_eq!(shared.node().value(), Some(&'z'));
+  assert_eq!(alloc.live(), 1);
+  drop(shared);
+  alloc.assert_empty();
 }
 
 /// Every function checks what it is given, and has changed nothing if it refuses it.
@@ -319,6 +391,17 @@ fn wrong_arguments_are_refused() {
   });
   refuses(&|node| node.reserve_label(2, 1).unwrap());
   refuses(&|node| node.split_edge(2, 1, None, 1, &alloc).unwrap());
+  // There is a plain value behind each of the edges, and no node.
+  for i in [0, 2] {
+    refuses(&|node| {
+      let _ = node.child_mut(i);
+    });
+    refuses(&|node| drop(node.fold_node(i, &alloc)));
+  }
+  refuses(&|node| {
+    let _ = node.replace_leaf(2, 1);
+  });
+  refuses(&|node| node.split_leaf(2, label(b"x"), 1, &alloc).unwrap());
   for n in [0, 3, 4] {
     refuses(&|node| node.split_edge(1, n, None, 1, &alloc).unwrap());
   }
@@ -346,6 +429,10 @@ fn wrong_arguments_are_refused() {
   refuses(&|node| node.reserve_label(0, 1).unwrap());
   refuses(&|node| node.split_edge(1, 1, None, 1, &alloc).unwrap());
   refuses(&|node| drop(node.join_edge(1, leaf(b"g"))));
+  refuses(&|node| {
+    let _ = node.replace_leaf(0, 1);
+  });
+  refuses(&|node| node.split_leaf(0, label(b"x"), 1, &alloc).unwrap());
   drop((node, other));
   alloc.assert_empty();
 }
@@ -359,9 +446,8 @@ fn a_node_has_room_for_what_comes_next() {
   let last = if cfg!(miri) { 40 } else { 255 };
   for c in 0..=last {
     let before = alloc.allocations();
-    // The leaf has one, and the node now and then.
     node.insert_edge(usize::from(c), edge(c)).unwrap();
-    if alloc.allocations() == before + 2 {
+    if alloc.allocations() > before {
       blocks.push(usize::from(c));
     }
   }

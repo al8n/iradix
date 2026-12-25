@@ -18,6 +18,7 @@ mod failures;
 #[cfg(loom)]
 mod interleavings;
 mod teardown;
+mod values;
 
 #[derive(Default)]
 pub(super) struct Stats {

@@ -27,6 +27,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once, in a list of 16 or in a table of 256, and nothing else of the node is read on the
   way. An edge with a label of up to 16 bytes takes 32 bytes. A node keeps its room when
   it loses edges.
+- A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it,
+  and its entry needs no block of its own. `upsert_with` copies such a value for the
+  closure, so there a closure that panics changes nothing.
 - Everything that can fail in an edit comes before the first change, the allocator's
   calls too.
 - `sync::Radix::new` and `new_in` are `const` in every build, and `Txn::commit` asks for

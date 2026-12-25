@@ -179,7 +179,12 @@ impl<C: Component, V: Value> Twins<C, V> {
       assert_eq!(real.len(), model.len());
       for (real, model) in real.edges().iter().zip(model.edges()) {
         assert_eq!(real.label(), model.label());
-        links.push((real.child(), model.child()));
+        assert_eq!(real.target().value(), model.target().value());
+        match (real.child(), model.child()) {
+          (None, None) => {}
+          (Some(real), Some(model)) => links.push((real, model)),
+          _ => panic!("only one of them leads to a node"),
+        }
       }
     }
   }

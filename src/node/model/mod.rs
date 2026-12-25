@@ -4,7 +4,7 @@
 //! `trie` is the very same source file. So if the same edits have different results
 //! here and in the real trie, the error is in `block.rs`, `label.rs` or `bytes.rs`.
 
-use super::{count, room};
+use super::{bytes, count, room};
 
 mod block;
 #[path = "../trie/mod.rs"]

@@ -4,7 +4,11 @@
 use core::{alloc::Allocator, cmp::Ordering, marker::PhantomData, mem, ops::Deref};
 use std::{rc::Rc, vec::Vec};
 
-use super::{count::Counter, room::NoRoom};
+use super::{
+  bytes::{copy_plain, is_plain},
+  count::Counter,
+  room::NoRoom,
+};
 use crate::RadixKey;
 
 pub(crate) struct Label<C, A>(Vec<C>, PhantomData<A>);
@@ -23,9 +27,61 @@ impl<C, A> Deref for Label<C, A> {
   }
 }
 
+pub(crate) enum Target<'a, P: Counter, C, V, A: Allocator> {
+  Node(Node<'a, P, C, V, A>),
+  Value(&'a V),
+}
+
+impl<P: Counter, C, V, A: Allocator> Clone for Target<'_, P, C, V, A> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<P: Counter, C, V, A: Allocator> Copy for Target<'_, P, C, V, A> {}
+
+impl<'a, P: Counter, C, V, A: Allocator> Target<'a, P, C, V, A> {
+  pub(crate) fn value(self) -> Option<&'a V> {
+    match self {
+      Self::Node(node) => node.value(),
+      Self::Value(value) => Some(value),
+    }
+  }
+
+  pub(crate) fn copy_value(self) -> Option<V> {
+    if is_plain::<V>() {
+      self.value().map(copy_plain)
+    } else {
+      None
+    }
+  }
+
+  pub(crate) fn len(self) -> usize {
+    match self {
+      Self::Node(node) => node.len(),
+      Self::Value(_) => 0,
+    }
+  }
+}
+
+enum End<P: Counter, C, V, A: Allocator> {
+  Node(Link<P, C, V, A>),
+  /// Only for a plain `V`.
+  Value(V),
+}
+
+impl<P: Counter, C, V, A: Allocator> Clone for End<P, C, V, A> {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Node(link) => Self::Node(link.clone()),
+      Self::Value(value) => Self::Value(copy_plain(value)),
+    }
+  }
+}
+
 pub(crate) struct Edge<P: Counter, C, V, A: Allocator> {
   label: Vec<C>,
-  child: Link<P, C, V, A>,
+  end: End<P, C, V, A>,
 }
 
 impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
@@ -33,8 +89,18 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     &self.label
   }
 
-  pub(crate) fn child(&self) -> &Link<P, C, V, A> {
-    &self.child
+  pub(crate) fn target(&self) -> Target<'_, P, C, V, A> {
+    match &self.end {
+      End::Node(link) => Target::Node(link.node()),
+      End::Value(value) => Target::Value(value),
+    }
+  }
+
+  pub(crate) fn child(&self) -> Option<&Link<P, C, V, A>> {
+    match &self.end {
+      End::Node(link) => Some(link),
+      End::Value(_) => None,
+    }
   }
 }
 
@@ -42,7 +108,7 @@ impl<P: Counter, C: Clone, V, A: Allocator> Clone for Edge<P, C, V, A> {
   fn clone(&self) -> Self {
     Self {
       label: self.label.clone(),
-      child: self.child.clone(),
+      end: self.end.clone(),
     }
   }
 }
@@ -53,9 +119,9 @@ pub(crate) struct Loose<'a, P: Counter, C, V, A: Allocator> {
 }
 
 impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
-  fn new(label: Vec<C>, child: Link<P, C, V, A>) -> Self {
+  fn new(label: Vec<C>, end: End<P, C, V, A>) -> Self {
     Self {
-      edge: Edge { label, child },
+      edge: Edge { label, end },
       alloc: PhantomData,
     }
   }
@@ -68,15 +134,42 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
   where
     A: Clone,
   {
-    Ok(Self::new(label.0, Link::leaf(value, alloc)?))
+    let end = if is_plain::<V>() {
+      End::Value(value)
+    } else {
+      End::Node(Link::leaf(value, alloc)?)
+    };
+    Ok(Self::new(label.0, end))
   }
 
   pub(crate) fn copy_of(edge: &Edge<P, C, V, A>, _: &'a A) -> Result<Self, NoRoom>
   where
     C: Clone,
   {
-    let Edge { label, child } = edge.clone();
-    Ok(Self::new(label, child))
+    let Edge { label, end } = edge.clone();
+    Ok(Self::new(label, end))
+  }
+
+  pub(crate) fn to_value(edge: &Edge<P, C, V, A>, value: V, _: &'a A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+  {
+    Ok(Self::new(edge.label.clone(), End::Value(value)))
+  }
+
+  pub(crate) fn below(
+    edge: &Edge<P, C, V, A>,
+    rest: Label<C, A>,
+    value: V,
+    alloc: &'a A,
+  ) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+    A: Clone,
+  {
+    let mut above = Link::over(edge.clone(), alloc)?;
+    above.split_leaf(0, rest, value, alloc)?;
+    Ok(above.take_edge(0, alloc))
   }
 
   pub(crate) fn joined(
@@ -88,7 +181,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     C: Clone,
   {
     let label = [up.label(), low.label()].concat();
-    Ok(Self::new(label, low.child.clone()))
+    Ok(Self::new(label, low.end.clone()))
   }
 
   pub(crate) fn middle(
@@ -102,11 +195,9 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     C: Ord + Clone,
     A: Clone,
   {
-    let mut above = Link::with_room(0, alloc)?;
-    above.body_mut().edges.push(edge.clone());
+    let mut above = Link::over(edge.clone(), alloc)?;
     above.split_edge(0, n, rest, value, alloc)?;
-    let edge = above.body_mut().edges.remove(0);
-    Ok(Self::new(edge.label, edge.child))
+    Ok(above.take_edge(0, alloc))
   }
 }
 
@@ -170,6 +261,16 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     })
   }
 
+  /// A node with this edge and nothing else.
+  fn over(edge: Edge<P, C, V, A>, alloc: &A) -> Result<Self, NoRoom>
+  where
+    A: Clone,
+  {
+    let mut link = Self::with_room(1, alloc)?;
+    link.body_mut().edges.push(edge);
+    Ok(link)
+  }
+
   pub(crate) fn leaf(value: V, alloc: &A) -> Result<Self, NoRoom>
   where
     A: Clone,
@@ -227,31 +328,61 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     C: Ord,
     A: Clone,
   {
-    let middle = Self::with_room(0, alloc)?;
+    let mut middle = Self::with_room(2, alloc)?;
     let edge = &mut self.body_mut().edges[i];
-    let label = edge.label.split_off(n);
-    let child = mem::replace(&mut edge.child, middle);
-    let below = edge.child.body_mut();
-    below.edges.push(Edge { label, child });
+    let low = Edge {
+      label: edge.label.split_off(n),
+      end: edge.end.clone(),
+    };
+    let below = middle.body_mut();
     match rest {
       None => below.value = Some(value),
-      Some(rest) => {
-        let at = usize::from(rest[0] > below.edges[0].label[0]);
-        let child = Self::leaf(value, alloc)?;
-        below.edges.insert(
-          at,
-          Edge {
-            label: rest.0,
-            child,
-          },
-        );
-      }
+      Some(rest) => below.edges.push(Loose::leaf(rest, value, alloc)?.edge),
     }
+    let is_behind = |new: &Edge<P, C, V, A>| new.label[0] < low.label[0];
+    let at = usize::from(below.edges.first().is_some_and(is_behind));
+    below.edges.insert(at, low);
+    edge.end = End::Node(middle);
+    Ok(())
+  }
+
+  pub(crate) fn split_leaf(
+    &mut self,
+    i: usize,
+    rest: Label<C, A>,
+    value: V,
+    alloc: &A,
+  ) -> Result<(), NoRoom>
+  where
+    A: Clone,
+  {
+    let edge = &mut self.body_mut().edges[i];
+    let leaf = Loose::leaf(rest, value, alloc)?.edge;
+    let mut above = Self::over(leaf, alloc)?;
+    above.replace_value(edge.target().copy_value());
+    assert!(edge.child().is_none(), "a value");
+    edge.end = End::Node(above);
     Ok(())
   }
 
   pub(crate) fn child_mut(&mut self, i: usize) -> &mut Self {
-    &mut self.body_mut().edges[i].child
+    match &mut self.body_mut().edges[i].end {
+      End::Node(link) => link,
+      End::Value(_) => panic!("a node"),
+    }
+  }
+
+  pub(crate) fn replace_leaf(&mut self, i: usize, value: V) -> V {
+    match &mut self.body_mut().edges[i].end {
+      End::Node(_) => panic!("a value"),
+      End::Value(old) => mem::replace(old, value),
+    }
+  }
+
+  pub(crate) fn fold_node<'a>(&mut self, i: usize, _: &'a A) -> Loose<'a, P, C, V, A> {
+    let edge = &mut self.body_mut().edges[i];
+    let value = edge.target().copy_value().expect("a plain value");
+    Loose::new(Vec::new(), mem::replace(&mut edge.end, End::Value(value)))
   }
 
   pub(crate) fn replace_value(&mut self, value: Option<V>) -> Option<V> {
@@ -259,8 +390,8 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   }
 
   pub(crate) fn take_edge<'a>(&mut self, i: usize, _: &'a A) -> Loose<'a, P, C, V, A> {
-    let Edge { label, child } = self.body_mut().edges.remove(i);
-    Loose::new(label, child)
+    let Edge { label, end } = self.body_mut().edges.remove(i);
+    Loose::new(label, end)
   }
 
   pub(crate) fn join_edge<'a>(
@@ -270,7 +401,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   ) -> Loose<'a, P, C, V, A> {
     let edge = &mut self.body_mut().edges[i];
     edge.label.extend(low.edge.label);
-    let old = mem::replace(&mut edge.child, low.edge.child);
+    let old = mem::replace(&mut edge.end, low.edge.end);
     Loose::new(Vec::new(), old)
   }
 
@@ -303,7 +434,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   }
 
   pub(crate) fn child(self, i: usize) -> Self {
-    self.0.edges[i].child.node()
+    self.0.edges[i].child().expect("a node").node()
   }
 
   pub(crate) fn allocator(self) -> &'a A {

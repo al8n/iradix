@@ -20,13 +20,15 @@
 //!
 //! When a value or an edge goes, exactly one node changes: that of the key (T), the
 //! one above it (P) or the one above that (G). So there is nothing to repair on a way
-//! back up, and no function here calls itself.
+//! back up, and no function here calls itself. A plain value in an edge counts as a T
+//! without edges.
 //!
 //! | T has | and P | the change |
 //! |---|---|---|
 //! | two or more edges, or is the root | | T loses its value |
 //! | one edge | | in P, the edge to T takes over T's only edge |
 //! | no edge | has no value, is not the root, and keeps one edge | in G, the edge to P takes over P's other edge |
+//! | no edge | has a plain value, is not the root, and keeps no edge | in G, the edge to P leads to P's value |
 //! | no edge | otherwise | P loses the edge to T |
 
 use core::{alloc::Allocator, iter::Peekable, mem};
@@ -34,7 +36,8 @@ use std::vec::Vec;
 
 use super::{
   super::{
-    block::{Change, Label, Link, Loose, Node},
+    block::{Change, Label, Link, Loose, Node, Target},
+    bytes::is_plain,
     count::Counter,
     room::{NoRoom, reserve, reserve_exact},
   },
@@ -89,11 +92,23 @@ impl<'a, A: Allocator> Path<'a, A> {
 
 /// The node at the end of `path`, below `node`.
 #[inline]
-fn follow<'n, P: Counter, C, V, A: Allocator>(
+fn node_at<'n, P: Counter, C, V, A: Allocator>(
   node: Node<'n, P, C, V, A>,
   path: &[u32],
 ) -> Node<'n, P, C, V, A> {
   path.iter().fold(node, |node, &i| node.child(i as usize))
+}
+
+/// What is at the end of `path`, below `node`: a node, or a value in the last edge.
+#[inline]
+fn follow<'n, P: Counter, C, V, A: Allocator>(
+  node: Node<'n, P, C, V, A>,
+  path: &[u32],
+) -> Target<'n, P, C, V, A> {
+  match path.split_last() {
+    Some((&i, above)) => node_at(node, above).edges()[i as usize].target(),
+    None => Target::Node(node),
+  }
 }
 
 /// Copies the shared nodes from `link` down along `path`. `last` makes the copy of
@@ -115,9 +130,26 @@ fn carry<P: Counter, C: Clone, V: Clone, A: SharedAllocator>(
   Ok(mem::replace(link, chain))
 }
 
+/// [`carry`] for a change of one edge: edge `i` of the node at the end of `path` leads to
+/// this plain value.
+fn carry_value<P: Counter, C: Clone, V: Clone, A: SharedAllocator>(
+  link: &mut Link<P, C, V, A>,
+  path: &[u32],
+  i: usize,
+  value: V,
+  alloc: &A,
+) -> Result<Link<P, C, V, A>, NoRoom> {
+  carry(link, path, alloc, |link| {
+    let node = link.node();
+    let edge = Loose::to_value(&node.edges()[i], value, alloc)?;
+    link.copy(node.value().cloned(), Change::Put(i, edge), alloc)
+  })
+}
+
 /// A key that is not there: where it leaves the trie, and what is left of it.
 enum Gap<C, A: Allocator> {
   New(usize, Label<C, A>),
+  Below(usize, Label<C, A>),
   Inside(usize, usize),
   Split(usize, usize, Label<C, A>),
 }
@@ -130,6 +162,7 @@ impl<C: Ord + Clone, A: SharedAllocator> Gap<C, A> {
   {
     Ok(match off {
       Off::New(at) => Self::New(at, rest_of::<K, _, _>(key, alloc)?),
+      Off::Below(i) => Self::Below(i, rest_of::<K, _, _>(key, alloc)?),
       Off::Inside(i, n) => Self::Inside(i, n),
       Off::Split(i, n) => Self::Split(i, n, rest_of::<K, _, _>(key, alloc)?),
     })
@@ -144,6 +177,7 @@ impl<C: Ord + Clone, A: SharedAllocator> Gap<C, A> {
   ) -> Result<(), NoRoom> {
     match self {
       Self::New(at, rest) => link.insert_edge(at, Loose::leaf(rest, value, alloc)?),
+      Self::Below(i, rest) => link.split_leaf(i, rest, value, alloc),
       Self::Inside(i, n) => link.split_edge(i, n, None, value, alloc),
       Self::Split(i, n, rest) => link.split_edge(i, n, Some(rest), value, alloc),
     }
@@ -158,6 +192,10 @@ impl<C: Ord + Clone, A: SharedAllocator> Gap<C, A> {
   ) -> Result<Change<'a, P, C, V, A>, NoRoom> {
     let (i, n, rest) = match self {
       Self::New(at, rest) => return Ok(Change::Add(at, Loose::leaf(rest, value, alloc)?)),
+      Self::Below(i, rest) => {
+        let edge = Loose::below(&node.edges()[i], rest, value, alloc)?;
+        return Ok(Change::Put(i, edge));
+      }
       Self::Inside(i, n) => (i, n, None),
       Self::Split(i, n, rest) => (i, n, Some(rest)),
     };
@@ -175,7 +213,7 @@ impl<C: Ord + Clone, A: SharedAllocator> Gap<C, A> {
         let is_before = |i: usize| edges.get(i).is_none_or(|edge| rest[0] < edge.label()[0]);
         at.checked_sub(1).is_none_or(is_behind) && is_before(*at)
       }
-      Self::Inside(..) => true,
+      Self::Below(..) | Self::Inside(..) => true,
       Self::Split(i, n, rest) => rest[0].cmp(&edges[*i].label()[*n]).is_ne(),
     };
     assert!(
@@ -206,12 +244,25 @@ enum At<'t, P: Counter, C, V, A: Allocator> {
   Under(&'t mut Link<P, C, V, A>, usize),
 }
 
-/// What becomes of a node of ours that loses an edge.
+/// What becomes of a node that loses an edge.
 #[derive(Clone, Copy)]
 enum Cut {
   Stay,
   /// It is left with one edge and no value. The edge to it takes that one over.
   Join,
+  /// It is left with a plain value and no edge. The edge to it takes the value over.
+  Fold,
+}
+
+impl Cut {
+  /// For a node that is not the root.
+  fn of<P: Counter, C, V, A: Allocator>(node: Node<'_, P, C, V, A>) -> Self {
+    match (node.value(), node.len()) {
+      (None, 2) => Self::Join,
+      (Some(_), 1) if is_plain::<V>() => Self::Fold,
+      _ => Self::Stay,
+    }
+  }
 }
 
 impl<'t, P: Counter, C, V, A: Allocator> At<'t, P, C, V, A> {
@@ -243,12 +294,12 @@ impl<'t, P: Counter, C, V, A: Allocator> At<'t, P, C, V, A> {
       return Ok(Cut::Stay);
     };
     let node = above.node().child(*to_node);
-    if node.value().is_some() || node.len() != 2 {
-      return Ok(Cut::Stay);
+    let cut = Cut::of(node);
+    if let Cut::Join = cut {
+      let more = node.edges()[1 - i].label().len();
+      above.reserve_label(*to_node, more)?;
     }
-    let more = node.edges()[1 - i].label().len();
-    above.reserve_label(*to_node, more)?;
-    Ok(Cut::Join)
+    Ok(cut)
   }
 
   /// Takes edge `i` of the node out. Only moves.
@@ -258,13 +309,14 @@ impl<'t, P: Counter, C, V, A: Allocator> At<'t, P, C, V, A> {
         let low = above.child_mut(to_node).take_edge(1 - i, alloc);
         above.join_edge(to_node, low)
       }
+      (Cut::Fold, Self::Under(above, to_node)) => above.fold_node(to_node, alloc),
       (_, at) => at.into_link().take_edge(i, alloc),
     }
   }
 }
 
-/// A place in the trie to which all of the way is ours, but perhaps not the node
-/// there.
+/// A place in the trie to which all of the way is ours, but perhaps not the node there.
+/// Instead of a node there can be a plain value in the edge.
 enum Place<'t, P: Counter, C, V, A: Allocator> {
   Root(&'t mut Link<P, C, V, A>),
   Below(At<'t, P, C, V, A>, usize),
@@ -272,12 +324,12 @@ enum Place<'t, P: Counter, C, V, A: Allocator> {
 
 /// Where a key leads.
 enum Spot<'t, 'a, P: Counter, C, V, A: Allocator> {
-  /// To the node at this place.
+  /// To this place.
   Here(Place<'t, P, C, V, A>),
   /// It leaves the trie at this node of ours.
   Off(At<'t, P, C, V, A>, Off),
-  /// Along this path below the shared node at this place, and there to a node, or
-  /// off the trie.
+  /// Along this path below the shared node at this place, and there to its end, or off
+  /// the trie.
   Deep(Place<'t, P, C, V, A>, Path<'a, A>, Option<Off>),
 }
 
@@ -295,7 +347,7 @@ enum Removal<'t, 'a, P: Counter, C, V, A: Allocator> {
     usize,
     Option<Loose<'a, P, C, V, A>>,
   ),
-  /// The node has no edges. The edge to it goes.
+  /// There are no edges below the value. The edge to it goes.
   Cut(At<'t, P, C, V, A>, usize, Cut),
 }
 
@@ -308,13 +360,30 @@ enum Junk<'a, P: Counter, C, V, A: Allocator> {
 }
 
 impl<'t, 'a, P: Counter, C, V, A: Allocator> Removal<'t, 'a, P, C, V, A> {
-  /// The node that loses its value.
-  fn node(&mut self) -> &mut Link<P, C, V, A> {
+  /// Takes the value out, which is ours. A plain value in an edge stays there until the
+  /// edge goes.
+  fn take_value(&mut self) -> Option<V> {
     match self {
+      Self::Stay(link) | Self::Copy(link, _) => link.replace_value(None),
+      Self::Join(above, i, _) => above.child_mut(*i).replace_value(None),
+      Self::Cut(at, i, _) => {
+        let link = at.link();
+        match link.node().edges()[*i].target() {
+          Target::Node(_) => link.child_mut(*i).replace_value(None),
+          leaf => leaf.copy_value(),
+        }
+      }
+    }
+  }
+
+  /// Puts a value into the node that [`take_value`](Self::take_value) has emptied.
+  fn put_back(&mut self, value: V) {
+    let link: &mut Link<P, C, V, A> = match self {
       Self::Stay(link) | Self::Copy(link, _) => link,
       Self::Join(above, i, _) => above.child_mut(*i),
       Self::Cut(at, i, _) => at.link().child_mut(*i),
-    }
+    };
+    link.replace_value(Some(value));
   }
 
   /// Finishes the removal. A node that is ours has lost its value already. Only
@@ -336,6 +405,7 @@ impl<'t, 'a, P: Counter, C, V, A: Allocator> Removal<'t, 'a, P, C, V, A> {
 }
 
 impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
+  /// The link to the node there.
   #[inline]
   fn link(&mut self) -> &mut Link<P, C, V, A> {
     match self {
@@ -344,8 +414,41 @@ impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
     }
   }
 
-  /// Prepares the removal of the node's value. `mine` is the answer to the question
-  /// whether the node is ours.
+  #[inline]
+  fn target(&mut self) -> Target<'_, P, C, V, A> {
+    match self {
+      Self::Root(link) => Target::Node(link.node()),
+      Self::Below(at, i) => at.link().node().edges()[*i].target(),
+    }
+  }
+
+  /// Whether what is there is ours. A value in an edge is.
+  #[inline]
+  fn is_ours(&mut self) -> bool {
+    match self {
+      Self::Root(link) => link.is_ours(),
+      Self::Below(at, i) => {
+        let child = at.link().node().edges()[*i].child();
+        child.is_none_or(Link::is_ours)
+      }
+    }
+  }
+
+  /// Puts a value there, where all is ours. Gives back the old one.
+  fn replace_value(&mut self, value: V) -> Option<V> {
+    let (at, i) = match self {
+      Self::Root(link) => return link.replace_value(Some(value)),
+      Self::Below(at, i) => (at, *i),
+    };
+    let link = at.link();
+    match link.node().edges()[i].target() {
+      Target::Node(_) => link.child_mut(i).replace_value(Some(value)),
+      Target::Value(_) => Some(link.replace_leaf(i, value)),
+    }
+  }
+
+  /// Prepares the removal of the value there. `mine` is the answer to the question
+  /// whether it is ours.
   fn plan_removal<'a>(
     self,
     mine: bool,
@@ -353,7 +456,7 @@ impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
   ) -> Result<Removal<'t, 'a, P, C, V, A>, NoRoom> {
     let link = match self {
       Self::Root(link) => link,
-      Self::Below(mut at, i) => match at.link().node().child(i).len() {
+      Self::Below(mut at, i) => match at.link().node().edges()[i].target().len() {
         0 => {
           let cut = at.plan_cut(i)?;
           return Ok(Removal::Cut(at, i, cut));
@@ -383,8 +486,8 @@ impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
 }
 
 impl<P: Counter, C: Clone, V: Clone, A: SharedAllocator> Place<'_, P, C, V, A> {
-  /// Takes the value out of the node at the end of `path`, below the shared node
-  /// here. Everything that a snapshot has stays as it is.
+  /// Takes the value at the end of `path` out, below the shared node here. Everything
+  /// that a snapshot has stays as it is.
   fn remove_below<'a>(
     mut self,
     path: &[u32],
@@ -414,10 +517,10 @@ impl<P: Counter, C: Clone, V: Clone, A: SharedAllocator> Place<'_, P, C, V, A> {
     i: usize,
     alloc: &'a A,
   ) -> Result<Junk<'a, P, C, V, A>, NoRoom> {
-    let node = follow(self.link().node(), path);
-    let is_left_over = node.value().is_none() && node.len() == 2;
-    let old = match (path.split_last(), self) {
-      (Some((&to_node, above)), mut place) if is_left_over => {
+    let node = node_at(self.link().node(), path);
+    let cut = Cut::of(node);
+    let old = match (cut, path.split_last(), self) {
+      (Cut::Join, Some((&to_node, above)), mut place) => {
         carry(place.link(), above, alloc, |link| {
           let (node, to_node) = (link.node(), to_node as usize);
           let low = &node.child(to_node).edges()[1 - i];
@@ -425,14 +528,22 @@ impl<P: Counter, C: Clone, V: Clone, A: SharedAllocator> Place<'_, P, C, V, A> {
           link.copy(node.value().cloned(), Change::Put(to_node, edge), alloc)
         })
       }
-      (None, Self::Below(at, to_node)) if is_left_over => {
-        // The first shared node goes. The one above it is ours and changes in place.
+      (Cut::Fold, Some((&to_node, above)), mut place) => {
+        let value = node_at(place.link().node(), path).value().cloned();
+        let value = value.expect("the node has a value");
+        carry_value(place.link(), above, to_node as usize, value, alloc)
+      }
+      // The first shared node goes. The one above it is ours and changes in place.
+      (Cut::Join, None, Self::Below(at, to_node)) => {
         let above = at.into_link();
         let low = Loose::copy_of(&above.node().child(to_node).edges()[1 - i], alloc)?;
         above.reserve_label(to_node, low.label().len())?;
         return Ok(Junk::Edge(above.join_edge(to_node, low)));
       }
-      (_, mut place) => carry(place.link(), path, alloc, |link| {
+      (Cut::Fold, None, Self::Below(at, to_node)) => {
+        return Ok(Junk::Edge(at.into_link().fold_node(to_node, alloc)));
+      }
+      (_, _, mut place) => carry(place.link(), path, alloc, |link| {
         link.copy(link.node().value().cloned(), Change::Cut(i), alloc)
       }),
     };
@@ -466,11 +577,12 @@ where
         if key.peek().is_none() {
           return Ok(Spot::Here(Place::Below(at, i)));
         }
-        if !node.edges()[i].child().is_ours() {
+        if !node.edges()[i].child().is_some_and(Link::is_ours) {
           return read_on::<K, _, _, _, _>(Place::Below(at, i), key, alloc);
         }
         at = at.down(i);
       }
+      Step::Leaf(i) => return Ok(Spot::Here(Place::Below(at, i))),
       Step::Off(off) => return Ok(Spot::Off(at, off)),
       Step::End => unreachable!("a key that ends is seen from the node above"),
     }
@@ -496,6 +608,10 @@ where
       Step::Down(i) => {
         path.push(i)?;
         node = node.child(i);
+      }
+      Step::Leaf(i) => {
+        path.push(i)?;
+        break None;
       }
       Step::End => break None,
       Step::Off(off) => break Some(off),
@@ -535,21 +651,24 @@ impl<P: Counter, C, V, A: Allocator> Drop for Lent<'_, '_, '_, P, C, V, A> {
   }
 }
 
-/// The entries that a bulk removal takes: all below a node, and perhaps its own.
+/// The entries that a bulk removal takes: all below a place, and perhaps the one there.
 struct Doomed<'n, P: Counter, C, V, A: Allocator> {
-  node: Node<'n, P, C, V, A>,
-  with_node: bool,
+  top: Target<'n, P, C, V, A>,
+  with_top: bool,
 }
 
 impl<'n, P: Counter, C, V, A: Allocator> Doomed<'n, P, C, V, A> {
   /// Calls `each` with every value, in the order of the keys.
   fn visit(&self, mut each: impl FnMut(&'n V)) -> Result<(), NoRoom> {
-    if self.with_node
-      && let Some(value) = self.node.value()
+    if self.with_top
+      && let Some(value) = self.top.value()
     {
       each(value);
     }
-    self.node.values_below(each)
+    match self.top {
+      Target::Node(node) => node.values_below(each),
+      Target::Value(_) => Ok(()),
+    }
   }
 }
 
@@ -578,6 +697,7 @@ where
     while link.is_ours() {
       match find::<K, _, _, _, _>(link.node(), &mut key) {
         Step::Down(i) => link = link.child_mut(i),
+        Step::Leaf(i) => return Ok(Some(link.replace_leaf(i, value))),
         Step::End => {
           let old = link.replace_value(Some(value));
           self.len += usize::from(old.is_none());
@@ -599,6 +719,11 @@ where
         Step::Down(i) => {
           path.push(i)?;
           node = node.child(i);
+        }
+        Step::Leaf(i) => {
+          let edge = &node.edges()[i];
+          let change = Change::Put(i, Loose::to_value(edge, value, alloc)?);
+          break (edge.target().value().cloned(), None, change);
         }
         Step::End => break (node.value().cloned(), Some(value), Change::None),
         Step::Off(off) => {
@@ -635,24 +760,18 @@ where
     };
     let (value, junk) = match locate::<K, _, _, _, _>(root, &mut key.peekable(), alloc)? {
       Spot::Here(mut place) => {
-        let link = place.link();
-        let Some(value) = link.node().value() else {
+        // The one question to this node.
+        let mine = place.is_ours();
+        let Some(value) = place.target().value() else {
           return Ok(None);
         };
-        // The one question to this node.
-        let mine = link.is_ours();
         let copy = if mine { None } else { copy(value) };
         let mut removal = place.plan_removal(mine, alloc)?;
-        let value = if mine {
-          removal.node().replace_value(None)
-        } else {
-          copy
-        };
+        let value = if mine { removal.take_value() } else { copy };
         (value, removal.commit(alloc))
       }
       Spot::Deep(mut place, path, None) => {
-        let node = follow(place.link().node(), path.as_slice());
-        let Some(value) = node.value() else {
+        let Some(value) = follow(place.link().node(), path.as_slice()).value() else {
           return Ok(None);
         };
         let copy = copy(value);
@@ -689,10 +808,10 @@ where
 
   /// Puts what `f` makes of the value at `key` in its place.
   ///
-  /// `f` gets the value itself if its node is ours, else a clone. While `f` has the
-  /// value itself the entry is out of the trie, and it stays out if `f` unwinds.
-  /// The room for its removal is made before, so that this needs only moves. In all
-  /// other cases nothing changes if something fails.
+  /// `f` gets the value itself if its node is ours and it is not plain, else a clone.
+  /// While `f` has the value itself the entry is out of the trie, and it stays out if `f`
+  /// unwinds. The room for its removal is made before, so that this needs only moves. In
+  /// all other cases nothing changes if something fails.
   pub(crate) fn upsert_with<'k, K, I, F>(&mut self, key: I, f: F) -> Result<(), NoRoom>
   where
     K: RadixKey<Owned = C> + ?Sized + 'k,
@@ -714,28 +833,34 @@ where
     };
     match locate::<K, _, _, _, _>(top, &mut key, alloc)? {
       Spot::Here(mut place) => {
-        let link = place.link();
         // The one question to this node.
-        let mine = link.is_ours();
-        let was_there = link.node().value().is_some();
-        if mine && was_there {
+        let mine = place.is_ours();
+        let was_there = place.target().value().is_some();
+        if mine && was_there && !is_plain::<V>() {
           let removal = place.plan_removal(mine, alloc)?;
           lend(removal, len, f, alloc);
           return Ok(());
         }
-        match f(link.node().value().cloned()) {
+        match f(place.target().value().cloned()) {
           Some(value) if mine => {
-            link.replace_value(Some(value));
-            *len += 1;
+            // What was there is plain.
+            place.replace_value(value);
+            *len += usize::from(!was_there);
           }
           Some(value) => {
+            let link = place.link();
             let copy = link.copy(Some(value), Change::None, alloc)?;
             let old = mem::replace(link, copy);
             *len += usize::from(!was_there);
             drop(old);
           }
           None if was_there => {
-            let junk = place.plan_removal(mine, alloc)?.commit(alloc);
+            let mut removal = place.plan_removal(mine, alloc)?;
+            if mine {
+              // It is plain, as above.
+              removal.take_value();
+            }
+            let junk = removal.commit(alloc);
             *len -= 1;
             drop(junk);
           }
@@ -752,18 +877,25 @@ where
         }
       }
       Spot::Deep(mut place, path, None) => {
-        let node = follow(place.link().node(), path.as_slice());
-        let was_there = node.value().is_some();
-        let junk = match f(node.value().cloned()) {
+        let path = path.as_slice();
+        let target = follow(place.link().node(), path);
+        let was_there = target.value().is_some();
+        let is_leaf = matches!(target, Target::Value(_));
+        let junk = match f(target.value().cloned()) {
           Some(value) => {
-            let old = carry(place.link(), path.as_slice(), alloc, |link| {
-              link.copy(Some(value), Change::None, alloc)
-            })?;
+            let old = match path.split_last() {
+              Some((&i, above)) if is_leaf => {
+                carry_value(place.link(), above, i as usize, value, alloc)?
+              }
+              _ => carry(place.link(), path, alloc, |link| {
+                link.copy(Some(value), Change::None, alloc)
+              })?,
+            };
             *len += usize::from(!was_there);
             Junk::Link(old)
           }
           None if was_there => {
-            let junk = place.remove_below(path.as_slice(), alloc)?;
+            let junk = place.remove_below(path, alloc)?;
             *len -= 1;
             junk
           }
@@ -774,7 +906,7 @@ where
       Spot::Deep(mut place, path, Some(off)) => {
         let gap = Gap::new::<K, _>(off, &mut key, alloc)?;
         if let Some(value) = f(None) {
-          let node = follow(place.link().node(), path.as_slice());
+          let node = node_at(place.link().node(), path.as_slice());
           gap.assert_order(node);
           let change = gap.change(node, value, alloc)?;
           let old = carry(place.link(), path.as_slice(), alloc, |link| {
@@ -809,26 +941,26 @@ where
     };
     let mut spot = locate::<K, _, _, _, _>(top, &mut key.peekable(), alloc)?;
 
-    // The subtree, and the node that keeps its value if the subtree goes.
-    let (node, keeps) = match &mut spot {
+    // The top of what goes, and whether its value stays.
+    let (top, keeps) = match &mut spot {
       Spot::Here(place) => {
-        let node = place.link().node();
-        (node, !with_key && node.value().is_some())
+        let top = place.target();
+        (top, !with_key && top.value().is_some())
       }
-      Spot::Off(at, Off::Inside(i, _)) => (at.link().node().child(*i), false),
+      Spot::Off(at, Off::Inside(i, _)) => (at.link().node().edges()[*i].target(), false),
       Spot::Deep(place, path, None) => {
-        let node = follow(place.link().node(), path.as_slice());
-        (node, !with_key && node.value().is_some())
+        let top = follow(place.link().node(), path.as_slice());
+        (top, !with_key && top.value().is_some())
       }
       Spot::Deep(place, path, Some(Off::Inside(i, _))) => {
-        let node = follow(place.link().node(), path.as_slice());
-        (node.child(*i), false)
+        let node = node_at(place.link().node(), path.as_slice());
+        (node.edges()[*i].target(), false)
       }
       Spot::Off(..) | Spot::Deep(..) => return Ok(0),
     };
     let doomed = Doomed {
-      node,
-      with_node: !keeps,
+      top,
+      with_top: !keeps,
     };
     let mut count = 0;
     doomed.visit(|_| count += 1)?;
@@ -846,6 +978,18 @@ where
       return Ok(count);
     }
     let junk = match spot {
+      // A plain value that stays comes into the edge.
+      Spot::Here(Place::Below(at, i)) if keeps && is_plain::<V>() => {
+        Junk::Edge(at.into_link().fold_node(i, alloc))
+      }
+      Spot::Deep(mut place, path, None) if keeps && is_plain::<V>() => {
+        let path = path.as_slice();
+        let value = follow(place.link().node(), path).value().cloned();
+        let value = value.expect("it stays");
+        let (&i, above) = path.split_last().expect("the key goes on");
+        let old = carry_value(place.link(), above, i as usize, value, alloc)?;
+        Junk::Link(old)
+      }
       Spot::Here(mut place) if keeps => {
         let link = place.link();
         if link.is_ours() {
@@ -951,7 +1095,7 @@ fn lend<'a, P: Counter, C, V, A: Allocator>(
   f: impl FnOnce(Option<V>) -> Option<V>,
   alloc: &'a A,
 ) {
-  let value = removal.node().replace_value(None);
+  let value = removal.take_value();
   let mut lent = Lent {
     removal: Some(removal),
     len,
@@ -960,6 +1104,6 @@ fn lend<'a, P: Counter, C, V, A: Allocator>(
   if let Some(value) = f(value)
     && let Some(mut removal) = lent.removal.take()
   {
-    removal.node().replace_value(Some(value));
+    removal.put_back(value);
   }
 }

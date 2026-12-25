@@ -540,19 +540,20 @@ fn large_allocator_prefix_teardown_releases_blocks_on_unwind() {
   alloc.assert_empty();
 }
 
-// Opening the transaction on an empty snapshot keeps all inserted nodes unique.
+// Opening the transaction on an empty snapshot keeps all inserted nodes unique. A value
+// of 16 bytes has a node of its own, unlike one of the smaller numbers.
 macro_rules! for_both_tries {
   (|$tree:ident, $alloc:ident| $body:block) => {{
     let $alloc = PanicCloneAlloc::default();
     {
-      let mut $tree = unsync::Radix::<u8, u8, _>::new_in($alloc.clone());
+      let mut $tree = unsync::Radix::<u8, u128, _>::new_in($alloc.clone());
       $body
     }
     $alloc.assert_empty();
 
     let $alloc = PanicCloneAlloc::default();
     {
-      let mut $tree = sync::Radix::<u8, u8, _>::new_in($alloc.clone()).txn();
+      let mut $tree = sync::Radix::<u8, u128, _>::new_in($alloc.clone()).txn();
       $body
       let len = $tree.len();
       assert_eq!($tree.commit().len(), len);
@@ -591,11 +592,37 @@ macro_rules! remove_entry {
 }
 
 #[test]
+fn a_number_needs_no_block() {
+  let alloc = PanicCloneAlloc::default();
+  {
+    let mut tree = unsync::Radix::<u8, u64, _>::new_in(alloc.clone());
+    for i in 0..4 {
+      tree.insert(&[i], 1);
+    }
+    // The first node has room for four edges.
+    assert_eq!((alloc.live_allocs(), alloc.alloc_calls()), (1, 1));
+    // The value goes into a node with the longer key, and back into the edge without it.
+    tree.insert(&[0, 0], 2);
+    assert_eq!((alloc.live_allocs(), alloc.alloc_calls()), (2, 2));
+    alloc.fail_clone.store(true, Relaxed);
+    assert_eq!(tree.remove(&[0, 0]), Some(2));
+    assert_eq!((alloc.live_allocs(), alloc.alloc_calls()), (1, 2));
+    assert_eq!(tree.get(&[0]), Some(&1));
+    for i in 0..4 {
+      assert_eq!(tree.remove(&[i]), Some(1));
+    }
+    assert_eq!((alloc.live_allocs(), alloc.alloc_calls()), (0, 2));
+  }
+  alloc.fail_clone.store(false, Relaxed);
+  alloc.assert_empty();
+}
+
+#[test]
 fn a_removal_from_a_wide_node_does_not_clone_the_allocator() {
   for method in REMOVALS {
     for_both_tries!(|tree, alloc| {
       for i in 0..9 {
-        tree.insert(&[i], i);
+        tree.insert(&[i], u128::from(i));
       }
       let live = alloc.live_allocs();
       let calls = alloc.alloc_calls();
@@ -605,7 +632,7 @@ fn a_removal_from_a_wide_node_does_not_clone_the_allocator() {
       assert_eq!(alloc.live_allocs(), live - 1); // the leaf
       assert_eq!(alloc.alloc_calls(), calls);
       for i in 0..9 {
-        assert_eq!(tree.get(&[i]), (i != 4).then_some(&i));
+        assert_eq!(tree.get(&[i]), (i != 4).then_some(&u128::from(i)));
       }
     });
   }
@@ -617,7 +644,7 @@ fn clearing_wide_descendants_keeps_prefix_without_cloning_allocator() {
     tree.insert(b"p", 42);
     tree.insert(b"q", 43);
     for i in 0..9 {
-      tree.insert(&[b'p', i], i);
+      tree.insert(&[b'p', i], u128::from(i));
     }
     let live = alloc.live_allocs();
     let calls = alloc.alloc_calls();
