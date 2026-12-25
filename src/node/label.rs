@@ -9,9 +9,10 @@
 //!   read. They lie in the edge itself exactly if `room` without its top bit is 0, else
 //!   in a buffer for so many components, and there is room for all of them. If they are
 //!   bytes and lie in the edge, all 16 bytes there are initialized.
-//! - **L2.** A buffer comes from the allocator of the trie. All allocators of a trie
-//!   are clones of one, so each can free what another one has given. The callers in
-//!   `trie/` have no other allocator than that of their `Root`.
+//! - **L2.** A buffer comes from an allocator of the trie. All of these are clones of one
+//!   [`SharedAllocator`], so each can free what another one has given: [`Label::lend`] asks
+//!   for that, and so does every new node. The callers in `trie/` have no other allocator
+//!   than that of their `Root`.
 //! - **L3.** Both hold whenever foreign code can run: `Clone` and destructors of
 //!   components, iterators, and all functions of the allocator.
 
@@ -28,6 +29,7 @@ use super::{
   bytes::{self, is_byte},
   room::NoRoom,
 };
+use crate::SharedAllocator;
 
 #[cfg(test)]
 mod tests;
@@ -299,7 +301,7 @@ impl<C, A: Allocator> Label<C, A> {
 
   #[inline]
   fn reserve(&mut self, more: usize) -> Result<(), NoRoom> {
-    // SAFETY: A buffer of this label came from its allocator, or from a clone of it.
+    // SAFETY: L2: a buffer of this label came from its allocator, or from a clone of it.
     unsafe { self.parts.reserve(more, &self.alloc) }
   }
 
@@ -391,9 +393,13 @@ impl<C, A: Allocator> Label<C, A> {
     self.parts.append(from, at);
   }
 
-  /// The same label, that borrows its allocator. `alloc` is that of the trie (L2).
+  /// The same label, that borrows its allocator. `alloc` is that of the trie, and frees
+  /// from here on what its clone has given (L2).
   #[inline]
-  pub(super) fn lend(self, alloc: &A) -> Label<C, &A> {
+  pub(super) fn lend(self, alloc: &A) -> Label<C, &A>
+  where
+    A: SharedAllocator,
+  {
     let label = ManuallyDrop::new(self);
     // SAFETY: Both fields are moved out once, and `label` is not used any more.
     let (parts, own) = unsafe { (ptr::read(&label.parts), ptr::read(&label.alloc)) };

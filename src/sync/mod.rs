@@ -43,7 +43,7 @@ use core::{
 };
 use std::alloc::Global;
 
-use crate::node::ArcKind as Kind;
+use crate::{SharedAllocator, node::ArcKind as Kind};
 
 #[path = "../face.rs"]
 #[allow(clippy::duplicate_mod, reason = "both faces are the same source")]
@@ -51,7 +51,7 @@ mod face;
 
 pub use face::*;
 
-impl<C, V, A: Allocator + Clone> Radix<C, V, A> {
+impl<C, V, A: SharedAllocator> Radix<C, V, A> {
   /// Opens a [`Txn`]: a clone of this trie, to be edited and then
   /// [`commit`](Txn::commit)ted as its next version. No edit reaches this trie.
   #[inline]
@@ -96,7 +96,7 @@ impl<C, V, A: Allocator> Txn<C, V, A> {
 }
 
 /// A clone is a snapshot of the edits up to now.
-impl<C, V, A: Allocator + Clone> Clone for Txn<C, V, A> {
+impl<C, V, A: SharedAllocator> Clone for Txn<C, V, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self(self.0.clone())

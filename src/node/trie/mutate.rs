@@ -44,7 +44,7 @@ use super::{
   Root,
   walk::{Off, Step, Walk, find},
 };
-use crate::Component;
+use crate::{Component, SharedAllocator};
 
 /// Room for the edges of a first node. A trie seldom stays at one edge.
 const FIRST_ROOM: usize = 4;
@@ -114,7 +114,7 @@ fn follow<'n, P: Counter, C, V, A: Allocator>(
 /// Copies the shared nodes from `link` down along `path`. `last` makes the copy of
 /// the one at the end, with the change in it. The copies hang in a chain of their
 /// own until all of them are there. Gives back the old link.
-fn carry<P: Counter, C: Clone, V: Clone, A: Allocator + Clone>(
+fn carry<P: Counter, C: Clone, V: Clone, A: SharedAllocator>(
   link: &mut Link<P, C, V, A>,
   path: &[u32],
   alloc: &A,
@@ -132,7 +132,7 @@ fn carry<P: Counter, C: Clone, V: Clone, A: Allocator + Clone>(
 
 /// [`carry`] for a change of one edge: edge `i` of the node at the end of `path` leads to
 /// this plain value.
-fn carry_value<P: Counter, C: Clone, V: Clone, A: Allocator + Clone>(
+fn carry_value<P: Counter, C: Clone, V: Clone, A: SharedAllocator>(
   link: &mut Link<P, C, V, A>,
   path: &[u32],
   i: usize,
@@ -154,7 +154,7 @@ enum Gap<C, A: Allocator> {
   Split(usize, usize, Label<C, A>),
 }
 
-impl<C: Component, A: Allocator + Clone> Gap<C, A> {
+impl<C: Component, A: SharedAllocator> Gap<C, A> {
   fn new(off: Off, key: &mut impl Walk<C>, alloc: &A) -> Result<Self, NoRoom> {
     Ok(match off {
       Off::New(at) => Self::New(at, key.rest(alloc)?),
@@ -224,7 +224,7 @@ impl<C: Component, A: Allocator + Clone> Gap<C, A> {
 }
 
 /// The first node of a trie, for the key whose components are `rest`.
-fn first_node<P: Counter, C: Clone, V, A: Allocator + Clone>(
+fn first_node<P: Counter, C: Clone, V, A: SharedAllocator>(
   rest: Label<C, A>,
   value: V,
   alloc: &A,
@@ -404,7 +404,7 @@ impl<'t, 'a, P: Counter, C, V, A: Allocator> Removal<'t, 'a, P, C, V, A> {
   }
 }
 
-impl<'t, P: Counter, C: Clone, V, A: Allocator + Clone> Place<'t, P, C, V, A> {
+impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
   /// The link to the node there.
   #[inline]
   fn link(&mut self) -> &mut Link<P, C, V, A> {
@@ -485,7 +485,7 @@ impl<'t, P: Counter, C: Clone, V, A: Allocator + Clone> Place<'t, P, C, V, A> {
   }
 }
 
-impl<P: Counter, C: Clone, V: Clone, A: Allocator + Clone> Place<'_, P, C, V, A> {
+impl<P: Counter, C: Clone, V: Clone, A: SharedAllocator> Place<'_, P, C, V, A> {
   /// Takes the value at the end of `path` out, below the shared node here. Everything
   /// that a snapshot has stays as it is.
   fn remove_below<'a>(
@@ -552,7 +552,7 @@ impl<P: Counter, C: Clone, V: Clone, A: Allocator + Clone> Place<'_, P, C, V, A>
 }
 
 /// Finds the place of a key, for an edit that can take a node out.
-fn locate<'t, 'a, P: Counter, C: Component, V, A: Allocator + Clone>(
+fn locate<'t, 'a, P: Counter, C: Component, V, A: SharedAllocator>(
   root: &'t mut Link<P, C, V, A>,
   key: &mut impl Walk<C>,
   alloc: &'a A,
@@ -584,7 +584,7 @@ fn locate<'t, 'a, P: Counter, C: Component, V, A: Allocator + Clone>(
 }
 
 /// Goes on below the first shared node. Changes nothing.
-fn read_on<'t, 'a, P: Counter, C: Component, V, A: Allocator + Clone>(
+fn read_on<'t, 'a, P: Counter, C: Component, V, A: SharedAllocator>(
   mut place: Place<'t, P, C, V, A>,
   key: &mut impl Walk<C>,
   alloc: &'a A,
@@ -665,7 +665,7 @@ where
   C: Component,
   V: Clone,
   P: Counter,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   /// Puts `value` at `key`, and gives back the value that was there. Of the key only
   /// the components are cloned that are stored.
@@ -1023,7 +1023,7 @@ where
 }
 
 /// A copy of a node that keeps its value and loses its edges.
-fn bare_copy<P: Counter, C, V: Clone, A: Allocator + Clone>(
+fn bare_copy<P: Counter, C, V: Clone, A: SharedAllocator>(
   link: &Link<P, C, V, A>,
   alloc: &A,
 ) -> Result<Link<P, C, V, A>, NoRoom> {

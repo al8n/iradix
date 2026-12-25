@@ -10,7 +10,7 @@ use super::{
   count::Counter,
   room::{NoRoom, reserve},
 };
-use crate::Component;
+use crate::{Component, SharedAllocator};
 
 mod cursor;
 mod mutate;
@@ -276,7 +276,7 @@ where
 impl<P, C, V, A> Clone for Root<P, C, V, A>
 where
   P: Counter,
-  A: Allocator + Clone,
+  A: SharedAllocator,
 {
   #[inline]
   fn clone(&self) -> Self {
@@ -295,7 +295,10 @@ where
 {
   /// Creates an empty trie. `const`: no allocation until the first insert.
   #[inline]
-  pub(crate) const fn new_in(alloc: A) -> Self {
+  pub(crate) const fn new_in(alloc: A) -> Self
+  where
+    A: SharedAllocator,
+  {
     Self {
       root: None,
       len: 0,
