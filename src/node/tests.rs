@@ -1,7 +1,7 @@
 //! Tests of the trie as a whole, and what the tests of its parts share.
 
 use super::{RcKind, Root, SliceWalk};
-use crate::Component;
+use crate::{Component, SharedAllocator};
 use core::{
   alloc::{AllocError, Allocator, Layout},
   cell::Cell,
@@ -125,6 +125,10 @@ unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
     );
   }
 }
+
+// SAFETY: All clones delegate to System, and share their numbers. One can unwind, which the
+// trait forbids: a trie stays right even then, and the tests check that.
+unsafe impl<const N: usize> SharedAllocator for StatefulAlloc<N> {}
 
 /// The walk of a key whose components lie side by side.
 pub(super) fn walk<C: Component>(key: &[C]) -> SliceWalk<'_, C> {

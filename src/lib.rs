@@ -12,6 +12,7 @@ extern crate alloc as std;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+mod allocator;
 mod key;
 
 // Both public tries share the allocator-aware copy-on-write implementation.
@@ -26,5 +27,6 @@ mod scratch;
 pub mod sync;
 pub mod unsync;
 
+pub use allocator::SharedAllocator;
 pub use key::{BorrowedKey, BorrowedKeyIter, Component, RadixKey, Utf8};
 pub use scratch::Scratch;
