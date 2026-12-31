@@ -139,14 +139,21 @@ pub(super) fn word<C>(key: &[C], at: usize) -> u128 {
 pub(super) fn common_len<C>(a: &[C], b: &[C]) -> Option<usize> {
   let most = a.len().min(b.len());
   let (a, b) = (as_bytes(&a[..most])?, as_bytes(&b[..most])?);
+  Some(common_bytes(a, b))
+}
+
+/// How many bytes at the front of two equal-length slices match.
+#[inline]
+fn common_bytes(a: &[u8], b: &[u8]) -> usize {
+  let most = a.len();
   // Behind the end both have the same zeros.
   for at in (0..most).step_by(WORD) {
     let equal = common(word(a, at), word(b, at));
     if equal < WORD {
-      return Some(at + equal);
+      return at + equal;
     }
   }
-  Some(most)
+  most
 }
 
 /// Fewer than 16 bytes, and zeros behind them.
