@@ -584,20 +584,58 @@ where
   ///
   /// The node where the end stands is not on the stack. A node goes there only if there is
   /// something left in it for later.
-  pub(crate) fn fold<T>(mut self, init: T, mut f: impl FnMut(T, &[C], &'a V) -> T) -> T {
-    let Some(value) = or_abort(self.next()) else {
+  pub(crate) fn fold<T>(self, init: T, mut f: impl FnMut(T, &[C], &'a V) -> T) -> T {
+    const INLINE: usize = 8;
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow<I, B: Allocator>(overflow: &mut Vec<I, &B>, item: I) {
+      or_abort(reserve(overflow, 1));
+      overflow.push(item);
+    }
+
+    if self.left == 0 {
       return init;
-    };
+    }
     let Self {
       front: mut end,
+      back,
+      front_start: start,
       front_stop: stop,
+      top_len,
       ..
     } = self;
-    let mut acc = f(init, &end.key, value);
-    while let Some(mut at) = end.stack.pop() {
-      while let Some(edge) = at.edges.get(at.next) {
-        at.next += 1;
-        let key_len = or_abort(end.extend_key(at.key_len, edge.label()));
+    let mut acc = init;
+    let (mut iter, mut at_key_len) = match start {
+      Start::At(own, top) => {
+        if let Some(value) = own {
+          if is_same(value, stop) {
+            return acc;
+          }
+          acc = f(acc, &end.key, value);
+        }
+        let Some(top) = top else {
+          return acc;
+        };
+        (top.edges().iter(), top_len)
+      }
+      Start::Done => {
+        let Some(frame) = end.stack.pop() else {
+          return acc;
+        };
+        (
+          frame.edges.get(frame.next..).unwrap_or(&[]).iter(),
+          frame.key_len,
+        )
+      }
+    };
+    let mut inline: [(&'a [Edge<P, C, V, A>], usize); INLINE] = [(&[], 0); INLINE];
+    let mut depth = 0usize;
+    let mut overflow: Vec<(&'a [Edge<P, C, V, A>], usize), &B> =
+      Vec::new_in(back.stack.allocator());
+    loop {
+      while let Some(edge) = iter.next() {
+        let key_len = or_abort(end.extend_key(at_key_len, edge.label()));
         let target = edge.target();
         if let Some(value) = target.value() {
           if is_same(value, stop) {
@@ -606,15 +644,35 @@ where
           acc = f(acc, &end.key, value);
         }
         if let Some(child) = target.with_edges() {
-          if at.next < at.edges.len() {
-            or_abort(reserve(&mut end.stack, 1));
-            end.stack.push(at);
+          let tail = iter.as_slice();
+          if !tail.is_empty() {
+            if let Some(slot) = inline.get_mut(depth) {
+              *slot = (tail, at_key_len);
+            } else {
+              push_overflow(&mut overflow, (tail, at_key_len));
+            }
+            depth += 1;
           }
-          at = Frame::new(child, 0, key_len);
+          iter = child.edges().iter();
+          at_key_len = key_len;
         }
       }
+      if let Some(next_depth) = depth.checked_sub(1) {
+        depth = next_depth;
+        let (edges, key_len) = if let Some(&entry) = inline.get(next_depth) {
+          entry
+        } else {
+          overflow.pop().expect("depth tracks overflow entries")
+        };
+        iter = edges.iter();
+        at_key_len = key_len;
+      } else if let Some(frame) = end.stack.pop() {
+        iter = frame.edges.get(frame.next..).unwrap_or(&[]).iter();
+        at_key_len = frame.key_len;
+      } else {
+        return acc;
+      }
     }
-    acc
   }
 
   /// Calls `f` with all that is left, from the back. This aborts if there is no room.
