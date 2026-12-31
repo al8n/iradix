@@ -188,6 +188,11 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     self.parts.as_slice()
   }
 
+  #[inline]
+  pub(crate) const fn label_len(&self) -> usize {
+    self.parts.len()
+  }
+
   /// The first 16 bytes of the label, and more bytes behind it if it is shorter. Only for
   /// a label of bytes that lies in the edge.
   #[inline]

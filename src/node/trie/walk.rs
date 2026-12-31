@@ -66,6 +66,10 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
 
   #[inline]
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize {
+    if edge.label_len() == 1 {
+      self.at += 1;
+      return 1;
+    }
     let (label, left) = (edge.label(), self.left());
     let most = label.len().min(left.len());
     let matched = if let Some(word) = edge.word() {
@@ -188,7 +192,7 @@ pub(super) fn find<C: Component, P: Counter, V, A: Allocator>(
   };
   let edge = &node.edges()[i];
   let matched = key.follow(edge);
-  if matched == edge.label().len() {
+  if matched == edge.label_len() {
     match edge.target() {
       Target::Node(_) => Step::Down(i),
       Target::Value(_) if key.is_done() => Step::Leaf(i),
