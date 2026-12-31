@@ -765,3 +765,227 @@ fn borrowed_key_and_iter_traits_and_auto_traits() {
   assert_eq!(detached_slice.len(), 5);
   assert_eq!(detached_slice[0].0, "b");
 }
+
+#[test]
+fn all_integer_types_preserve_numeric_order() {
+  use std::collections::BTreeMap;
+
+  fn check_int<T>(samples: &[T])
+  where
+    T: RadixKey<Owned = u8> + Ord + Copy + core::fmt::Debug,
+  {
+    let mut sorted = samples.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for pair in sorted.windows(2) {
+      assert!(
+        collect(&pair[0]) < collect(&pair[1]),
+        "encoding broke order for {:?} < {:?}",
+        pair[0],
+        pair[1]
+      );
+    }
+
+    let mut u_trie: crate::unsync::Radix<u8, usize> = crate::unsync::Radix::new();
+    let mut s_txn = crate::sync::Radix::<u8, usize>::new().txn();
+    let mut model: BTreeMap<T, usize> = BTreeMap::new();
+    for (idx, &k) in samples.iter().enumerate() {
+      u_trie.insert(&k, idx);
+      s_txn.insert(&k, idx);
+      model.insert(k, idx);
+    }
+    let s_trie = s_txn.commit();
+
+    let expected_vals: Vec<usize> = model.values().copied().collect();
+    assert!(u_trie.values().copied().eq(expected_vals.iter().copied()));
+    assert!(s_trie.values().copied().eq(expected_vals.iter().copied()));
+
+    for (&k, &v) in &model {
+      assert_eq!(u_trie.get(&k), Some(&v));
+      assert_eq!(s_trie.get(&k), Some(&v));
+    }
+
+    if sorted.len() >= 4 {
+      let lo = sorted[1];
+      let hi = sorted[sorted.len() - 2];
+      let want: Vec<usize> = model.range(lo..=hi).map(|(_, &v)| v).collect();
+      let got_u: Vec<usize> = u_trie.values_range(lo..=hi).copied().collect();
+      let got_s: Vec<usize> = s_trie.range(lo..=hi).map(|(_, &v)| v).collect();
+      assert_eq!(got_u, want);
+      assert_eq!(got_s, want);
+    }
+  }
+
+  check_int(&[u8::MAX, 128, 127, 1, 0]);
+  check_int(&[u16::MAX, 256, 255, 1, 0]);
+  check_int(&[u32::MAX, 0x0102_0304, 65_536, 256, 255, 1, 0]);
+  check_int(&[u64::MAX, 1 << 40, 1 << 16, 256, 255, 1, 0]);
+  check_int(&[u128::MAX, 1 << 96, 1 << 64, 1 << 32, 256, 255, 1, 0]);
+
+  check_int(&[i8::MAX, 1, 0, -1, i8::MIN]);
+  check_int(&[i16::MAX, 256, 255, 1, 0, -1, -256, -257, i16::MIN]);
+  check_int(&[i32::MAX, 65_536, 256, 1, 0, -1, -256, -65_536, i32::MIN]);
+  check_int(&[i64::MAX, 1 << 40, 256, 1, 0, -1, -256, -(1 << 40), i64::MIN]);
+  check_int(&[
+    i128::MAX,
+    1 << 96,
+    1 << 64,
+    256,
+    1,
+    0,
+    -1,
+    -256,
+    -(1 << 64),
+    -(1 << 96),
+    i128::MIN,
+  ]);
+}
+
+#[test]
+fn all_text_wrappers_set_is_text() {
+  use std::{borrow::Cow, rc::Rc};
+
+  const {
+    assert!(<str as RadixKey>::IS_TEXT);
+    assert!(<&str as RadixKey>::IS_TEXT);
+    assert!(<&&str as RadixKey>::IS_TEXT);
+    assert!(<&mut str as RadixKey>::IS_TEXT);
+    assert!(<String as RadixKey>::IS_TEXT);
+    assert!(<&mut String as RadixKey>::IS_TEXT);
+    assert!(<Box<str> as RadixKey>::IS_TEXT);
+    assert!(<Rc<str> as RadixKey>::IS_TEXT);
+    assert!(<Cow<'_, str> as RadixKey>::IS_TEXT);
+    #[cfg(target_has_atomic = "ptr")]
+    assert!(<std::sync::Arc<str> as RadixKey>::IS_TEXT);
+
+    assert!(!<[Utf8] as RadixKey>::IS_TEXT);
+    assert!(!<Vec<Utf8> as RadixKey>::IS_TEXT);
+    assert!(!<Box<[Utf8]> as RadixKey>::IS_TEXT);
+    assert!(!<Rc<[Utf8]> as RadixKey>::IS_TEXT);
+    assert!(!<[u8] as RadixKey>::IS_TEXT);
+    assert!(!<u64 as RadixKey>::IS_TEXT);
+    #[cfg(feature = "std")]
+    {
+      assert!(!<std::path::Path as RadixKey>::IS_TEXT);
+      assert!(!<std::ffi::OsStr as RadixKey>::IS_TEXT);
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn path_and_pathbuf_full_operations_and_edge_cases() {
+  use crate::Scratch;
+  use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+  };
+
+  let mut u_trie: crate::unsync::Radix<OsString, u32> = crate::unsync::Radix::new();
+  let mut s_txn = crate::sync::Radix::<OsString, u32>::new().txn();
+  let mut model: BTreeMap<Vec<OsString>, u32> = BTreeMap::new();
+
+  let entries: &[(&str, u32)] = &[
+    ("", 0),
+    (".", 1),
+    ("./a", 2),
+    ("a", 3),
+    ("a/b", 4),
+    ("a/b/c", 5),
+    ("a/b/d", 6),
+    ("a/bc", 7),
+    ("a/../b", 8),
+    ("/abs/one", 9),
+    ("/abs/two", 10),
+  ];
+  for &(raw, val) in entries {
+    let p = Path::new(raw);
+    let pb = PathBuf::from(raw);
+    assert_eq!(u_trie.insert(p, val), None);
+    assert_eq!(s_txn.insert(&pb, val), None);
+    model.insert(collect(p), val);
+  }
+
+  // Interior `.` and redundant separators normalize to the same components as `"a/b"`.
+  assert_eq!(u_trie.insert(Path::new("a//b/./"), 40), Some(4));
+  assert_eq!(s_txn.insert(Path::new("a//b/./"), 40), Some(4));
+  model.insert(collect(Path::new("a/b")), 40);
+
+  let s_trie = s_txn.commit();
+
+  // Exact lookups, ancestors, prefix walks, descendants, ranges, scans.
+  for &(raw, _) in entries {
+    let p = Path::new(raw);
+    let want = model.get(&collect(p));
+    assert_eq!(u_trie.get(p), want);
+    assert_eq!(s_trie.get(p), want);
+  }
+  assert_eq!(u_trie.get_ancestor(Path::new("a/b/missing")), Some(&40));
+  assert_eq!(u_trie.strict_ancestor(Path::new("a/b/c")), Some(&40));
+  assert_eq!(s_trie.get_ancestor(Path::new("a/bc/deep")), Some(&7));
+
+  let ab_prefix = collect(Path::new("a/b"));
+  let want_prefix: Vec<u32> = model
+    .iter()
+    .filter(|(k, _)| k.starts_with(&ab_prefix))
+    .map(|(_, &v)| v)
+    .collect();
+  assert!(
+    u_trie
+      .walk_prefix(Path::new("a/b"))
+      .map(|(_, &v)| v)
+      .eq(want_prefix.iter().copied())
+  );
+  assert!(
+    s_trie
+      .descendants_inclusive(Path::new("a/b"))
+      .copied()
+      .eq(want_prefix.iter().copied())
+  );
+  assert!(
+    u_trie
+      .walk_prefix_strict(Path::new("a/b"))
+      .map(|(_, &v)| v)
+      .eq([5, 6])
+  );
+  assert!(u_trie.descendants(Path::new("a/b")).copied().eq([5, 6]));
+
+  // Range and Scan with `Path` bounds (including mid-edge divergence on `/abs/m`).
+  let lo = Path::new("a/b");
+  let hi = Path::new("a/bc");
+  let want_range: Vec<u32> = model
+    .range(collect(lo)..=collect(hi))
+    .map(|(_, &v)| v)
+    .collect();
+  assert!(
+    u_trie
+      .range(lo..=hi)
+      .map(|(_, &v)| v)
+      .eq(want_range.iter().copied())
+  );
+  assert!(
+    s_trie
+      .values_range(lo..=hi)
+      .copied()
+      .eq(want_range.iter().copied())
+  );
+  let mut scratch = Scratch::new();
+  let mut scan = u_trie.scan(lo..=hi, &mut scratch).unwrap();
+  let mut scanned = Vec::new();
+  while let Some((_, &v)) = scan.try_next().unwrap() {
+    scanned.push(v);
+  }
+  assert_eq!(scanned, want_range);
+  drop(scan);
+
+  // Removals preserve snapshots and match model.
+  let snap = u_trie.clone();
+  assert_eq!(u_trie.remove(Path::new("a/b/c")), Some(5));
+  assert_eq!(u_trie.remove_descendants(Path::new("a/b")), 1);
+  assert_eq!(u_trie.delete_prefix(Path::new("/abs")), 2);
+  let drained = u_trie.drain_prefix(Path::new("a"));
+  assert_eq!(drained, [3, 8, 40, 7]);
+  assert_eq!(snap.len(), model.len());
+  assert_eq!(snap.get(Path::new("a/b/c")), Some(&5));
+}
