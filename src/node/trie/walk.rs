@@ -64,7 +64,7 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
     Some(node.search_owned(first))
   }
 
-  #[inline]
+  #[inline(always)]
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize {
     let (label, left) = (edge.label(), self.left());
     let most = label.len().min(left.len());
