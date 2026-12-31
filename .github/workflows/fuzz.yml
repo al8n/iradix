@@ -1,0 +1,80 @@
+name: fuzz
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'README'
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.md'
+      - '**.txt'
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Seconds per fuzz target'
+        required: false
+        default: '600'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-fuzz:
+    name: fuzz (pr model)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update nightly && rustup default nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz
+      - name: Short differential model fuzz run
+        run: cargo fuzz run model -- -max_total_time=30 -max_len=4096
+      - name: Upload failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-pr-model
+          path: fuzz/artifacts/model
+          if-no-files-found: ignore
+
+  weekly-fuzz:
+    name: fuzz (weekly ${{ matrix.target }})
+    if: (github.event_name == 'schedule' && github.repository == 'al8n/iradix') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [model, ops, nodes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore fuzz corpus
+        uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: weekly-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: weekly-corpus-${{ matrix.target }}-
+      - name: Install Rust
+        run: rustup update nightly && rustup default nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz
+      - name: Run weekly fuzz target
+        env:
+          SECONDS: ${{ inputs.seconds || '600' }}
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$SECONDS" -max_len=8192
+      - name: Upload failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-weekly-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
