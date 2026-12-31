@@ -270,8 +270,8 @@ jobs:
             --work-dir "$RUNNER_TEMP/icount/work"
             --label "$LABEL"
             --release-rev auto
-            --max-release-ir-regression-pct "$ICOUNT_RELEASE_MAX_IR_REGRESSION_PCT"
-            --allowed "$ICOUNT_ALLOWED_FILE"
+            --release-max-ir-regression-pct "$ICOUNT_RELEASE_MAX_IR_REGRESSION_PCT"
+            --allowed-file "$ICOUNT_ALLOWED_FILE"
             --json-out "$results_json"
             --csv-out "$results_csv"
           )
