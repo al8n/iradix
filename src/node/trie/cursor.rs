@@ -18,7 +18,7 @@ use super::{
     count::Counter,
     room::{NoRoom, or_abort, reserve, reuse},
   },
-  Root,
+  Root, SmallStack,
   walk::{Off, Step, Walk, find},
 };
 use crate::{
@@ -584,37 +584,74 @@ where
   ///
   /// The node where the end stands is not on the stack. A node goes there only if there is
   /// something left in it for later.
-  pub(crate) fn fold<T>(mut self, init: T, mut f: impl FnMut(T, &[C], &'a V) -> T) -> T {
-    let Some(value) = or_abort(self.next()) else {
+  pub(crate) fn fold<T>(self, init: T, mut f: impl FnMut(T, &[C], &'a V) -> T) -> T {
+    if self.left == 0 {
       return init;
-    };
+    }
     let Self {
       front: mut end,
+      back,
+      front_start: start,
       front_stop: stop,
+      top_len,
       ..
     } = self;
-    let mut acc = f(init, &end.key, value);
-    while let Some(mut at) = end.stack.pop() {
-      while let Some(edge) = at.edges.get(at.next) {
-        at.next += 1;
-        let key_len = or_abort(end.extend_key(at.key_len, edge.label()));
-        let target = edge.target();
-        if let Some(value) = target.value() {
+    let mut acc = init;
+    let mut at = match start {
+      Start::At(own, top) => {
+        if let Some(value) = own {
           if is_same(value, stop) {
             return acc;
           }
           acc = f(acc, &end.key, value);
         }
-        if let Some(child) = target.with_edges() {
-          if at.next < at.edges.len() {
-            or_abort(reserve(&mut end.stack, 1));
-            end.stack.push(at);
-          }
-          at = Frame::new(child, 0, key_len);
+        let Some(top) = top else {
+          return acc;
+        };
+        (top.edges().iter(), top_len)
+      }
+      Start::Done => {
+        let Some(frame) = end.stack.pop() else {
+          return acc;
+        };
+        (
+          frame.edges.get(frame.next..).unwrap_or(&[]).iter(),
+          frame.key_len,
+        )
+      }
+    };
+    let mut waiting = SmallStack::<_, 16, _>::new_in(back.stack.allocator());
+    loop {
+      let Some(edge) = at.0.next() else {
+        match waiting.pop() {
+          Some(above) => at = above,
+          None => match end.stack.pop() {
+            Some(frame) => {
+              at = (
+                frame.edges.get(frame.next..).unwrap_or(&[]).iter(),
+                frame.key_len,
+              );
+            }
+            None => return acc,
+          },
         }
+        continue;
+      };
+      let key_len = or_abort(end.extend_key(at.1, edge.label()));
+      let target = edge.target();
+      if let Some(value) = target.value() {
+        if is_same(value, stop) {
+          return acc;
+        }
+        acc = f(acc, &end.key, value);
+      }
+      if let Some(child) = target.with_edges() {
+        if !at.0.as_slice().is_empty() {
+          or_abort(waiting.push(at));
+        }
+        at = (child.edges().iter(), key_len);
       }
     }
-    acc
   }
 
   /// Calls `f` with all that is left, from the back. This aborts if there is no room.
