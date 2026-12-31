@@ -110,6 +110,7 @@ const _: () = {
   assert!(Is::<std::alloc::System>::SHARED);
   assert!(Is::<&Arena>::SHARED && Is::<Rc<Arena>>::SHARED && Is::<Arc<Arena>>::SHARED);
   assert!(Is::<&dyn Allocator>::SHARED);
+  assert!(Is::<Rc<dyn Allocator>>::SHARED && Is::<Arc<dyn Allocator>>::SHARED);
   // These have clones too, but in other arenas.
   assert!(!Is::<Arena>::SHARED && !Is::<Box<Arena>>::SHARED);
 };
@@ -249,4 +250,69 @@ fn threads_share_an_arena() {
   });
   assert!(log.is_closed());
   log.assert_balanced();
+}
+
+#[test]
+fn shared_allocator_dyn_and_system_impls() {
+  // `&dyn Allocator`
+  let arena = Arena::default();
+  {
+    let dyn_ref: &dyn Allocator = &arena;
+    let mut trie = unsync::Radix::<u8, Box<usize>, _>::new_in(dyn_ref);
+    fill(&mut trie, [0, 1, 2, 3, 4], true);
+    let snap = trie.clone();
+    empty(&mut trie, [4, 3, 2, 1, 0], true);
+    assert_eq!(snap.len(), KEYS);
+  }
+  arena.log.assert_balanced();
+
+  // `Rc<dyn Allocator>`
+  let arena = Rc::new(Arena::default());
+  let log = arena.log.clone();
+  {
+    let dyn_rc: Rc<dyn Allocator> = arena;
+    let mut trie = unsync::Radix::<u8, Box<usize>, _>::new_in(dyn_rc);
+    fill(&mut trie, [2, 0, 4, 1, 3], true);
+    let drained = trie.drain_prefix(&key(0)[..10]);
+    assert_eq!(drained.len(), KEYS);
+  }
+  assert!(log.is_closed());
+  log.assert_balanced();
+
+  // `Arc<dyn Allocator + Send + Sync>` across threads
+  let arena = Arc::new(Arena::default());
+  let log = arena.log.clone();
+  {
+    let dyn_arc: Arc<dyn Allocator + Send + Sync> = arena;
+    let mut txn = sync::Radix::<u8, Box<usize>, _>::new_in(dyn_arc).txn();
+    for i in 0..KEYS {
+      assert_eq!(txn.insert(&key(i), Box::new(i)), None);
+    }
+    let tree = txn.commit();
+    let other = tree.clone();
+    thread::scope(|scope| {
+      scope.spawn(move || {
+        for i in 0..KEYS {
+          assert_eq!(other.get(&key(i)), Some(&Box::new(i)));
+        }
+      });
+    });
+  }
+  assert!(log.is_closed());
+  log.assert_balanced();
+
+  // Owned `std::alloc::System` directly (not via `&System`).
+  #[cfg(feature = "std")]
+  {
+    let mut local = unsync::Radix::<u8, usize, _>::new_in(std::alloc::System);
+    fill(&mut local, [0, 2, 4, 1, 3], true);
+    empty(&mut local, [1, 3, 0, 2, 4], false);
+
+    let mut txn = sync::Radix::<u8, usize, _>::new_in(std::alloc::System).txn();
+    for i in 0..KEYS {
+      txn.insert(&key(i), i);
+    }
+    let tree = txn.commit();
+    assert_eq!(tree.len(), KEYS);
+  }
 }
