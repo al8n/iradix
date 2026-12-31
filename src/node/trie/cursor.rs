@@ -234,12 +234,20 @@ where
     first(edge.target())
   }
 
-  /// The last value before the end, which is as [`put_at`](Self::put_at) has left it.
+  /// The last value before the end, after `start_range` has advanced `next` by 1 on
+  /// every frame above the last one.
+  #[inline(never)]
   fn last_before(&self) -> Option<&'a V> {
-    let mut frames = self.stack.iter().rev();
-    frames.find_map(|frame| match frame.next.checked_sub(1) {
+    let (last_frame, above) = self.stack.split_last()?;
+    let from = |frame: &Frame<'a, P, C, V, A>, prev: Option<usize>| match prev {
       Some(i) => last(frame.edges[i].target()),
       None => frame.node.value(),
+    };
+    from(last_frame, last_frame.next.checked_sub(1)).or_else(|| {
+      above
+        .iter()
+        .rev()
+        .find_map(|frame| from(frame, frame.next.checked_sub(2)))
     })
   }
 
@@ -314,6 +322,8 @@ enum Start<'a, P: Counter, C, V, A: Allocator> {
   Done,
   /// With this value, if there is one, and then with all that is below this node.
   At(Option<&'a V>, Option<Node<'a, P, C, V, A>>),
+  /// Positioned by `start_range`, with `back_stop` deferred until `next_back`.
+  Range,
 }
 
 impl<P: Counter, C, V, A: Allocator> Clone for Start<'_, P, C, V, A> {
@@ -434,11 +444,13 @@ where
     } else {
       self.front_stop = self.back.first_behind();
     }
-    self.back_stop = self.front.last_before();
     match self.front.stack.split_last_mut() {
       None => self.front_start = Start::At(top.value(), Some(top)),
       // The way goes on in these edges, and what comes after it is behind them.
-      Some((_, above)) => above.iter_mut().for_each(|frame| frame.next += 1),
+      Some((_, above)) => {
+        above.iter_mut().for_each(|frame| frame.next += 1);
+        self.front_start = Start::Range;
+      }
     }
     self.left = trie.len();
     Ok(())
@@ -519,6 +531,11 @@ where
     }
     let value = match self.front_start {
       Start::Done => self.front.forward()?,
+      Start::Range => {
+        let value = self.front.forward()?;
+        self.front_start = Start::Done;
+        value
+      }
       Start::At(own, top) => {
         if let Some(top) = top {
           reserve(&mut self.front.stack, 1)?;
@@ -549,6 +566,10 @@ where
   pub(crate) fn next_back(&mut self) -> Result<Option<&'a V>, NoRoom> {
     if self.left == 0 {
       return Ok(None);
+    }
+    if matches!(self.front_start, Start::Range) {
+      self.back_stop = self.front.last_before();
+      self.front_start = Start::Done;
     }
     let value = match self.back_start {
       Start::Done => self.back.backward()?,
