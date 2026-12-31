@@ -3351,3 +3351,84 @@ proptest! {
     }
   }
 }
+
+#[test]
+fn snapshot_isolation_wide_table_long_labels_and_boxed_values() {
+  let mut trie: Radix<u8, Box<u64>> = Radix::new();
+  let mut model: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+  trie.insert(b"".as_slice(), Box::new(0));
+  model.insert(Vec::new(), 0);
+  for i in 0u8..22 {
+    let mut k = vec![i; 19];
+    k.push(b'a');
+    trie.insert(&k, Box::new(u64::from(i) + 1));
+    model.insert(k, u64::from(i) + 1);
+  }
+  let mut nested = vec![4u8; 19];
+  nested.extend_from_slice(b"a/nested-long-label-suffix");
+  trie.insert(&nested, Box::new(400));
+  model.insert(nested.clone(), 400);
+
+  let snap0 = trie.clone();
+
+  // Mutate across 22 -> 17 -> 16 -> 15 (table -> list) and join long labels.
+  for i in 15u8..22 {
+    let mut k = vec![i; 19];
+    k.push(b'a');
+    assert_eq!(trie.remove(&k), Some(Box::new(u64::from(i) + 1)));
+  }
+  let mut k4 = vec![4u8; 19];
+  k4.push(b'a');
+  assert!(trie.delete_exact(&k4));
+  let snap1 = trie.clone();
+  let snap1_entries: Vec<(Vec<u8>, u64)> = snap1.iter().map(|(k, v)| (k, **v)).collect();
+
+  // Re-grow past 16 edges, clear_edges via remove_descendants, then re-insert.
+  for i in 15u8..24 {
+    trie.insert(&[i], Box::new(1000 + u64::from(i)));
+  }
+  let snap2 = trie.clone();
+  let snap2_entries: Vec<(Vec<u8>, u64)> = snap2.iter().map(|(k, v)| (k, **v)).collect();
+  assert!(trie.remove_descendants(b"".as_slice()) >= 20);
+  assert_eq!(trie.len(), 1);
+  for i in 0u8..20 {
+    assert_eq!(trie.insert(&[i], Box::new(2000 + u64::from(i))), None);
+  }
+  assert_eq!(trie.len(), 21);
+  assert!(trie.is_canonical());
+
+  // All earlier snapshots stay bit-for-bit unchanged across every key length.
+  assert!(snap0.is_canonical());
+  assert!(snap0.iter().map(|(k, v)| (k, **v)).eq(model.into_iter()));
+  assert!(snap1.is_canonical());
+  assert!(snap1.iter().map(|(k, v)| (k, **v)).eq(snap1_entries));
+  assert!(snap2.is_canonical());
+  assert!(snap2.iter().map(|(k, v)| (k, **v)).eq(snap2_entries));
+
+  // Non-byte component with Drop (`String`) snapshot isolation.
+  let mut seg: Radix<String, Box<u32>> = Radix::new();
+  for i in 0u32..10 {
+    let k = [
+      String::from("ns"),
+      std::format!("k{i:02}"),
+      String::from("leaf"),
+    ];
+    seg.insert(&k, Box::new(i));
+  }
+  let seg_snap = seg.clone();
+  let seg_before: Vec<(Vec<String>, u32)> = seg_snap.iter().map(|(k, v)| (k, **v)).collect();
+  assert_eq!(
+    seg.delete_prefix(&[String::from("ns"), String::from("k03")]),
+    1
+  );
+  seg.upsert_with(
+    &[
+      String::from("ns"),
+      String::from("k05"),
+      String::from("leaf"),
+    ],
+    |old| old.map(|v| Box::new(*v + 100)),
+  );
+  assert!(seg.is_canonical() && seg_snap.is_canonical());
+  assert!(seg_snap.iter().map(|(k, v)| (k, **v)).eq(seg_before));
+}
