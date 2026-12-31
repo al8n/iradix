@@ -572,7 +572,7 @@ where
       self.front_start = Start::Done;
     }
     let value = match self.back_start {
-      Start::Done => self.back.backward()?,
+      Start::Done | Start::Range => self.back.backward()?,
       Start::At(own, top) => {
         if KEYS {
           self.back.extend_key(0, &self.front.key[..self.top_len])?;
