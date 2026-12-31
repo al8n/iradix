@@ -174,10 +174,11 @@ let drained: Vec<u32, &System> = routes.drain_prefix(b"/");
 assert_eq!(drained, [2]);
 ```
 
-Nodes, labels longer than 16 components and drained values use `A`. A drained vector
-keeps its allocator and can outlive the trie. A key's allocator can differ from the
-trie's. Allocations made by user keys, components, values or callbacks remain under
-their own control.
+Nodes, labels longer than 16 bytes (`16 / size_of::<C>()` components for non-zero-sized
+`C`; zero-sized components stay inline) and drained values use `A`. A drained vector keeps
+its allocator and can outlive the trie. A key's allocator can differ from the trie's.
+Allocations made by user keys, components, values or callbacks remain under their own
+control.
 
 A read never asks `A` for memory, so a trie in an arena that is full can still be read.
 An iterator has its path and the keys that it gives back in the global allocator, and a
@@ -250,20 +251,43 @@ block is freed. A second panic during unwinding aborts the process.
 room. Each of them has a form that returns an `AllocError` instead, such as
 `try_insert`: for a trie in an arena that can be full.
 
+## Migrating from 0.5 to 0.6
+
+0.6 introduces several breaking changes:
+
+- String tries use `Radix<Utf8, V>` instead of `Radix<char, V>` and return `String` /
+  `&str` keys.
+- All iterators are double-ended (`.rev()` replaces `*_rev()` and `Rev*`), and `iter()`
+  returns `Iter` instead of `Range`.
+- Custom allocators require [`SharedAllocator`] (`&alloc`, `Rc<A>`, `Arc<A>`, `Global`, or
+  `System`), and reads allocate keys in the global allocator (or in a [`Scratch`]) rather
+  than from `A`.
+- The `watch` / `future` / `tokio` / `smol` features are replaced by `ptr_eq`,
+  `shares_prefix`, and `for_each_changed` (zero external dependencies).
+- `sync::Radix` supports in-place `&mut self` edits, and `sync::Txn` derefs to
+  `sync::Radix`.
+
+See [`MIGRATING.md`](MIGRATING.md) for side-by-side upgrade examples and
+[`CHANGELOG.md`](CHANGELOG.md) for the complete list of changes.
+
 ## Benchmarks
 
 `benches/comparison.rs` measures iradix against [`radix_trie`], [`patricia_tree`],
-[`qp-trie`], [`im`]'s `OrdMap`, and `std`'s `BTreeMap` across insert / get / iter /
-remove / snapshot-then-insert, on random and path-like keysets — numbers and
-methodology in [`benches/README.md`](benches/README.md). The shape of the results:
-among *ordered* prefix maps iradix leads on insert/get/remove, and its
-copy-on-write snapshot stays O(1) — a clone-then-insert runs in nanoseconds where
-an ephemeral map deep-copies — which is the reason to reach for a persistent trie.
+[`qp-trie`], [`im`]'s `OrdMap`, [`imbl`]'s `OrdMap`, [`rpds`]'s `RedBlackTreeMap`, and
+`std`'s `BTreeMap` across `insert` / `get_hit` / `get_miss` / `iter` / `iter_arc` /
+`range_10` / `remove` / `snapshot_insert`, on random and path-like keysets — methodology
+and sample numbers in [`benches/README.md`](benches/README.md). Across the suite, iradix
+leads all contenders on `insert`, on `get_hit` / `get_miss` over random keys, and on
+`snapshot_insert` over shared-prefix paths (an O(1) copy-on-write clone + insert in ~115 ns
+where an ephemeral `BTreeMap` deep-copies the whole map), and leads the persistent maps
+(`im`, `imbl`, `rpds`) on almost every workload.
 
 [`radix_trie`]: https://docs.rs/radix_trie
 [`patricia_tree`]: https://docs.rs/patricia_tree
 [`qp-trie`]: https://docs.rs/qp-trie
 [`im`]: https://docs.rs/im
+[`imbl`]: https://docs.rs/imbl
+[`rpds`]: https://docs.rs/rpds
 
 ## `#![no_std]`
 

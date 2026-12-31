@@ -6,17 +6,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.6.0]
 
+See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
+
 ### Added
 
 - `try_insert`, `try_remove`, `try_delete_exact`, `try_upsert_with`,
   `try_remove_descendants`, `try_delete_prefix`, `try_drain_descendants` and
-  `try_drain_prefix`, on `unsync::Radix` and on `sync::Txn`. They return an
+  `try_drain_prefix`, on `unsync::Radix`, `sync::Radix` and `sync::Txn`. They return an
   `AllocError` when the allocator has no room, and the trie is as it was then.
 - `sync::Radix` can be edited in place: it has all functions of `unsync::Radix`. A
   transaction is still the way to the next version of a trie that others hold.
-- `sync::Txn` has all functions of a `Radix`, through `Deref`. It is `Clone`, and
-  `From<sync::Radix>` takes a trie over without a clone.
-- `FromIterator<(Vec<C>, V)>` for `unsync::Radix`.
+- `sync::Txn` has all functions of a `Radix`, through `Deref` and `DerefMut`. It is
+  `Clone`, and `From<sync::Radix>` takes a trie over without a clone.
+- `FromIterator<(Vec<C>, V)>` for `unsync::Radix` (both faces now implement it for every
+  `C: Component`, checking UTF-8 validity for `Utf8`).
+- `SharedAllocator` (`unsafe trait SharedAllocator: Allocator + Clone`), implemented for
+  `Global`, `System` (with `std`), `&A`, `Rc<A>` and `Arc<A>` (for any
+  `A: Allocator + ?Sized`).
 - `Utf8`, a byte of a string, and `Component`, which is every type that is `Ord + Clone`
   and `Utf8`.
 - `RadixKey::as_owned`: a key type whose components lie side by side can say so, and a
@@ -25,9 +31,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   allocate nothing.
 - `next_ref` and `next_back_ref` of `Iter` and `Range` lend the key.
 - `ptr_eq`, `shares_prefix` and `for_each_changed` compare two versions by the nodes that
-  they share.
-- `scan` and `scan_prefix` go through a range or a prefix in the memory of a `Scratch`,
-  which the next scan uses again, and return an `AllocError` when it cannot grow.
+  they share, with `examples/watch.rs` showing how to wait for changes using `std` alone.
+- `Scratch` and `Scan`, with `scan` and `scan_prefix` going through a range or a prefix in
+  reusable memory and returning an `AllocError` when the scratch allocator cannot grow.
 
 ### Changed
 
@@ -61,7 +67,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keys that they give back are in the global allocator: a key is a `Vec<C>` and no
   `Vec<C, A>`. Reads ask for nothing more than `A: Allocator`, and `Ancestors` and
   `PathEntries` have no parameter for one.
-- `iter` has a type of its own, `Iter`, which knows its length. So does `Keys`.
+- **BREAKING:** `iter` and `<&Radix as IntoIterator>::IntoIter` now return a dedicated
+  `Iter` type (instead of `Range`), which implements `ExactSizeIterator` and
+  `DoubleEndedIterator`. `Keys` likewise implements `ExactSizeIterator` and
+  `DoubleEndedIterator`.
 - The two ends of an iterator meet at the address of a value. So it compares no keys on
   the way, and keeps no copy of a bound.
 - An edit copies each node that a snapshot shares once, with the change already in the
@@ -388,7 +397,8 @@ an unwind leaves the trie and `len` consistent and never drops or loses a return
 value. Panicking `Drop` and allocation failure are out of scope — both abort while
 unwinding, matching the standard library.
 
-[Unreleased]: https://github.com/al8n/iradix/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/al8n/iradix/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/al8n/iradix/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/al8n/iradix/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/al8n/iradix/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/al8n/iradix/compare/v0.3.0...v0.3.1
