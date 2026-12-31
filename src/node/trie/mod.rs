@@ -141,11 +141,12 @@ where
 {
   /// Returns a reference to the value stored at exactly the components yielded by
   /// `key`, if any. Zero allocation: `key` is walked lazily.
+  #[inline]
   fn get(self, mut key: impl Walk<C>) -> Option<&'a V> {
     let mut node = self;
     while let Some(found) = key.search(node) {
       let edge = &node.edges()[found.ok()?];
-      if key.follow(edge) < edge.label().len() {
+      if !key.matches(edge) {
         return None;
       }
       match edge.target() {

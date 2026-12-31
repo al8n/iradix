@@ -26,6 +26,13 @@ pub(crate) trait Walk<C: Component> {
   /// least, whatever a comparison would say the next time.
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize;
 
+  /// Whether the whole label of `edge` matches what is left of the key, advancing past
+  /// it on a match. On a mismatch, the walk position is unspecified.
+  #[inline]
+  fn matches<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> bool {
+    self.follow(edge) == edge.label_len()
+  }
+
   /// Whether the key ends here.
   fn is_done(&mut self) -> bool;
 
@@ -81,6 +88,29 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
     };
     self.at += matched;
     matched
+  }
+
+  #[inline]
+  fn matches<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> bool {
+    let len = edge.label_len();
+    let left = self.left();
+    if left.len() < len {
+      return false;
+    }
+    let ok = if let Some(word) = edge.word() {
+      bytes::common(word, bytes::word(self.key, self.at)) >= len
+    } else {
+      let label = edge.label();
+      if let Some(same) = bytes::same_bytes(label, &left[..len]) {
+        same
+      } else {
+        label[1..] == left[1..len]
+      }
+    };
+    if ok {
+      self.at += len;
+    }
+    ok
   }
 
   #[inline]
@@ -235,6 +265,10 @@ impl<K: RadixKey + ?Sized> Walk<K::Owned> for AnyWalk<'_, K> {
 
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> usize {
     either!(self, key => key.follow(edge))
+  }
+
+  fn matches<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> bool {
+    either!(self, key => key.matches(edge))
   }
 
   fn is_done(&mut self) -> bool {
