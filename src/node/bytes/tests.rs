@@ -107,3 +107,120 @@ fn two_keys_are_the_same_up_to_their_first_different_byte() {
   }
   assert_eq!(common_len(&["no"], &["bytes"]), None);
 }
+
+#[test]
+fn non_static_types_exercise_is_transmute_without_false_positives() {
+  use crate::unsync::Radix;
+
+  #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+  struct BorrowedByte<'a>(u8, PhantomData<&'a u8>);
+
+  fn check<'a>(local: &'a u8, other: &'a u8) {
+    // Same size and `needs_drop == false` as plain / byte types, so `is<T, U>()`
+    // bypasses the size/drop fast-path and executes the lifetime-widening transmute.
+    const {
+      assert!(size_of::<&u8>() == size_of::<usize>() && !mem::needs_drop::<&u8>());
+      assert!(
+        size_of::<PhantomData<&()>>() == size_of::<()>() && !mem::needs_drop::<PhantomData<&()>>()
+      );
+      assert!(
+        size_of::<BorrowedByte<'_>>() == size_of::<u8>() && !mem::needs_drop::<BorrowedByte<'_>>()
+      );
+    }
+    assert!(!is_plain::<&'a u8>());
+    assert!(!is_plain::<PhantomData<&'a ()>>());
+    assert!(!is_byte::<BorrowedByte<'a>>());
+
+    // Live tries with non-`'static` values and components.
+    let mut refs: Radix<u8, &'a u8> = Radix::new();
+    refs.insert(b"a", local);
+    refs.insert(b"ab", other);
+    let snap = refs.clone();
+    assert_eq!(refs.insert(b"a", other), Some(local));
+    assert_eq!(snap.get(b"a"), Some(&local));
+    assert!(!refs.shares_prefix(&snap, b"a"));
+    assert_eq!(refs.remove(b"ab"), Some(other));
+
+    let mut zsts: Radix<u8, PhantomData<&'a ()>> = Radix::new();
+    zsts.insert(b"x", PhantomData);
+    zsts.insert(b"xy", PhantomData);
+    let zsnap = zsts.clone();
+    assert_eq!(zsts.remove(b"x"), Some(PhantomData));
+    assert_eq!(zsnap.len(), 2);
+
+    let mut comps: Radix<BorrowedByte<'a>, u32> = Radix::new();
+    let k1 = [BorrowedByte(1, PhantomData), BorrowedByte(2, PhantomData)];
+    let k2 = [BorrowedByte(1, PhantomData), BorrowedByte(3, PhantomData)];
+    comps.insert(&k1, 10);
+    comps.insert(&k2, 20);
+    assert_eq!(comps.get(&k1), Some(&10));
+    assert_eq!(comps.remove(&k1), Some(10));
+    assert_eq!(comps.get(&k2), Some(&20));
+  }
+
+  let a = 11u8;
+  let b = 22u8;
+  check(&a, &b);
+}
+
+#[test]
+fn utf8_is_treated_as_byte_component() {
+  assert!(is_byte::<Utf8>());
+  for b in [0u8, b'a', 0xc3, 0xa9, 0xff] {
+    assert_eq!(byte(&Utf8::new(b)), Some(b));
+  }
+  let s = Utf8::slice("hello world 0123456789");
+  assert_eq!(word(s, 0).to_le_bytes(), *b"hello world 0123");
+  assert_eq!(
+    common_len(Utf8::slice("héllo"), Utf8::slice("hèllo")),
+    Some(2)
+  );
+}
+
+#[test]
+fn find_handles_unaligned_byte_lists() {
+  let mut buf = [0xAAu8; LIST + 16];
+  let step = if cfg!(miri) { 17 } else { 1 };
+  for offset in 0..16 {
+    for i in 0..LIST {
+      buf[offset + i] = (i as u8).wrapping_mul(13).wrapping_add(offset as u8);
+    }
+    let list: &[u8; LIST] = buf[offset..offset + LIST].try_into().unwrap();
+    let check_byte = |byte: u8| {
+      let expected = list.iter().position(|x| *x == byte).unwrap_or(LIST);
+      assert_eq!(find(list, byte), expected, "offset={offset} byte={byte}");
+      assert_eq!(
+        find_in_words(list, byte),
+        expected,
+        "offset={offset} byte={byte}"
+      );
+      let smaller = list[..9].iter().filter(|x| **x < byte).count();
+      assert_eq!(rank(list, 9, byte), smaller);
+    };
+    for byte in (0..=255u8).step_by(step) {
+      check_byte(byte);
+    }
+    for hit in [list[0], list[8], list[LIST - 1]] {
+      check_byte(hit);
+    }
+  }
+}
+
+#[test]
+fn same_bits_covers_every_plain_type() {
+  assert!(same_bits(&(), &()));
+  assert!(same_bits(&true, &true) && !same_bits(&true, &false));
+  assert!(same_bits(&'é', &'é') && !same_bits(&'é', &'è'));
+  assert!(same_bits(&1u8, &1u8) && !same_bits(&1u8, &2u8));
+  assert!(same_bits(&1u16, &1u16) && !same_bits(&1u16, &2u16));
+  assert!(same_bits(&1u32, &1u32) && !same_bits(&1u32, &2u32));
+  assert!(same_bits(&1u64, &1u64) && !same_bits(&1u64, &2u64));
+  assert!(same_bits(&1usize, &1usize) && !same_bits(&1usize, &2usize));
+  assert!(same_bits(&-1i8, &-1i8) && !same_bits(&-1i8, &1i8));
+  assert!(same_bits(&-1i16, &-1i16) && !same_bits(&-1i16, &1i16));
+  assert!(same_bits(&-1i32, &-1i32) && !same_bits(&-1i32, &1i32));
+  assert!(same_bits(&-1i64, &-1i64) && !same_bits(&-1i64, &1i64));
+  assert!(same_bits(&-1isize, &-1isize) && !same_bits(&-1isize, &1isize));
+  assert!(same_bits(&f32::NAN, &f32::NAN) && !same_bits(&0.0f32, &-0.0f32));
+  assert!(same_bits(&f64::NAN, &f64::NAN) && !same_bits(&0.0f64, &-0.0f64));
+}

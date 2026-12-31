@@ -457,3 +457,253 @@ fn a_node_has_room_for_what_comes_next() {
   drop(node);
   alloc.assert_empty();
 }
+
+#[test]
+fn large_and_overaligned_values_grow_copy_and_drop_across_all_layouts() {
+  use crate::Utf8;
+
+  #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+  #[repr(align(128))]
+  struct AlignedComp(u8);
+
+  #[derive(Clone, PartialEq, Eq, Debug)]
+  #[repr(align(64))]
+  struct AlignedVal(u8);
+
+  fn check_byte_layout<P: Counter, C: Component + Debug, V: Clone + PartialEq + Debug>(
+    make_c: impl Fn(u8) -> C,
+    make_v: impl Fn(u8) -> V,
+  ) {
+    const { assert!(!Shape::<P, C, V, BigAlloc>::VALUE_IN_FRONT) };
+    let alloc = BigAlloc::default();
+    let mut node = Link::<P, C, V, BigAlloc>::with_room(0, &alloc).unwrap();
+    node.replace_value(Some(make_v(250)));
+
+    // Empty-room search_owned on VALUE_IN_FRONT == false.
+    assert_eq!(node.node().search_owned(&make_c(0)), Err(0));
+
+    // Grow across 0 -> 4 -> 8 -> 16 -> 32 edges while holding a value behind the edges.
+    let count = if cfg!(miri) { 20u8 } else { 36u8 };
+    for i in 0..count {
+      let c = make_c(i);
+      let at = node.node().search_owned(&c).unwrap_err();
+      let label = Label::copy_of(&[c], alloc.clone()).unwrap();
+      node
+        .insert_edge(at, Loose::leaf(label, make_v(i), &alloc).unwrap())
+        .unwrap();
+      assert_eq!(node.node().value(), Some(&make_v(250)));
+      assert!(node.node().index_is_right());
+    }
+
+    // Copy across table -> table (None, Put, Cut, Add) and table -> list (17 -> 16).
+    let copy_none = node.copy(Some(make_v(251)), Change::None, &alloc).unwrap();
+    assert_eq!(copy_none.node().value(), Some(&make_v(251)));
+    assert_eq!(copy_none.node().len(), usize::from(count));
+    assert!(copy_none.node().index_is_right());
+
+    let copy_cut = node
+      .copy(Some(make_v(252)), Change::Cut(0), &alloc)
+      .unwrap();
+    assert_eq!(copy_cut.node().len(), usize::from(count) - 1);
+    assert!(copy_cut.node().index_is_right());
+
+    let put_label = Label::copy_of(&[make_c(0)], alloc.clone()).unwrap();
+    let copy_put = node
+      .copy(
+        Some(make_v(249)),
+        Change::Put(0, Loose::leaf(put_label, make_v(248), &alloc).unwrap()),
+        &alloc,
+      )
+      .unwrap();
+    assert_eq!(copy_put.node().len(), usize::from(count));
+    assert_eq!(copy_put.node().value(), Some(&make_v(249)));
+    assert_eq!(
+      copy_put.node().edges()[0].target().value(),
+      Some(&make_v(248))
+    );
+    assert!(copy_put.node().index_is_right());
+
+    let extra_c = make_c(200);
+    let extra_at = node.node().search_owned(&extra_c).unwrap_err();
+    let extra_label = Label::copy_of(&[extra_c], alloc.clone()).unwrap();
+    let copy_add = node
+      .copy(
+        Some(make_v(253)),
+        Change::Add(
+          extra_at,
+          Loose::leaf(extra_label, make_v(200), &alloc).unwrap(),
+        ),
+        &alloc,
+      )
+      .unwrap();
+    assert_eq!(copy_add.node().len(), usize::from(count) + 1);
+    assert!(copy_add.node().index_is_right());
+
+    // Shrink in place down to 17, then copy with Change::Cut to cross 17 -> 16 (table -> list).
+    while node.node().len() > 17 {
+      let last = node.node().len() - 1;
+      drop(node.take_edge(last, &alloc));
+    }
+    let copy_list = node
+      .copy(Some(make_v(254)), Change::Cut(0), &alloc)
+      .unwrap();
+    assert_eq!(copy_list.node().len(), 16);
+    assert!(copy_list.node().index_is_right());
+    assert_eq!(copy_list.node().value(), Some(&make_v(254)));
+
+    // Verify original `node` value & edges are intact.
+    assert_eq!(node.node().value(), Some(&make_v(250)));
+    assert_eq!(node.node().len(), 17);
+    assert!(node.node().index_is_right());
+
+    drop((copy_none, copy_cut, copy_put, copy_add, copy_list, node));
+    alloc.assert_empty();
+  }
+
+  check_byte_layout::<RcKind, u8, [u64; 5]>(|i| i, |i| [u64::from(i); 5]);
+  check_byte_layout::<ArcKind, u8, [u64; 5]>(|i| i, |i| [u64::from(i); 5]);
+  check_byte_layout::<RcKind, u8, AlignedVal>(|i| i, AlignedVal);
+  check_byte_layout::<ArcKind, u8, AlignedVal>(|i| i, AlignedVal);
+  check_byte_layout::<RcKind, Utf8, [u64; 5]>(Utf8::new, |i| [u64::from(i); 5]);
+  check_byte_layout::<ArcKind, Utf8, AlignedVal>(Utf8::new, AlignedVal);
+
+  // Over-aligned component (align 128) + over-aligned value (align 64) + Drop component (`String`).
+  let alloc = BigAlloc::default();
+  let mut aligned =
+    Link::<ArcKind, AlignedComp, AlignedVal, BigAlloc>::with_room(0, &alloc).unwrap();
+  aligned.replace_value(Some(AlignedVal(99)));
+  assert_eq!(aligned.node().search_owned(&AlignedComp(0)), Err(0));
+  for i in 0u8..10 {
+    let at = aligned.node().search_owned(&AlignedComp(i)).unwrap_err();
+    let label = Label::copy_of(&[AlignedComp(i)], alloc.clone()).unwrap();
+    aligned
+      .insert_edge(at, Loose::leaf(label, AlignedVal(i), &alloc).unwrap())
+      .unwrap();
+    assert_eq!(aligned.node().value(), Some(&AlignedVal(99)));
+    assert!(aligned.node().index_is_right());
+  }
+  let aligned_copy = aligned
+    .copy(Some(AlignedVal(100)), Change::None, &alloc)
+    .unwrap();
+  assert_eq!(aligned_copy.node().value(), Some(&AlignedVal(100)));
+  assert_eq!(aligned_copy.node().len(), 10);
+  drop((aligned_copy, aligned));
+  alloc.assert_empty();
+
+  let mut strings =
+    Link::<RcKind, std::string::String, [u64; 5], BigAlloc>::with_room(0, &alloc).unwrap();
+  strings.replace_value(Some([7; 5]));
+  for i in 0u8..10 {
+    let key = format!("k{i:02}");
+    let at = strings.node().search_owned(&key).unwrap_err();
+    let label = Label::copy_of(&[key], alloc.clone()).unwrap();
+    strings
+      .insert_edge(at, Loose::leaf(label, [u64::from(i); 5], &alloc).unwrap())
+      .unwrap();
+    assert_eq!(strings.node().value(), Some(&[7; 5]));
+  }
+  let strings_copy = strings.copy(Some([8; 5]), Change::Cut(3), &alloc).unwrap();
+  assert_eq!(strings_copy.node().len(), 9);
+  assert_eq!(strings_copy.node().value(), Some(&[8; 5]));
+  drop((strings_copy, strings));
+  alloc.assert_empty();
+}
+
+#[test]
+fn zst_components_with_and_without_drop_in_full_trie() {
+  use crate::node::{Cursor, Root, SliceWalk};
+
+  #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+  #[repr(align(128))]
+  struct AlignedZst;
+
+  // ZST with Drop: exact creation/drop accounting across splits, joins, snapshots, and teardown.
+  std::thread_local! {
+    static ZST_CREATED: Cell<usize> = const { Cell::new(0) };
+    static ZST_DROPPED: Cell<usize> = const { Cell::new(0) };
+  }
+
+  #[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+  struct DropZst;
+
+  impl DropZst {
+    fn new() -> Self {
+      ZST_CREATED.with(|c| c.set(c.get() + 1));
+      Self
+    }
+  }
+
+  impl Clone for DropZst {
+    fn clone(&self) -> Self {
+      Self::new()
+    }
+  }
+
+  impl Drop for DropZst {
+    fn drop(&mut self) {
+      ZST_DROPPED.with(|c| c.set(c.get() + 1));
+    }
+  }
+
+  const {
+    assert!(size_of::<AlignedZst>() == 0 && !mem::needs_drop::<AlignedZst>());
+    assert!(size_of::<DropZst>() == 0 && mem::needs_drop::<DropZst>());
+  }
+
+  // Aligned ZST without Drop: `block.firsts()` and `block.edges()` coincide at offset `FIRSTS`.
+  let alloc = BigAlloc::default();
+  let mut trie = Root::<RcKind, AlignedZst, u64, BigAlloc>::new_in(alloc.clone());
+  for len in [20usize, 5, 2, 1, 0] {
+    let key = vec![AlignedZst; len];
+    assert_eq!(trie.insert(SliceWalk::new(&key), len as u64).unwrap(), None);
+  }
+  let snap = trie.clone();
+  assert_eq!(
+    trie.remove(SliceWalk::new(&[AlignedZst; 2])).unwrap(),
+    Some(2)
+  );
+  assert_eq!(
+    trie
+      .delete_prefix(SliceWalk::new(&[AlignedZst; 5]))
+      .unwrap(),
+    2
+  );
+  assert_eq!(trie.len(), 2);
+  assert_eq!(snap.len(), 5);
+  let mut cursor = Cursor::<_, _, _, _, _, true>::new_in(std::alloc::Global);
+  cursor.start(&snap);
+  let mut lens = Vec::new();
+  while let Some(&v) = cursor.next().unwrap() {
+    lens.push((cursor.front_key().len(), v));
+  }
+  assert_eq!(lens, [(0, 0), (1, 1), (2, 2), (5, 5), (20, 20)]);
+  drop((trie, snap));
+  alloc.assert_empty();
+
+  // ZST with Drop: exact creation/drop accounting across splits, joins, snapshots, and teardown.
+  ZST_CREATED.with(|c| c.set(0));
+  ZST_DROPPED.with(|c| c.set(0));
+  {
+    let mut drop_trie = Root::<ArcKind, DropZst, Box<usize>, BigAlloc>::new_in(alloc.clone());
+    let k10: Vec<_> = (0..10).map(|_| DropZst::new()).collect();
+    let k3: Vec<_> = (0..3).map(|_| DropZst::new()).collect();
+    let k1: Vec<_> = (0..1).map(|_| DropZst::new()).collect();
+    drop_trie
+      .insert(SliceWalk::new(&k10), Box::new(10))
+      .unwrap();
+    drop_trie.insert(SliceWalk::new(&k3), Box::new(3)).unwrap();
+    drop_trie.insert(SliceWalk::new(&k1), Box::new(1)).unwrap();
+    let snap = drop_trie.clone();
+    assert_eq!(
+      drop_trie.remove(SliceWalk::new(&k3)).unwrap(),
+      Some(Box::new(3))
+    );
+    assert_eq!(snap.len(), 3);
+    assert_eq!(drop_trie.len(), 2);
+  }
+  let created = ZST_CREATED.with(Cell::get);
+  let dropped = ZST_DROPPED.with(Cell::get);
+  assert!(created > 14);
+  assert_eq!(dropped, created);
+  alloc.assert_empty();
+}

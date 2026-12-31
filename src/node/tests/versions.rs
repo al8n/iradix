@@ -304,3 +304,111 @@ fn a_transaction_can_hold_the_marks() {
   let new = new.commit();
   assert!(!new.shares_prefix(&old, b"jobs/"));
 }
+
+#[test]
+fn for_each_changed_fallback_many_edges_few_marks_and_utf8_and_plain_types() {
+  use crate::{BorrowedKey, Utf8};
+  use std::string::String;
+
+  // Fallback arm in `for_each_changed`: `old.len() + new.len() >= 16 * marks.len()`
+  // when both `old` and `new` are `Target::Node` with `rest == []`.
+  fn check_fallback<V: Clone>(make: impl Fn(u8) -> V) {
+    let mut old = Trie::new();
+    for i in 0u8..20 {
+      old.insert(&[i], make(i));
+    }
+    let mut new = old.clone();
+    new.insert(&[5], make(105));
+    new.insert(&[20], make(120));
+    // `old.len() + new.len() == 41 >= 16 * 1` and `>= 16 * 2`.
+    let mut one_hit = Trie::new();
+    one_hit.insert(&[5], vec![5]);
+    assert_eq!(changed(&new, &old, &one_hit), [[5]]);
+
+    let mut one_miss = Trie::new();
+    one_miss.insert(&[7], vec![7]);
+    assert!(changed(&new, &old, &one_miss).is_empty());
+
+    let mut one_added = Trie::new();
+    one_added.insert(&[20], vec![20]);
+    assert_eq!(changed(&new, &old, &one_added), [[20]]);
+
+    let mut two_marks = Trie::new();
+    two_marks.insert(&[5], vec![5]);
+    two_marks.insert(&[7], vec![7]);
+    assert_eq!(changed(&new, &old, &two_marks), [[5]]);
+
+    let mut below_leaf = Trie::new();
+    below_leaf.insert(&[5, 99], vec![5, 99]);
+    assert!(changed(&new, &old, &below_leaf).is_empty());
+
+    let mut root_mark = Trie::new();
+    root_mark.insert(b"".as_slice(), vec![]);
+    assert_eq!(changed(&new, &old, &root_mark), [b"".as_slice()]);
+
+    // Subtree edit below `[5]`: fallback descends through `[5]` to child marks.
+    let mut sub_new = old.clone();
+    sub_new.insert(&[5, 1], make(201));
+    let mut sub_marks = Trie::new();
+    sub_marks.insert(&[5, 1], vec![5, 1]);
+    sub_marks.insert(&[5, 2], vec![5, 2]);
+    assert_eq!(changed(&sub_new, &old, &sub_marks), [[5, 1]]);
+  }
+  check_fallback(u64::from);
+  check_fallback(Box::new);
+
+  // `Radix<Utf8, String>` with multi-byte character split ("é" vs "è") and partial-char prefix.
+  let mut old_s = unsync::Radix::<Utf8, String>::new();
+  old_s.insert("é/1", String::from("a"));
+  old_s.insert("è/1", String::from("b"));
+  old_s.insert("jobs/1", String::from("c"));
+  let mut new_s = old_s.clone();
+  new_s.insert("é/2", String::from("d"));
+  let half = &Utf8::slice("é")[..1];
+  assert!(!new_s.shares_prefix(&old_s, half));
+  assert!(!new_s.shares_prefix(&old_s, "é"));
+  assert!(new_s.shares_prefix(&old_s, "è"));
+  assert!(new_s.shares_prefix(&old_s, "jobs/"));
+  let mut marks_s = unsync::Radix::<Utf8, &str>::new();
+  marks_s.insert("é", "acute");
+  marks_s.insert("è", "grave");
+  marks_s.insert("jobs/", "jobs");
+  let mut called = vec![];
+  new_s.for_each_changed(&old_s, &marks_s, |m| called.push(*m));
+  assert_eq!(called, ["acute"]);
+
+  // `Radix<String, Box<u32>>` with `BorrowedKey`.
+  let mut old_seg = unsync::Radix::<String, Box<u32>>::new();
+  old_seg.insert(BorrowedKey::new(&["ns", "a"]), Box::new(1));
+  old_seg.insert(BorrowedKey::new(&["ns", "b"]), Box::new(2));
+  let mut new_seg = old_seg.clone();
+  new_seg.insert(BorrowedKey::new(&["ns", "a", "x"]), Box::new(3));
+  assert!(!new_seg.shares_prefix(&old_seg, BorrowedKey::new(&["ns", "a"])));
+  assert!(new_seg.shares_prefix(&old_seg, BorrowedKey::new(&["ns", "b"])));
+
+  // Plain-value bit comparison across `f32`, `bool`, `char`, and signed/unsigned integers.
+  let mut f32_old = Trie::<f32>::new();
+  f32_old.insert(b"nan", f32::NAN);
+  f32_old.insert(b"zero", 0.0f32);
+  let mut f32_new = f32_old.clone();
+  f32_new.insert(b"nan", f32::NAN);
+  f32_new.insert(b"zero", -0.0f32);
+  assert!(f32_new.shares_prefix(&f32_old, b"nan"));
+  assert!(!f32_new.shares_prefix(&f32_old, b"zero"));
+
+  let mut bool_old = Trie::<bool>::new();
+  bool_old.insert(b"a", true);
+  let mut bool_new = bool_old.clone();
+  bool_new.insert(b"a", true);
+  assert!(bool_new.shares_prefix(&bool_old, b"a"));
+  bool_new.insert(b"a", false);
+  assert!(!bool_new.shares_prefix(&bool_old, b"a"));
+
+  let mut char_old = Trie::<char>::new();
+  char_old.insert(b"c", 'é');
+  let mut char_new = char_old.clone();
+  char_new.insert(b"c", 'é');
+  assert!(char_new.shares_prefix(&char_old, b"c"));
+  char_new.insert(b"c", 'è');
+  assert!(!char_new.shares_prefix(&char_old, b"c"));
+}
