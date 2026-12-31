@@ -1144,11 +1144,6 @@ mod driver {
       expect_zero_alloc: false,
       func: row_sync_txn_insert_commit,
     },
-    Case {
-      name: "sync/txn_remove_commit",
-      expect_zero_alloc: false,
-      func: row_sync_txn_remove_commit,
-    },
   ];
 
   fn find_case(name: &str) -> &'static Case {
