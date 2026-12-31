@@ -134,6 +134,12 @@ pub(super) fn word<C>(key: &[C], at: usize) -> u128 {
   }
 }
 
+/// Whether two component slices are identical byte-for-byte. `None` if they are no bytes.
+#[inline]
+pub(super) fn same_bytes<C>(a: &[C], b: &[C]) -> Option<bool> {
+  Some(as_bytes(a)? == as_bytes(b)?)
+}
+
 /// How many components at the front are the same in both. `None` if they are no bytes.
 #[inline]
 pub(super) fn common_len<C>(a: &[C], b: &[C]) -> Option<usize> {

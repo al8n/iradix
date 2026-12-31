@@ -26,6 +26,13 @@ pub(crate) trait Walk<C: Component> {
   /// least, whatever a comparison would say the next time.
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize;
 
+  /// Whether the whole label of `edge` matches what is left of the key, advancing past
+  /// it on a match. On a mismatch, the walk position is unspecified.
+  #[inline]
+  fn matches<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> bool {
+    self.follow(edge) == edge.label_len()
+  }
+
   /// Whether the key ends here.
   fn is_done(&mut self) -> bool;
 
@@ -84,6 +91,24 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
   }
 
   #[inline]
+  fn matches<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> bool {
+    let len = edge.label_len();
+    let left = self.left();
+    if left.len() < len {
+      return false;
+    }
+    let ok = if let Some(word) = edge.word() {
+      bytes::common(word, bytes::word(self.key, self.at)) >= len
+    } else {
+      match_long(edge.label(), &left[..len])
+    };
+    if ok {
+      self.at += len;
+    }
+    ok
+  }
+
+  #[inline]
   fn is_done(&mut self) -> bool {
     self.at == self.key.len()
   }
@@ -96,6 +121,17 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
   #[inline]
   fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<C, A>, NoRoom> {
     Label::copy_of(self.left(), alloc.clone())
+  }
+}
+
+/// Compares an out-of-line or non-byte edge label against an equal-length key prefix.
+#[cold]
+#[inline(never)]
+fn match_long<C: Component>(label: &[C], prefix: &[C]) -> bool {
+  if let Some(same) = bytes::same_bytes(label, prefix) {
+    same
+  } else {
+    label[1..] == prefix[1..]
   }
 }
 
@@ -235,6 +271,10 @@ impl<K: RadixKey + ?Sized> Walk<K::Owned> for AnyWalk<'_, K> {
 
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> usize {
     either!(self, key => key.follow(edge))
+  }
+
+  fn matches<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> bool {
+    either!(self, key => key.matches(edge))
   }
 
   fn is_done(&mut self) -> bool {

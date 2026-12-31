@@ -162,6 +162,11 @@ impl<C> Parts<C> {
   }
 
   #[inline]
+  pub(super) fn len(&self) -> usize {
+    self.len as usize
+  }
+
+  #[inline]
   pub(super) fn as_slice(&self) -> &[C] {
     // SAFETY: L1: so many components are initialized there. The place in the edge is
     // aligned for them, and so is a buffer.
