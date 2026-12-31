@@ -103,6 +103,10 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     &self.label
   }
 
+  pub(crate) fn label_len(&self) -> usize {
+    self.label.len()
+  }
+
   /// Labels are compared one component after the other here.
   pub(crate) fn word(&self) -> Option<u128> {
     None
