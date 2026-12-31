@@ -90,3 +90,23 @@ fn shared_tries_can_be_deep() {
     check!(Trie::new().txn(), freeze, Trie::txn);
   });
 }
+
+/// The longest key comes first, and each one after it splits the edge at the top.
+#[test]
+fn a_hundred_thousand_keys_can_be_nested() {
+  on_a_small_stack(|| {
+    let depth = if cfg!(miri) { 60 } else { 100_000 };
+    let key = vec![b'a'; depth];
+    let mut trie = unsync::Radix::<u8, usize>::new();
+    for len in (1..=depth).rev() {
+      assert_eq!(trie.insert(&key[..len], len), None);
+    }
+    assert_eq!((trie.len(), trie.get(&key)), (depth, Some(&depth)));
+    let snapshot = trie.clone();
+    assert_eq!(trie.remove(&key), Some(depth));
+    assert_eq!(trie.get_ancestor(&key), Some(&(depth - 1)));
+    assert_eq!(trie.delete_prefix(&key[..1]), depth - 1);
+    drop(trie);
+    assert_eq!(snapshot.get_ancestor(&key), Some(&depth));
+  });
+}

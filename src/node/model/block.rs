@@ -9,13 +9,20 @@ use super::{
   count::Counter,
   room::NoRoom,
 };
-use crate::RadixKey;
+use crate::{Component, RadixKey};
 
 pub(crate) struct Label<C, A>(Vec<C>, PhantomData<A>);
 
 impl<C, A> Label<C, A> {
   pub(super) fn collect(components: impl Iterator<Item = C>, _: A) -> Result<Self, NoRoom> {
     Ok(Self(components.collect(), PhantomData))
+  }
+
+  pub(super) fn copy_of(components: &[C], _: A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+  {
+    Ok(Self(components.to_vec(), PhantomData))
   }
 }
 
@@ -56,6 +63,13 @@ impl<'a, P: Counter, C, V, A: Allocator> Target<'a, P, C, V, A> {
     }
   }
 
+  pub(crate) fn with_edges(self) -> Option<Node<'a, P, C, V, A>> {
+    match self {
+      Self::Node(node) if node.len() > 0 => Some(node),
+      _ => None,
+    }
+  }
+
   pub(crate) fn len(self) -> usize {
     match self {
       Self::Node(node) => node.len(),
@@ -87,6 +101,11 @@ pub(crate) struct Edge<P: Counter, C, V, A: Allocator> {
 impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
   pub(crate) fn label(&self) -> &[C] {
     &self.label
+  }
+
+  /// Labels are compared one component after the other here.
+  pub(crate) fn word(&self) -> Option<u128> {
+    None
   }
 
   pub(crate) fn target(&self) -> Target<'_, P, C, V, A> {
@@ -192,7 +211,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
     alloc: &'a A,
   ) -> Result<Self, NoRoom>
   where
-    C: Ord + Clone,
+    C: Component,
     A: Clone,
   {
     let mut above = Link::over(edge.clone(), alloc)?;
@@ -325,7 +344,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     alloc: &A,
   ) -> Result<(), NoRoom>
   where
-    C: Ord,
+    C: Component,
     A: Clone,
   {
     let mut middle = Self::with_room(2, alloc)?;
@@ -339,7 +358,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
       None => below.value = Some(value),
       Some(rest) => below.edges.push(Loose::leaf(rest, value, alloc)?.edge),
     }
-    let is_behind = |new: &Edge<P, C, V, A>| new.label[0] < low.label[0];
+    let is_behind = |new: &Edge<P, C, V, A>| new.label[0].order(&low.label[0]).is_lt();
     let at = usize::from(below.edges.first().is_some_and(is_behind));
     below.edges.insert(at, low);
     edge.end = End::Node(middle);
@@ -429,6 +448,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
     &self.0.edges
   }
 
+  pub(crate) fn ptr_eq(self, other: Self) -> bool {
+    core::ptr::eq(self.0, other.0)
+  }
+
   pub(crate) fn len(self) -> usize {
     self.0.edges.len()
   }
@@ -459,9 +482,9 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
 
   pub(crate) fn search_owned(self, first: &C) -> Result<usize, usize>
   where
-    C: Ord,
+    C: Component,
   {
-    self.search_by(|stored| stored.cmp(first))
+    self.search_by(|stored| stored.order(first))
   }
 
   pub(crate) fn index_is_right(self) -> bool {

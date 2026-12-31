@@ -1,10 +1,9 @@
 [package]
 name = "iradix"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/al8n/iradix"
-homepage = "https://github.com/al8n/iradix"
 documentation = "https://docs.rs/iradix"
 description = "A generic, persistent (copy-on-write) radix trie with structural sharing — bring-your-own-key, no_std + alloc, custom allocator support."
 license = "MIT OR Apache-2.0"

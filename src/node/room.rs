@@ -37,6 +37,17 @@ pub(crate) fn or_abort<T>(result: Result<T, NoRoom>) -> T {
   }
 }
 
+/// An empty vector in the memory of another one, whose items have the same layout.
+#[inline]
+pub(super) fn reuse<T, U, A: Allocator>(mut vec: Vec<T, A>) -> Vec<U, A> {
+  const { assert!(size_of::<T>() == size_of::<U>() && align_of::<T>() == align_of::<U>()) };
+  vec.clear();
+  let (start, _, room, alloc) = vec.into_parts_with_allocator();
+  // SAFETY: The memory holds no item. It has come from this allocator with the layout of
+  // `room` items, which is the same for both types.
+  unsafe { Vec::from_parts_in(start.cast(), 0, room, alloc) }
+}
+
 /// Makes room for `more` items, and for some that come later.
 ///
 /// Unlike `reserve`, `try_reserve` is a call also when there is room. So this looks

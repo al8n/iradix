@@ -24,16 +24,17 @@ mod driver {
     },
   };
 
-  use iradix::{BorrowedKey, sync::Radix as SyncRadix, unsync::Radix};
+  use iradix::{BorrowedKey, Scratch, Utf8, sync::Radix as SyncRadix, unsync::Radix};
 
   const KEY_COUNT: usize = 256;
   const PATHS_PER_MODULE: usize = 16;
   const MODULE_COUNT: usize = KEY_COUNT / PATHS_PER_MODULE;
   const SNAPSHOT_INNER: usize = 32;
-  const MINMAX_INNER: usize = 32;
+  const SMALL_INNER: usize = 32;
   const WARMUP_ITERS: usize = 8;
   const ROOT_PREFIX: &[u8] = b"/usr/local/share/app/";
   const ROOT_PREFIX_VALUE: u64 = 20_000;
+  const CHANGED_MODULE: usize = 3;
   const SNAPSHOT_PROBE_KEY: &[u8] = b"/snapshot/insert/probe/key";
   const SNAPSHOT_PROBE_SEGMENTS: &[&str] = &["", "snapshot", "insert", "probe", "key"];
 
@@ -264,7 +265,7 @@ mod driver {
     map
   }
 
-  fn build_str(keys: &[String]) -> Radix<char, u64> {
+  fn build_str(keys: &[String]) -> Radix<Utf8, u64> {
     let mut map = Radix::new();
     for (i, k) in keys.iter().enumerate() {
       map.insert(k.as_str(), i as u64);
@@ -287,6 +288,14 @@ mod driver {
       map.insert(prefix.as_slice(), 10_000 + m as u64);
     }
     map
+  }
+
+  fn build_prefix_marks(prefixes: &[Vec<u8>]) -> Radix<u8, u64> {
+    let mut marks = Radix::new();
+    for (m, prefix) in prefixes.iter().enumerate() {
+      marks.insert(prefix.as_slice(), 10_000 + m as u64);
+    }
+    marks
   }
 
   fn build_sync_radix(keys: &[Vec<u8>]) -> SyncRadix<u8, u64> {
@@ -318,9 +327,13 @@ mod driver {
     path_segments: Vec<Vec<String>>,
     segment_map: Radix<String, u64>,
     path_strings: Vec<String>,
-    str_map: Radix<char, u64>,
+    str_map: Radix<Utf8, u64>,
     arc_map: Radix<u8, Arc<u64>>,
+    str_prefixes: Vec<String>,
     ancestor_map: Radix<u8, u64>,
+    path_map_clone: Radix<u8, u64>,
+    path_map_v2: Radix<u8, u64>,
+    prefix_marks: Radix<u8, u64>,
     sync_path_map: SyncRadix<u8, u64>,
     path_range_pairs: Vec<(Vec<u8>, Vec<u8>)>,
   }
@@ -340,6 +353,10 @@ mod driver {
         .iter()
         .map(|k| String::from_utf8(k.clone()).unwrap())
         .collect();
+      let str_prefixes: Vec<String> = path_prefixes
+        .iter()
+        .map(|p| String::from_utf8(p.clone()).unwrap())
+        .collect();
       let path_segments: Vec<Vec<String>> = path_strings
         .iter()
         .map(|k| k.split('/').map(String::from).collect())
@@ -348,6 +365,13 @@ mod driver {
       let str_map = build_str(&path_strings);
       let arc_map = build_arc(&path_keys);
       let ancestor_map = build_ancestor_map(&path_keys, &path_prefixes);
+      let path_map_clone = path_map.clone();
+      let mut path_map_v2 = path_map.clone();
+      path_map_v2.insert(
+        path_keys[CHANGED_MODULE * PATHS_PER_MODULE].as_slice(),
+        999_999,
+      );
+      let prefix_marks = build_prefix_marks(&path_prefixes);
       let sync_path_map = build_sync_radix(&path_keys);
       let path_range_pairs = bounded_range_pairs(&path_keys);
 
@@ -364,7 +388,11 @@ mod driver {
         path_strings,
         str_map,
         arc_map,
+        str_prefixes,
         ancestor_map,
+        path_map_clone,
+        path_map_v2,
+        prefix_marks,
         sync_path_map,
         path_range_pairs,
       }
@@ -548,6 +576,48 @@ mod driver {
     range_10(&ctx.path_map, black_box(ctx.path_keys.as_slice()))
   }
 
+  /// [`range_10`] with lent keys, in the same memory for all ranges.
+  fn scan_10(map: &Radix<u8, u64>, keys: &[Vec<u8>]) -> u64 {
+    let mut scratch = Scratch::new();
+    let mut sum = 0u64;
+    for from in keys.iter().step_by(8) {
+      let mut scan = map.scan::<Vec<u8>, _, _>(from.., &mut scratch).unwrap();
+      for _ in 0..10 {
+        let Some((k, v)) = scan.try_next().unwrap() else {
+          break;
+        };
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_scan_10_random(ctx: &Context) -> u64 {
+    scan_10(&ctx.random_map, black_box(ctx.random_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_scan_10_paths(ctx: &Context) -> u64 {
+    scan_10(&ctx.path_map, black_box(ctx.path_keys.as_slice()))
+  }
+
+  #[inline(never)]
+  fn row_prefix_walk_lent_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.path_prefixes.as_slice()) {
+      let mut walk = ctx.path_map.walk_prefix(prefix.as_slice());
+      while let Some((k, v)) = walk.next_ref() {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
   #[inline(never)]
   fn row_prefix_walk_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
@@ -598,6 +668,28 @@ mod driver {
   }
 
   #[inline(never)]
+  fn row_insert_str(ctx: &Context) -> u64 {
+    let map = build_str(black_box(ctx.path_strings.as_slice()));
+    let len = map.len() as u64;
+    black_box(map);
+    len
+  }
+
+  #[inline(never)]
+  fn row_walk_prefix_str(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.str_prefixes.as_slice()) {
+      let mut walk = ctx.str_map.walk_prefix(prefix.as_str());
+      while let Some((k, v)) = walk.next_ref() {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
   fn row_get_ancestor_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for k in black_box(ctx.path_keys.as_slice()) {
@@ -643,7 +735,7 @@ mod driver {
   fn row_walk_path_rev_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for k in black_box(ctx.path_keys.as_slice()) {
-      for (ak, v) in ctx.ancestor_map.walk_path_rev(k.as_slice()) {
+      for (ak, v) in ctx.ancestor_map.walk_path(k.as_slice()).rev() {
         sum = sum
           .wrapping_add(*black_box(v))
           .wrapping_add(black_box(ak.len()) as u64);
@@ -655,7 +747,7 @@ mod driver {
   #[inline(never)]
   fn row_minimum_maximum_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
-    for _ in 0..MINMAX_INNER {
+    for _ in 0..SMALL_INNER {
       let (min_k, min_v) = black_box(ctx.path_map.minimum()).unwrap();
       let (max_k, max_v) = black_box(ctx.path_map.maximum()).unwrap();
       sum = sum
@@ -663,6 +755,17 @@ mod driver {
         .wrapping_add(min_k.len() as u64)
         .wrapping_add(*max_v)
         .wrapping_add(max_k.len() as u64);
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_first_last_value_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for _ in 0..SMALL_INNER {
+      let first = *black_box(ctx.path_map.first_value()).unwrap();
+      let last = *black_box(ctx.path_map.last_value()).unwrap();
+      sum = sum.wrapping_add(first).wrapping_add(last);
     }
     black_box(sum)
   }
@@ -680,7 +783,21 @@ mod driver {
 
   #[inline(never)]
   fn row_values_rev_paths(ctx: &Context) -> u64 {
-    black_box(black_box(&ctx.path_map).values_rev().sum())
+    black_box(black_box(&ctx.path_map).values().rev().sum())
+  }
+
+  #[inline(never)]
+  fn row_values_range_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for (lo, hi) in black_box(ctx.path_range_pairs.as_slice()) {
+      for v in ctx.path_map.values_range::<[u8], _>((
+        Bound::Included(lo.as_slice()),
+        Bound::Excluded(hi.as_slice()),
+      )) {
+        sum = sum.wrapping_add(*black_box(v));
+      }
+    }
+    black_box(sum)
   }
 
   #[inline(never)]
@@ -698,7 +815,7 @@ mod driver {
   fn row_descendants_rev_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for prefix in black_box(ctx.path_prefixes.as_slice()) {
-      for v in ctx.ancestor_map.descendants_rev(prefix.as_slice()) {
+      for v in ctx.ancestor_map.descendants(prefix.as_slice()).rev() {
         sum = sum.wrapping_add(*black_box(v));
       }
     }
@@ -711,9 +828,52 @@ mod driver {
     for from in black_box(ctx.path_keys.as_slice()).iter().step_by(8) {
       for (k, v) in ctx
         .path_map
-        .seek_reverse_lower_bound(from.as_slice())
+        .range::<[u8], _>((Bound::Unbounded, Bound::Included(from.as_slice())))
+        .rev()
         .take(10)
       {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_scan_10_rev_paths(ctx: &Context) -> u64 {
+    let mut scratch = Scratch::new();
+    let mut sum = 0u64;
+    for from in black_box(ctx.path_keys.as_slice()).iter().step_by(8) {
+      let mut scan = ctx
+        .path_map
+        .scan::<[u8], _, _>(
+          (Bound::Unbounded, Bound::Included(from.as_slice())),
+          &mut scratch,
+        )
+        .unwrap();
+      for _ in 0..10 {
+        let Some((k, v)) = scan.try_next_back().unwrap() else {
+          break;
+        };
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_scan_prefix_paths(ctx: &Context) -> u64 {
+    let mut scratch = Scratch::new();
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.path_prefixes.as_slice()) {
+      let mut scan = ctx
+        .path_map
+        .scan_prefix(prefix.as_slice(), &mut scratch)
+        .unwrap();
+      while let Some((k, v)) = scan.try_next().unwrap() {
         sum = sum
           .wrapping_add(*black_box(v))
           .wrapping_add(black_box(k.len()) as u64);
@@ -742,10 +902,14 @@ mod driver {
   fn row_range_bounded_rev_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for (lo, hi) in black_box(ctx.path_range_pairs.as_slice()) {
-      for (k, v) in ctx.path_map.range_rev::<[u8], _>((
-        Bound::Included(lo.as_slice()),
-        Bound::Excluded(hi.as_slice()),
-      )) {
+      for (k, v) in ctx
+        .path_map
+        .range::<[u8], _>((
+          Bound::Included(lo.as_slice()),
+          Bound::Excluded(hi.as_slice()),
+        ))
+        .rev()
+      {
         sum = sum
           .wrapping_add(*black_box(v))
           .wrapping_add(black_box(k.len()) as u64);
@@ -758,7 +922,21 @@ mod driver {
   fn row_prefix_walk_rev_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for prefix in black_box(ctx.path_prefixes.as_slice()) {
-      for (k, v) in ctx.path_map.walk_prefix_rev(prefix.as_slice()) {
+      for (k, v) in ctx.path_map.walk_prefix(prefix.as_slice()).rev() {
+        sum = sum
+          .wrapping_add(*black_box(v))
+          .wrapping_add(black_box(k.len()) as u64);
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_prefix_walk_lent_rev_paths(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for prefix in black_box(ctx.path_prefixes.as_slice()) {
+      let mut walk = ctx.path_map.walk_prefix(prefix.as_slice());
+      while let Some((k, v)) = walk.next_back_ref() {
         sum = sum
           .wrapping_add(*black_box(v))
           .wrapping_add(black_box(k.len()) as u64);
@@ -784,11 +962,57 @@ mod driver {
   fn row_prefix_walk_strict_rev_paths(ctx: &Context) -> u64 {
     let mut sum = 0u64;
     for prefix in black_box(ctx.path_prefixes.as_slice()) {
-      for (k, v) in ctx.ancestor_map.walk_prefix_strict_rev(prefix.as_slice()) {
+      for (k, v) in ctx.ancestor_map.walk_prefix_strict(prefix.as_slice()).rev() {
         sum = sum
           .wrapping_add(*black_box(v))
           .wrapping_add(black_box(k.len()) as u64);
       }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_versions_ptr_eq(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for _ in 0..SMALL_INNER {
+      if black_box(ctx.path_map.ptr_eq(black_box(&ctx.path_map_clone))) {
+        sum += 1;
+      }
+      if !black_box(ctx.path_map.ptr_eq(black_box(&ctx.path_map_v2))) {
+        sum += 2;
+      }
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_versions_shares_prefix(ctx: &Context) -> u64 {
+    let mut shared = 0u64;
+    for _ in 0..SMALL_INNER {
+      for prefix in black_box(ctx.path_prefixes.as_slice()) {
+        if black_box(
+          ctx
+            .path_map_v2
+            .shares_prefix(black_box(&ctx.path_map), prefix.as_slice()),
+        ) {
+          shared += 1;
+        }
+      }
+    }
+    black_box(shared)
+  }
+
+  #[inline(never)]
+  fn row_versions_for_each_changed(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for _ in 0..SMALL_INNER {
+      ctx.path_map_v2.for_each_changed(
+        black_box(&ctx.path_map),
+        black_box(&ctx.prefix_marks),
+        |m| {
+          sum = sum.wrapping_add(*black_box(m));
+        },
+      );
     }
     black_box(sum)
   }
@@ -1005,6 +1229,21 @@ mod driver {
       func: row_range_10_paths,
     },
     Case {
+      name: "scan_10/random",
+      expect_zero_alloc: false,
+      func: row_scan_10_random,
+    },
+    Case {
+      name: "scan_10/paths",
+      expect_zero_alloc: false,
+      func: row_scan_10_paths,
+    },
+    Case {
+      name: "prefix_walk_lent/paths",
+      expect_zero_alloc: false,
+      func: row_prefix_walk_lent_paths,
+    },
+    Case {
       name: "prefix_walk/paths",
       expect_zero_alloc: false,
       func: row_prefix_walk_paths,
@@ -1023,6 +1262,16 @@ mod driver {
       name: "snapshot_insert/segments",
       expect_zero_alloc: false,
       func: row_snapshot_insert_segments,
+    },
+    Case {
+      name: "insert/str",
+      expect_zero_alloc: false,
+      func: row_insert_str,
+    },
+    Case {
+      name: "walk_prefix/str",
+      expect_zero_alloc: false,
+      func: row_walk_prefix_str,
     },
     Case {
       name: "get_ancestor/paths",
@@ -1055,6 +1304,11 @@ mod driver {
       func: row_minimum_maximum_paths,
     },
     Case {
+      name: "first_last_value/paths",
+      expect_zero_alloc: true,
+      func: row_first_last_value_paths,
+    },
+    Case {
       name: "iter_entries/paths",
       expect_zero_alloc: false,
       func: row_iter_entries_paths,
@@ -1063,6 +1317,11 @@ mod driver {
       name: "values_rev/paths",
       expect_zero_alloc: false,
       func: row_values_rev_paths,
+    },
+    Case {
+      name: "values_range/paths",
+      expect_zero_alloc: false,
+      func: row_values_range_paths,
     },
     Case {
       name: "descendants/paths",
@@ -1080,6 +1339,16 @@ mod driver {
       func: row_range_10_rev_paths,
     },
     Case {
+      name: "scan_10_rev/paths",
+      expect_zero_alloc: false,
+      func: row_scan_10_rev_paths,
+    },
+    Case {
+      name: "scan_prefix/paths",
+      expect_zero_alloc: false,
+      func: row_scan_prefix_paths,
+    },
+    Case {
       name: "range_bounded/paths",
       expect_zero_alloc: false,
       func: row_range_bounded_paths,
@@ -1095,6 +1364,11 @@ mod driver {
       func: row_prefix_walk_rev_paths,
     },
     Case {
+      name: "prefix_walk_lent_rev/paths",
+      expect_zero_alloc: false,
+      func: row_prefix_walk_lent_rev_paths,
+    },
+    Case {
       name: "prefix_walk_strict/paths",
       expect_zero_alloc: false,
       func: row_prefix_walk_strict_paths,
@@ -1103,6 +1377,21 @@ mod driver {
       name: "prefix_walk_strict_rev/paths",
       expect_zero_alloc: false,
       func: row_prefix_walk_strict_rev_paths,
+    },
+    Case {
+      name: "versions/ptr_eq",
+      expect_zero_alloc: true,
+      func: row_versions_ptr_eq,
+    },
+    Case {
+      name: "versions/shares_prefix",
+      expect_zero_alloc: true,
+      func: row_versions_shares_prefix,
+    },
+    Case {
+      name: "versions/for_each_changed",
+      expect_zero_alloc: false,
+      func: row_versions_for_each_changed,
     },
     Case {
       name: "delete_exact/paths",
@@ -1171,7 +1460,7 @@ mod driver {
     sum
   }
 
-  /// What `range_10_rev` has to add up to, from a sorted list.
+  /// What `range_10_rev` and `scan_10_rev` have to add up to, from a sorted list.
   fn ten_rev_from_every_eighth(keys: &[Vec<u8>]) -> u64 {
     let mut sorted: Vec<_> = keys.iter().zip(0u64..).collect();
     sorted.sort();
@@ -1184,30 +1473,35 @@ mod driver {
     sum
   }
 
-  fn bounded_range_expected(keys: &[Vec<u8>], pairs: &[(Vec<u8>, Vec<u8>)]) -> u64 {
+  fn bounded_range_expected(keys: &[Vec<u8>], pairs: &[(Vec<u8>, Vec<u8>)], with_len: bool) -> u64 {
     let mut sorted: Vec<_> = keys.iter().zip(0u64..).collect();
     sorted.sort();
     let mut sum = 0u64;
     for (lo, hi) in pairs {
       for (k, i) in &sorted {
         if *k >= lo && *k < hi {
-          sum = sum.wrapping_add(*i).wrapping_add(k.len() as u64);
+          sum = sum.wrapping_add(*i);
+          if with_len {
+            sum = sum.wrapping_add(k.len() as u64);
+          }
         }
       }
     }
     sum
   }
 
-  fn minmax_expected(keys: &[Vec<u8>]) -> u64 {
+  fn minmax_expected(keys: &[Vec<u8>], with_len: bool) -> u64 {
     let mut sorted: Vec<_> = keys.iter().zip(0u64..).collect();
     sorted.sort();
     let (min_k, min_v) = sorted.first().unwrap();
     let (max_k, max_v) = sorted.last().unwrap();
-    let one = min_v
-      .wrapping_add(min_k.len() as u64)
-      .wrapping_add(*max_v)
-      .wrapping_add(max_k.len() as u64);
-    one.wrapping_mul(MINMAX_INNER as u64)
+    let mut one = min_v.wrapping_add(*max_v);
+    if with_len {
+      one = one
+        .wrapping_add(min_k.len() as u64)
+        .wrapping_add(max_k.len() as u64);
+    }
+    one.wrapping_mul(SMALL_INNER as u64)
   }
 
   fn expected_checksum(ctx: &Context, name: &str) -> u64 {
@@ -1224,7 +1518,7 @@ mod driver {
       .wrapping_add((PATHS_PER_MODULE as u64).wrapping_mul(prefix_len_sum))
       .wrapping_add(path_len_sum);
     match name {
-      "insert/random" | "insert/paths" | "insert/segments" => KEY_COUNT as u64,
+      "insert/random" | "insert/paths" | "insert/segments" | "insert/str" => KEY_COUNT as u64,
       "get_hit/random"
       | "get_hit/paths"
       | "get_hit/segments"
@@ -1245,16 +1539,21 @@ mod driver {
       | "sync/get_hit_paths"
       | "sync/txn_remove_commit" => value_sum,
       "get_miss/random" | "get_miss/paths" => 0,
-      "range_10/random" => ten_from_every_eighth(&ctx.random_keys),
-      "range_10/paths" => ten_from_every_eighth(&ctx.path_keys),
-      "range_10_rev/paths" => ten_rev_from_every_eighth(&ctx.path_keys),
+      "range_10/random" | "scan_10/random" => ten_from_every_eighth(&ctx.random_keys),
+      "range_10/paths" | "scan_10/paths" => ten_from_every_eighth(&ctx.path_keys),
+      "range_10_rev/paths" | "scan_10_rev/paths" => ten_rev_from_every_eighth(&ctx.path_keys),
+      "values_range/paths" => bounded_range_expected(&ctx.path_keys, &ctx.path_range_pairs, false),
       "range_bounded/paths" | "range_bounded_rev/paths" => {
-        bounded_range_expected(&ctx.path_keys, &ctx.path_range_pairs)
+        bounded_range_expected(&ctx.path_keys, &ctx.path_range_pairs, true)
       }
       "prefix_walk/paths"
+      | "prefix_walk_lent/paths"
       | "prefix_walk_rev/paths"
+      | "prefix_walk_lent_rev/paths"
       | "prefix_walk_strict/paths"
       | "prefix_walk_strict_rev/paths"
+      | "scan_prefix/paths"
+      | "walk_prefix/str"
       | "iter_entries/paths" => value_sum.wrapping_add(path_len_sum),
       "prefix_descendants/paths" => value_sum,
       "snapshot_insert/paths" | "snapshot_insert/segments" | "sync/txn_insert_commit" => {
@@ -1263,7 +1562,13 @@ mod driver {
       "strict_ancestor/paths" => (PATHS_PER_MODULE as u64).wrapping_mul(prefix_value_sum),
       "ancestors/paths" => ancestors_sum,
       "walk_path/paths" | "walk_path_rev/paths" => walk_path_sum,
-      "minimum_maximum/paths" => minmax_expected(&ctx.path_keys),
+      "minimum_maximum/paths" => minmax_expected(&ctx.path_keys, true),
+      "first_last_value/paths" => minmax_expected(&ctx.path_keys, false),
+      "versions/ptr_eq" => (SMALL_INNER * 3) as u64,
+      "versions/shares_prefix" => (SMALL_INNER * (MODULE_COUNT - 1)) as u64,
+      "versions/for_each_changed" => {
+        (SMALL_INNER as u64).wrapping_mul(10_000 + CHANGED_MODULE as u64)
+      }
       "delete_exact/paths" | "remove_descendants/paths" => KEY_COUNT as u64,
       "upsert_with/paths" => value_sum.wrapping_add(KEY_COUNT as u64),
       "delete_prefix/paths" => (KEY_COUNT + MODULE_COUNT) as u64,

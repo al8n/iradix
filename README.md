@@ -26,7 +26,7 @@ arbitrary sequence of *components*. Each mutation returns a logically new trie;
 unchanged subtrees are physically shared between versions, so a [`clone`] and a
 snapshot are O(1) and a write copies only the path it touches.
 
-Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
+Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
 `alloc`-only build have **zero external dependencies**.
 
 ## Highlights
@@ -36,7 +36,7 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   component type `C`); `to_owned` produces the owned form on `insert`, and `compare`
   orders a stored owned component against a walked borrowed one on descent. Each type
   keys on its natural element: sequences `[C]` / `Vec<C, A>` / `[C; N]` walk
-  `&C` / store `C`; `str` / `String` → `char`; byte-addressed `OsStr` / `OsString` /
+  `&C` / store `C`; `str` / `String` → `Utf8`; byte-addressed `OsStr` / `OsString` /
   `CStr` / `CString` and the integer types (`u8`…`u128`, `i8`…`i128`, big-endian and
   order-preserving within one integer type — a numeric trie must be homogeneous) → `u8`;
   `Path` / `PathBuf` walk borrowed `std::path::Component`s and store `OsString`
@@ -48,21 +48,20 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   `&[&[u8]]`, …) for zero-allocation lookups without turbofish. **A walk —
   what `components()` does on every lookup, ancestor/descendant query, and removal —
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
-  borrows `&C` and a `Path` yields borrowed components). Storing components or
-  materializing a range bound can allocate inside the component itself, as for
-  an `OsString` in a path key. Exact and longest-prefix queries require `C: Ord`.
-  Mutations and reads that rebuild keys also require `C: Clone`. Each query accepts
-  a key implementing `RadixKey<Owned = C>`. A `str` key and a `Vec<char>` key over
-  the same characters address the same path.
-- **Persistent + structurally shared.** A shared internal `node` core mutates in
-  place at refcount 1 and copies only when a node is shared, so old snapshots are
-  never disturbed. The reference-counting pointer is an internal detail.
+  borrows `&C` and a `Path` yields borrowed components). Storing components
+  can allocate inside the component itself, as for an `OsString` in a path key. Every query accepts a key implementing
+  `RadixKey<Owned = C>`, and `C` can be any type that is `Ord + Clone`.
+- **Strings are strings.** A `Radix<Utf8, V>` takes `&str` keys, is sorted as `str` is,
+  and gives its keys back as `String`s. [`Utf8`] is a byte of a string, so a trie of
+  strings stays apart from one of other bytes.
+- **Persistent + structurally shared.** A clone is an `O(1)` snapshot. An edit takes
+  `&mut self`, changes in place what is shared with nobody, and copies what a snapshot
+  shares, so old snapshots are never disturbed.
 - **Two ownership models.** [`unsync::Radix`] uses non-atomic reference counts
-  (`!Send + !Sync`) and supports direct mutation through `&mut self`.
-  [`sync::Radix`] uses atomic reference counts. Its immutable snapshots and
-  transactions are `Send + Sync` when the component, value and allocator are all
-  `Send + Sync`. Open a transaction with `txn()`, edit it and call `commit()`
-  to obtain the next snapshot.
+  (`!Send + !Sync`). [`sync::Radix`] has the same functions with atomic counts, and is
+  `Send + Sync` when the component, value and allocator all are. It also has
+  transactions: `txn()` opens the next version of a trie that others may hold, and
+  `commit()` finishes it.
 - **Path-compressed, ordered.** A node is one block of memory with its edges in it, in
   the order of their first components. A byte is found at once, in a short list or in a
   table, and another component by binary search. No hashing. A number, a `bool`, a `char`
@@ -71,18 +70,23 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`
   (node-inclusive).
-- **Ordered queries.** `minimum` / `maximum`, `iter` / `keys` / `for (k, v) in &trie`,
-  forward and reverse value iteration (`values` / `values_rev`, `descendants` /
-  `descendants_rev`, plus node-inclusive `descendants_inclusive`), and key-ordered
-  `(key, value)` cursors in both directions: `range` (any `RangeBounds`,
-  double-ended) / `seek_lower_bound` ascending, and `range_rev` /
-  `seek_reverse_lower_bound` descending. Key-carrying prefix and path walks —
-  `walk_prefix` / `walk_prefix_strict` and `walk_path` (each with a `_rev` form) —
-  mirror go-immutable-radix's `WalkPrefix` / `WalkPath`. All iterators implement
-  `FusedIterator`, `Clone`, and `Debug`, with `DoubleEndedIterator`,
-  `ExactSizeIterator`, and `as_slice()` where applicable.
+- **Ordered queries.** `minimum` / `maximum`, and iterators in the order of the keys:
+  `iter`, `keys` and `values` over the whole trie, `range`, `values_range` and
+  `seek_lower_bound` between two keys, `walk_prefix`, `walk_prefix_strict` and
+  `descendants` below a prefix. All of them go from both ends, so `.rev()` gives the
+  opposite order. `walk_path` and `ancestors` give what lies on the way to a key. The
+  names are those of go-immutable-radix.
+- **Scans that allocate nothing.** `next_ref` of `iter` and `range` lends a key and makes
+  no copy. A `scan` has the memory that it needs in a [`Scratch`], which the next scan
+  uses again. It can be in an allocator of your choice, and a scan reports it when that
+  one is full.
+- **What two versions have in common.** `shares_prefix` says whether two versions have the
+  same entries below a prefix, by the nodes that they share: two lookups, however much
+  lies there. `for_each_changed` finds, among many marked prefixes, those below which
+  something was written. [`examples/watch.rs`](examples/watch.rs) waits for a change with
+  them.
 - **Bring-your-own concurrency.** `iradix` ships no built-in concurrent holder.
-  [`sync::Radix`] is an immutable, `O(1)`-clone tree, so you publish new versions
+  A clone of a [`sync::Radix`] is an `O(1)` snapshot, so you publish new versions
   yourself — the lock-free pattern wraps it in `arc_swap::ArcSwap<sync::Radix<…>>`:
   readers `load()` a wait-free snapshot, and a writer opens a `txn()`, `commit()`s
   the next tree, and publishes it with a compare-and-swap retry loop (so a write is
@@ -93,14 +97,39 @@ Version 0.5 requires **Rust 1.100**. Both the default `std` build and the
 
 ```toml
 [dependencies]
-iradix = "0.5"
+iradix = "0.6"
 ```
 
 For `no_std` (heap required):
 
 ```toml
 [dependencies]
-iradix = { version = "0.5", default-features = false, features = ["alloc"] }
+iradix = { version = "0.6", default-features = false, features = ["alloc"] }
+```
+
+## Strings
+
+A trie of strings is a `Radix<Utf8, V>`. It takes every `str`-like key and gives
+`String`s back. `next_ref` lends them instead, and `scan` does so in memory that you
+keep:
+
+```rust
+use iradix::{Scratch, Utf8, unsync::Radix};
+
+let mut users: Radix<Utf8, u32> = Radix::new();
+for (name, id) in [("ada", 1), ("adam", 2), ("bob", 3)] {
+  users.insert(name, id);
+}
+assert_eq!(users.minimum(), Some((String::from("ada"), &1)));
+
+let mut below = users.walk_prefix("ad");
+while let Some((name, id)) = below.next_ref() {
+  println!("{name} has the number {id}");
+}
+
+let mut scratch = Scratch::new();
+let mut scan = users.scan_prefix("b", &mut scratch).unwrap();
+assert_eq!(scan.try_next().unwrap(), Some(("bob", &3)));
 ```
 
 ## Borrowed component keys
@@ -140,22 +169,24 @@ use std::alloc::System;
 
 let mut routes = Radix::new_in(&System);
 routes.insert(b"/api", 1);
-let (key, value): (Vec<u8, &System>, _) = routes.minimum().unwrap();
-assert_eq!(routes.get(&key), Some(value));
-assert_eq!(routes.insert(&key, 2), Some(1));
+assert_eq!(routes.insert(b"/api", 2), Some(1));
+let drained: Vec<u32, &System> = routes.drain_prefix(b"/");
+assert_eq!(drained, [2]);
 ```
 
-Nodes, labels longer than 16 components, child indexes, traversal stacks,
-range bounds, reconstructed keys and drained values all use `A`. Returned
-vectors keep their allocator and can outlive the trie. A key's allocator
-can differ from the trie's. Allocations made by user keys, components,
-values or callbacks remain under their own control.
+Nodes, labels longer than 16 components and drained values use `A`. A drained vector
+keeps its allocator and can outlive the trie. A key's allocator can differ from the
+trie's. Allocations made by user keys, components, values or callbacks remain under
+their own control.
+
+A read never asks `A` for memory, so a trie in an arena that is full can still be read.
+An iterator has its path and the keys that it gives back in the global allocator, and a
+`scan` has them in the allocator of its [`Scratch`].
 
 `new_in` is a `const fn` on both tries and defers root allocation until the
-first insertion. In generic code, cloning a snapshot, opening a transaction and
-editing entries require `A: SharedAllocator` too, and creating iterators requires
-`A: Clone`. Exact lookups, longest-prefix matches, `clear` and `commit` ask for
-nothing more than `A: Allocator`.
+first insertion. In generic code, edits, snapshots and transactions require
+`A: SharedAllocator` too. Reads, `clear` and `commit` ask for nothing more than
+`A: Allocator`.
 
 ## Examples
 
@@ -165,12 +196,14 @@ Runnable, self-contained examples live in [`examples/`](examples/):
 |---|---|
 | [`unsync`](examples/unsync.rs) | `unsync::Radix` — exact lookup; longest-covered-prefix queries (`get_ancestor` / `strict_ancestor`); ordered queries (`minimum` / `maximum` / `range` / `seek_lower_bound`); node-inclusive prefix removal; and `O(1)` snapshot isolation. |
 | [`sync`](examples/sync.rs) | `sync::Radix` — lock-free concurrent reads (`Send + Sync`); a one-shot `txn()` → edit → `commit()` and a batching `Txn` → `commit`; and the lock-free shared-holder pattern with `arc_swap::ArcSwap<sync::Radix<…>>` (load to read; txn → commit → CAS to publish). |
+| [`watch`](examples/watch.rs) | Waiting for a change with the standard library alone: a condition variable and `shares_prefix` for a few waiters, and marks in a trie with `for_each_changed` for many. |
 
 Run them with:
 
 ```sh
 cargo run --example unsync
 cargo run --example sync
+cargo run --example watch
 ```
 
 ## Cargo features
@@ -183,6 +216,17 @@ cargo run --example sync
 `std` and `alloc` are independent (`std` does **not** imply `alloc`). The crate
 always needs the heap, so the bare no-feature configuration does not compile —
 build with at least `alloc`.
+
+## Limits
+
+- Keys can be nested to any depth. No operation takes more of the stack for a deep trie.
+- A node has its edges in one block. So an edit under a snapshot copies all edges of each
+  node on its way, 32 bytes for each, and counts one more link to each child. That is
+  little for most nodes, and about 8 KiB for one with an edge for every byte, such as the
+  root of a trie of random keys. A batch of edits pays it once.
+- A node does not give room back when it loses edges.
+- A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it.
+  Any other value, an `Arc` too, has a block of its own.
 
 ## Panic safety
 
@@ -246,6 +290,8 @@ be dual licensed as above, without any additional terms or conditions.
 [`BorrowedKey`]: https://docs.rs/iradix/latest/iradix/struct.BorrowedKey.html
 [`SharedAllocator`]: https://docs.rs/iradix/latest/iradix/trait.SharedAllocator.html
 [`unsync::Radix`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html
+[`Utf8`]: https://docs.rs/iradix/latest/iradix/struct.Utf8.html
+[`Scratch`]: https://docs.rs/iradix/latest/iradix/struct.Scratch.html
 [`sync::Radix`]: https://docs.rs/iradix/latest/iradix/sync/struct.Radix.html
 [`get_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.get_ancestor
 [`strict_ancestor`]: https://docs.rs/iradix/latest/iradix/unsync/struct.Radix.html#method.strict_ancestor

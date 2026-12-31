@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0]
 
 ### Added
 
@@ -12,14 +12,58 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `try_remove_descendants`, `try_delete_prefix`, `try_drain_descendants` and
   `try_drain_prefix`, on `unsync::Radix` and on `sync::Txn`. They return an
   `AllocError` when the allocator has no room, and the trie is as it was then.
+- `sync::Radix` can be edited in place: it has all functions of `unsync::Radix`. A
+  transaction is still the way to the next version of a trie that others hold.
+- `sync::Txn` has all functions of a `Radix`, through `Deref`. It is `Clone`, and
+  `From<sync::Radix>` takes a trie over without a clone.
+- `FromIterator<(Vec<C>, V)>` for `unsync::Radix`.
+- `Utf8`, a byte of a string, and `Component`, which is every type that is `Ord + Clone`
+  and `Utf8`.
+- `RadixKey::as_owned`: a key type whose components lie side by side can say so, and a
+  trie then compares whole labels at once. All built-in keys of that kind do.
+- `values_range`, a `range` without the keys, and `first_value` and `last_value`, which
+  allocate nothing.
+- `next_ref` and `next_back_ref` of `Iter` and `Range` lend the key.
+- `ptr_eq`, `shares_prefix` and `for_each_changed` compare two versions by the nodes that
+  they share.
+- `scan` and `scan_prefix` go through a range or a prefix in the memory of a `Scratch`,
+  which the next scan uses again, and return an `AllocError` when it cannot grow.
 
 ### Changed
 
+- **BREAKING:** `str` and `String` keys have `Utf8` components instead of `char`s. A trie
+  of strings is a `Radix<Utf8, V>` now. It is in the same order, and it gives its keys
+  back as `String`s: `iter`, `keys`, `range`, `walk_prefix`, `walk_path`, `minimum` and
+  `maximum` do. `[char]` and `Vec<char>` keys still have a `Radix<char, V>`.
+- **BREAKING:** `RadixKey::Owned` is bound by `Component` instead of `Ord + Clone`. An
+  implementation stays as it is.
+- **BREAKING:** `sync::Txn::allocator`, `len` and `is_empty` are no longer `const`: they
+  are those of the `Radix` in it.
+- **BREAKING:** Every iterator goes from both ends, so there is none for the opposite
+  order any more. `RevValues`, `RevDescendants` and `RevRange` are gone, and the
+  functions that made them:
+
+  | before | now |
+  |---|---|
+  | `values_rev()` | `values().rev()` |
+  | `descendants_rev(key)` | `descendants(key).rev()` |
+  | `range_rev(range)` | `range(range).rev()` |
+  | `seek_reverse_lower_bound(key)` | `range((Unbounded, Included(key))).rev()` |
+  | `walk_prefix_rev(key)` | `walk_prefix(key).rev()` |
+  | `walk_prefix_strict_rev(key)` | `walk_prefix_strict(key).rev()` |
+  | `walk_path_rev(key)` | `walk_path(key).rev()` |
 - **BREAKING:** `new_in`, snapshots and edits ask for a `SharedAllocator`. This new trait
   is for an allocator whose clones are the same allocator: a trie frees with one of them
   what another one has given, and `Allocator + Clone` does not promise that this is right.
   `Global` is such an allocator, and `System` is one with the feature `std`. Every other
   one can be used by reference, `Radix::new_in(&arena)`, or in an `Rc` or an `Arc`.
+- **BREAKING:** A read asks nothing of the trie's allocator any more. Iterators and the
+  keys that they give back are in the global allocator: a key is a `Vec<C>` and no
+  `Vec<C, A>`. Reads ask for nothing more than `A: Allocator`, and `Ancestors` and
+  `PathEntries` have no parameter for one.
+- `iter` has a type of its own, `Iter`, which knows its length. So does `Keys`.
+- The two ends of an iterator meet at the address of a value. So it compares no keys on
+  the way, and keeps no copy of a bound.
 - An edit copies each node that a snapshot shares once, with the change already in the
   copy. A removal under a snapshot allocates between a third and an eighth of what it
   did, and an insertion moves the halves of a label that it splits.
@@ -43,7 +87,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `smol`. Whether somebody has to be woken is known where versions are published,
   not in the trie: a node can be part of two published versions, or come back.
   Compare the version that you publish with the one before it:
-  `new.shares_prefix(&old, prefix)`. radex has watches on top of this.
+  `new.shares_prefix(&old, prefix)`. The example `watch` waits for a change in this
+  way, with the standard library alone. radex has watches on top of this.
 
 ### Fixed
 

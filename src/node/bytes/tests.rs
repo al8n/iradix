@@ -68,3 +68,42 @@ fn every_byte_has_its_place_in_a_list() {
     }
   }
 }
+
+#[test]
+fn a_word_goes_on_with_zeros_behind_the_key() {
+  let key: Vec<u8> = (1..=40).collect();
+  for len in 1..=key.len() {
+    for at in 0..len {
+      let left = &key[at..len];
+      let mut expected = [0; WORD];
+      for (byte, slot) in left.iter().zip(&mut expected) {
+        *slot = *byte;
+      }
+      assert_eq!(
+        word(&key[..len], at).to_le_bytes(),
+        expected,
+        "{at} of {len}"
+      );
+    }
+  }
+  assert_eq!(word(&["no", "bytes"], 1), 0);
+}
+
+#[test]
+fn two_keys_are_the_same_up_to_their_first_different_byte() {
+  let key: Vec<u8> = (1..=40).collect();
+  for len in 0..=key.len() {
+    // The other one ends earlier or later, or not at the same time.
+    for other in [&key[..len], &key[..], &key[..len / 2]] {
+      let expected = len.min(other.len());
+      assert_eq!(common_len(&key[..len], other), Some(expected));
+      assert_eq!(common_len(other, &key[..len]), Some(expected));
+    }
+    for at in 0..len {
+      let mut other = key[..len].to_vec();
+      other[at] = 0;
+      assert_eq!(common_len(&key[..len], &other), Some(at));
+    }
+  }
+  assert_eq!(common_len(&["no"], &["bytes"]), None);
+}

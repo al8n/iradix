@@ -4,13 +4,17 @@
 //!
 //! The unit tests and the fuzzer read the edits from a list of bytes.
 
-use core::{array, fmt::Debug, ops::Bound};
+use core::{array, fmt::Debug};
 use std::{alloc::Global, boxed::Box, format, string::String, vec, vec::Vec};
 
-use super::{RcKind, Root, model};
+use super::{
+  Cursor, RcKind, Root, SliceWalk,
+  model::{self, IterWalk},
+};
+use crate::Utf8;
 
 /// What a key is made of.
-trait Component: Ord + Clone + Debug {
+trait Component: crate::Component + Debug {
   /// The component that stands for this byte.
   fn of(byte: u8) -> Self;
 }
@@ -18,6 +22,12 @@ trait Component: Ord + Clone + Debug {
 impl Component for u8 {
   fn of(byte: u8) -> Self {
     byte
+  }
+}
+
+impl Component for Utf8 {
+  fn of(byte: u8) -> Self {
+    Self::new(byte)
   }
 }
 
@@ -42,6 +52,12 @@ trait Value: Clone + PartialEq + Debug {
 impl Value for u64 {
   fn of(number: u64) -> Self {
     number
+  }
+}
+
+impl Value for u32 {
+  fn of(number: u64) -> Self {
+    number as u32
   }
 }
 
@@ -93,11 +109,12 @@ impl<C, V> Clone for Twins<C, V> {
   }
 }
 
-/// Makes the same call on both, compares the results, and gives one back.
+/// Makes the same call on both, compares the results, and gives one back. The key comes
+/// in one piece to the real trie, and component by component to the model.
 macro_rules! both {
-  ($twins:ident.$call:ident::<$($type:ty),+>($($argument:expr),+)) => {{
-    let real = $twins.real.$call::<$($type),+>($($argument),+).unwrap();
-    let model = $twins.model.$call::<$($type),+>($($argument),+).unwrap();
+  ($twins:ident.$call:ident($key:expr $(, $argument:expr)?)) => {{
+    let real = $twins.real.$call(SliceWalk::new($key) $(, $argument)?).unwrap();
+    let model = $twins.model.$call(IterWalk::new($key) $(, $argument)?).unwrap();
     assert_eq!(real, model);
     real
   }};
@@ -114,10 +131,10 @@ impl<C: Component, V: Value> Twins<C, V> {
   fn edit(&mut self, op: u8, key: &[C], number: u64) {
     let value = || V::of(number);
     match op {
-      0..20 => drop(both!(self.insert::<[C], _>(key.iter(), value()))),
-      20..30 => drop(both!(self.remove::<[C], _>(key.iter()))),
+      0..20 => drop(both!(self.insert(key, value()))),
+      20..30 => drop(both!(self.remove(key))),
       30..34 => {
-        both!(self.delete_exact::<[C], _>(key.iter()));
+        both!(self.delete_exact(key));
       }
       34..42 => {
         let mut seen = [None, None];
@@ -132,24 +149,18 @@ impl<C: Component, V: Value> Twins<C, V> {
           *model = old;
           keeps.then(value)
         };
-        self
-          .real
-          .upsert_with::<[C], _, _>(key.iter(), real)
-          .unwrap();
-        self
-          .model
-          .upsert_with::<[C], _, _>(key.iter(), model)
-          .unwrap();
+        self.real.upsert_with(SliceWalk::new(key), real).unwrap();
+        self.model.upsert_with(IterWalk::new(key), model).unwrap();
         assert_eq!(seen[0], seen[1]);
       }
       42..46 => {
-        both!(self.remove_descendants::<[C], _>(key.iter()));
+        both!(self.remove_descendants(key));
       }
       46..48 => {
-        both!(self.delete_prefix::<[C], _>(key.iter()));
+        both!(self.delete_prefix(key));
       }
-      48..50 => drop(both!(self.drain_descendants::<[C], _>(key.iter()))),
-      50..52 => drop(both!(self.drain_prefix::<[C], _>(key.iter()))),
+      48..50 => drop(both!(self.drain_descendants(key))),
+      50..52 => drop(both!(self.drain_prefix(key))),
       52 => {
         self.real.clear();
         self.model.clear();
@@ -157,8 +168,8 @@ impl<C: Component, V: Value> Twins<C, V> {
       _ => {}
     }
     let [real, model] = [
-      self.real.get::<[C], _>(key.iter()),
-      self.model.get::<[C], _>(key.iter()),
+      self.real.get(SliceWalk::new(key)),
+      self.model.get(IterWalk::new(key)),
     ];
     assert_eq!(real, model);
   }
@@ -189,12 +200,23 @@ impl<C: Component, V: Value> Twins<C, V> {
     }
   }
 
-  /// The cursors use no function of a node but those that `assert_same` uses, so once is
-  /// enough.
+  /// All entries by the cursors, from the front and from the back in turns.
   fn assert_same_entries(&self) {
-    let real = self.real.range(Bound::Unbounded, Bound::Unbounded);
-    let model = self.model.range(Bound::Unbounded, Bound::Unbounded);
-    assert!(real.eq(model));
+    let mut real = Cursor::<_, _, _, _, _, true>::new_in(Global);
+    let mut model = model::Cursor::<_, _, _, _, _, true>::new_in(Global);
+    real.start(&self.real);
+    model.start(&self.model);
+    loop {
+      let values = (real.next().unwrap(), model.next().unwrap());
+      assert_eq!(values.0, values.1);
+      assert_eq!(real.front_key(), model.front_key());
+      let values = (real.next_back().unwrap(), model.next_back().unwrap());
+      assert_eq!(values.0, values.1);
+      assert_eq!(real.back_key(), model.back_key());
+      if values.0.is_none() {
+        return;
+      }
+    }
   }
 }
 
@@ -227,11 +249,12 @@ pub fn run(data: &[u8]) {
   let Some((kind, data)) = data.split_first() else {
     return;
   };
-  match kind % 4 {
+  match kind % 5 {
     0 => run_with::<u8, u64>(data),
     1 => run_with::<u8, Box<u64>>(data),
     2 => run_with::<u32, u64>(data),
-    _ => run_with::<String, Box<u64>>(data),
+    3 => run_with::<String, Box<u64>>(data),
+    _ => run_with::<Utf8, u32>(data),
   }
 }
 

@@ -23,8 +23,10 @@ mod node;
 #[doc(hidden)]
 pub use node::side_by_side;
 
+mod scratch;
 pub mod sync;
 pub mod unsync;
 
 pub use allocator::SharedAllocator;
-pub use key::{BorrowedKey, BorrowedKeyIter, RadixKey};
+pub use key::{BorrowedKey, BorrowedKeyIter, Component, RadixKey, Utf8};
+pub use scratch::Scratch;

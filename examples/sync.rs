@@ -19,7 +19,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use iradix::sync::Radix;
+use iradix::{Utf8, sync::Radix};
 
 fn main() {
   immutable_reads();
@@ -32,7 +32,7 @@ fn main() {
 /// `sync::Radix` is `Send + Sync`, so one immutable tree is read from many threads
 /// at once with no lock — reads borrow `&self`.
 fn immutable_reads() {
-  let t: Radix<char, u64> = {
+  let t: Radix<Utf8, u64> = {
     let mut txn = Radix::new().txn();
     for (k, v) in [("a", 1u64), ("ab", 2), ("b", 3), ("c", 4)] {
       txn.insert(k, v);
@@ -56,7 +56,7 @@ fn immutable_reads() {
 /// A one-shot edit opens a `txn`, mutates, and `commit`s the *new* tree; each prior
 /// version stays frozen.
 fn one_shot_edit() {
-  let base: Radix<char, u64> = Radix::new();
+  let base: Radix<Utf8, u64> = Radix::new();
 
   let mut t = base.txn();
   assert_eq!(t.insert("v", 1), None);
@@ -75,7 +75,7 @@ fn one_shot_edit() {
 /// A `Txn` is an owned working copy: batch several edits, then `commit` into the
 /// next immutable tree. The tree the txn was opened from never changes.
 fn transaction_batch() {
-  let base: Radix<char, u64> = Radix::new();
+  let base: Radix<Utf8, u64> = Radix::new();
 
   let mut txn = base.txn();
   txn.insert("a", 1);

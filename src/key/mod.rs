@@ -19,6 +19,10 @@ use std::{
   vec::Vec,
 };
 
+mod component;
+
+pub use component::{Component, Utf8};
+
 /// A key that decomposes into a sequence of components.
 ///
 /// This is the bring-your-own-key seam: a [`Radix`](crate::unsync::Radix) is generic over
@@ -29,7 +33,7 @@ use std::{
 /// [`Component<'_>`](RadixKey::Component)s that borrow directly from the key, and the
 /// descent compares each against a stored [`Owned`](RadixKey::Owned) component with
 /// [`compare`](RadixKey::compare). The trie uses [`to_owned`](RadixKey::to_owned)
-/// when storing components or materializing cursor bounds. See [Allocation](#allocation).
+/// when it stores components. See [Allocation](#allocation).
 ///
 /// # Consistency
 ///
@@ -45,13 +49,12 @@ use std::{
 /// # Allocation
 ///
 /// Walking a built-in key with [`components`](RadixKey::components) allocates
-/// nothing. Slices yield references, strings yield characters, integers yield
-/// bytes and paths yield borrowed `std::path::Component` values.
+/// nothing. Slices yield references, strings yield references to their bytes, integers
+/// yield bytes and paths yield borrowed `std::path::Component` values.
 ///
-/// The trie allocator supplies node storage, iterator stacks and reconstructed
-/// `Vec<C, A>` keys. Allocations inside components are separate. For example,
-/// converting a path component to an owned `OsString` can allocate when
-/// inserting a key or constructing a range bound.
+/// The allocator of the trie supplies the nodes and their labels. Allocations inside
+/// components are separate. For example, a path component is converted to an owned
+/// `OsString` when a key is inserted.
 ///
 /// # Determinism
 ///
@@ -62,16 +65,18 @@ use std::{
 /// error: it can read a different key than it writes, producing wrong results.
 /// This is not undefined behavior — it is the same class of contract as an
 /// inconsistent [`Ord`](core::cmp::Ord) or [`Hash`](core::hash::Hash) for the
-/// standard collections. The foundational impls (`[C]`, `Vec<C>`, `str`) satisfy
-/// it trivially.
+/// standard collections. The same goes for [`as_owned`](RadixKey::as_owned), whose
+/// components must be those of `components`. The foundational impls (`[C]`, `Vec<C>`,
+/// `str`) satisfy it trivially.
 ///
 /// # Built-in implementations
 ///
 /// Sequence keys `[C]`, `Vec<C, A>`, `Box<[C], A>` and `[C; N]` yield `&C` and store `C`
-/// (`C: Ord + Clone`). `str` and `String` yield and store `char` (and alias each
-/// other). These byte-addressed types yield `&u8` and store `u8`: `OsStr` / `OsString`
-/// / `CStr` / `CString`, and the integer types (`u8`…`u128`, `i8`…`i128`) yield `u8`
-/// by value (their big-endian bytes; signed keys flip the sign bit).
+/// (any [`Component`]). `str` and `String` yield `&Utf8` and store [`Utf8`], the bytes
+/// of a string (and alias each other). These byte-addressed types yield `&u8` and store
+/// `u8`: `OsStr` / `OsString` / `CStr` / `CString`, and the integer types (`u8`…`u128`,
+/// `i8`…`i128`) yield `u8` by value (their big-endian bytes; signed keys flip the sign
+/// bit).
 ///
 /// Reference and smart-pointer wrappers `&K`, `&mut K`, `Cow<'_, K>`, `Box<K, A>`,
 /// `Rc<K>`, and `Arc<K>` (when `target_has_atomic = "ptr"`) forward directly to
@@ -112,10 +117,10 @@ pub trait RadixKey {
   where
     Self: 'a;
 
-  /// The owned component stored in labels and range bounds. Its [`Ord`](core::cmp::Ord) orders
-  /// stored components against each other; it must agree with
+  /// The owned component that a trie stores: a type that is `Ord + Clone`,
+  /// or [`Utf8`]. Its order is that of stored components; it must agree with
   /// [`compare`](Self::compare) (see the trait's *Consistency* section).
-  type Owned: Ord + Clone;
+  type Owned: Component;
 
   /// The (nameable) iterator [`components`](Self::components) returns.
   type Iter<'a>: Iterator<Item = Self::Component<'a>>
@@ -131,18 +136,34 @@ pub trait RadixKey {
   fn components(&self) -> Self::Iter<'_>;
 
   /// Turns a walked [`Component`](Self::Component) into the [`Owned`](Self::Owned)
-  /// component used in stored labels and range bounds.
+  /// component that a trie stores.
   fn to_owned(c: Self::Component<'_>) -> Self::Owned;
 
   /// Compares a **stored** [`Owned`](Self::Owned) component against a **walked**
   /// [`Component`](Self::Component) — the descent step. Must be consistent with
   /// [`Owned: Ord`](Self::Owned) (see the trait's *Consistency* section).
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering;
+
+  /// The same components as [`components`](Self::components), if they lie side by side in
+  /// their [`Owned`](Self::Owned) form. A trie compares them with whole labels then, and
+  /// calls neither `components` nor [`compare`](Self::compare).
+  ///
+  /// It is `Some` for slices, strings, OS strings and C strings, and what wraps one of
+  /// them.
+  #[inline]
+  fn as_owned(&self) -> Option<&[Self::Owned]> {
+    None
+  }
+
+  /// Whether every key of this type is a whole string, as `str` is. Then nobody has to
+  /// check that [`Utf8`] components are one.
+  #[doc(hidden)]
+  const IS_TEXT: bool = false;
 }
 
 impl<C> RadixKey for [C]
 where
-  C: Ord + Clone,
+  C: Component,
 {
   type Component<'a>
     = &'a C
@@ -166,13 +187,18 @@ where
 
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
-    owned.cmp(walked)
+    owned.order(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[C]> {
+    Some(self)
   }
 }
 
 impl<C, A: Allocator> RadixKey for Vec<C, A>
 where
-  C: Ord + Clone,
+  C: Component,
 {
   type Component<'a>
     = &'a C
@@ -196,60 +222,77 @@ where
 
   #[inline]
   fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
-    owned.cmp(walked)
+    owned.order(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[C]> {
+    Some(self)
   }
 }
 
+/// A string keys on its bytes. They are in the same order as its characters, and a trie
+/// gives [`String`]s back.
 impl RadixKey for str {
-  type Component<'a> = char;
-  type Owned = char;
-  type Iter<'a> = core::str::Chars<'a>;
+  type Component<'a> = &'a Utf8;
+  type Owned = Utf8;
+  type Iter<'a> = core::slice::Iter<'a, Utf8>;
+
+  const IS_TEXT: bool = true;
 
   #[inline]
   fn components(&self) -> Self::Iter<'_> {
-    // A `str` is character-addressed, not byte-addressed: each component is a
-    // `char`. A `str` key and a `Vec<char>` / `[char]` key over the same
-    // characters therefore decompose identically and address the same trie path.
-    self.chars()
+    Utf8::slice(self).iter()
   }
 
   #[inline]
   fn to_owned(c: Self::Component<'_>) -> Self::Owned {
-    c
+    *c
   }
 
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
-    owned.cmp(&walked)
+    owned.order(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[Utf8]> {
+    Some(Utf8::slice(self))
   }
 }
 
-/// `String` is character-addressed, mirroring [`str`] — the two alias (the same
-/// characters decompose to the same `char` sequence and address the same path).
+/// Keys on its bytes, as [`str`] does: both are the same key.
 impl RadixKey for String {
-  type Component<'a> = char;
-  type Owned = char;
-  type Iter<'a> = core::str::Chars<'a>;
+  type Component<'a> = &'a Utf8;
+  type Owned = Utf8;
+  type Iter<'a> = core::slice::Iter<'a, Utf8>;
+
+  const IS_TEXT: bool = true;
 
   #[inline]
   fn components(&self) -> Self::Iter<'_> {
-    self.chars()
+    Utf8::slice(self).iter()
   }
 
   #[inline]
   fn to_owned(c: Self::Component<'_>) -> Self::Owned {
-    c
+    *c
   }
 
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
-    owned.cmp(&walked)
+    owned.order(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[Utf8]> {
+    Some(Utf8::slice(self))
   }
 }
 
 impl<C, const N: usize> RadixKey for [C; N]
 where
-  C: Ord + Clone,
+  C: Component,
 {
   type Component<'a>
     = &'a C
@@ -273,7 +316,12 @@ where
 
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
-    owned.cmp(walked)
+    owned.order(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[C]> {
+    Some(self)
   }
 }
 
@@ -302,6 +350,13 @@ impl<K: RadixKey + ?Sized> RadixKey for &K {
   fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[K::Owned]> {
+    K::as_owned(self)
+  }
+
+  const IS_TEXT: bool = K::IS_TEXT;
 }
 
 impl<K: RadixKey + ?Sized> RadixKey for &mut K {
@@ -329,6 +384,13 @@ impl<K: RadixKey + ?Sized> RadixKey for &mut K {
   fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[K::Owned]> {
+    K::as_owned(self)
+  }
+
+  const IS_TEXT: bool = K::IS_TEXT;
 }
 
 impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
@@ -356,6 +418,13 @@ impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
   fn compare(owned: &<K as RadixKey>::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[<K as RadixKey>::Owned]> {
+    K::as_owned(self)
+  }
+
+  const IS_TEXT: bool = K::IS_TEXT;
 }
 
 impl<K: RadixKey + ?Sized, A: Allocator> RadixKey for Box<K, A> {
@@ -383,6 +452,13 @@ impl<K: RadixKey + ?Sized, A: Allocator> RadixKey for Box<K, A> {
   fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[K::Owned]> {
+    K::as_owned(self)
+  }
+
+  const IS_TEXT: bool = K::IS_TEXT;
 }
 
 impl<K: RadixKey + ?Sized> RadixKey for Rc<K> {
@@ -410,6 +486,13 @@ impl<K: RadixKey + ?Sized> RadixKey for Rc<K> {
   fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[K::Owned]> {
+    K::as_owned(self)
+  }
+
+  const IS_TEXT: bool = K::IS_TEXT;
 }
 
 #[cfg(target_has_atomic = "ptr")]
@@ -438,6 +521,13 @@ impl<K: RadixKey + ?Sized> RadixKey for std::sync::Arc<K> {
   fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[K::Owned]> {
+    K::as_owned(self)
+  }
+
+  const IS_TEXT: bool = K::IS_TEXT;
 }
 
 /// A C string keys on its bytes, excluding the terminating nul.
@@ -460,6 +550,11 @@ impl RadixKey for CStr {
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[u8]> {
+    Some(self.to_bytes())
+  }
 }
 
 impl RadixKey for std::ffi::CString {
@@ -480,6 +575,11 @@ impl RadixKey for std::ffi::CString {
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[u8]> {
+    Some(self.to_bytes())
   }
 }
 
@@ -581,6 +681,11 @@ impl RadixKey for std::ffi::OsStr {
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
   }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[u8]> {
+    Some(self.as_encoded_bytes())
+  }
 }
 
 #[cfg(feature = "std")]
@@ -603,6 +708,11 @@ impl RadixKey for std::ffi::OsString {
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
+  }
+
+  #[inline]
+  fn as_owned(&self) -> Option<&[u8]> {
+    Some(self.as_os_str().as_encoded_bytes())
   }
 }
 
