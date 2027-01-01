@@ -745,7 +745,6 @@ where
         };
         if *len == 1 {
           let value = if mine { place.take_value() } else { copy };
-          drop(place);
           let old = root.take();
           *len = 0;
           drop(old);
@@ -761,7 +760,6 @@ where
         };
         let copy = copy(value);
         if *len == 1 {
-          drop(place);
           let old = root.take();
           *len = 0;
           drop(old);
@@ -865,7 +863,6 @@ where
           }
           None if was_there => {
             if *len == 1 {
-              drop(place);
               let old = root.take();
               *len = 0;
               drop(old);
@@ -910,7 +907,6 @@ where
           }
           None if was_there => {
             if *len == 1 {
-              drop(place);
               let old = root.take();
               *len = 0;
               drop(old);
