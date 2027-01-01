@@ -333,14 +333,14 @@ fn what_is_no_string_is_refused_where_it_is_written() {
   struct Half;
   impl RadixKey for Half {
     type Component<'a> = u8;
-    type Owned = Utf8;
+    type Stored = Utf8;
     type Iter<'a> = core::array::IntoIter<u8, 2>;
 
     fn components(&self) -> Self::Iter<'_> {
       [b'a', 0xc3].into_iter()
     }
 
-    fn to_owned(c: u8) -> Utf8 {
+    fn to_stored(c: u8) -> Utf8 {
       Utf8::new(c)
     }
 
@@ -403,14 +403,14 @@ impl Fickle {
 
 impl RadixKey for Fickle {
   type Component<'a> = &'a u8;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   fn components(&self) -> Self::Iter<'_> {
     self.look().iter()
   }
 
-  fn to_owned(c: &u8) -> u8 {
+  fn to_stored(c: &u8) -> u8 {
     *c
   }
 
@@ -418,7 +418,7 @@ impl RadixKey for Fickle {
     owned.cmp(walked)
   }
 
-  fn as_owned(&self) -> Option<&[u8]> {
+  fn as_stored(&self) -> Option<&[u8]> {
     let in_one_piece = self.looks.get().is_multiple_of(2);
     in_one_piece.then(|| self.look())
   }
@@ -2425,7 +2425,7 @@ impl RadixKey for CellKey {
     = &'a Cell<u8>
   where
     Self: 'a;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a>
     = core::slice::Iter<'a, Cell<u8>>
   where
@@ -2435,11 +2435,11 @@ impl RadixKey for CellKey {
     self.0.iter()
   }
 
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     c.get()
   }
 
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> core::cmp::Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> core::cmp::Ordering {
     owned.cmp(&walked.get())
   }
 }

@@ -638,14 +638,14 @@ struct Shifty<C>(Vec<u8>, PhantomData<C>);
 
 impl<C: Letter> RadixKey for Shifty<C> {
   type Component<'a> = &'a u8;
-  type Owned = C;
+  type Stored = C;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   fn components(&self) -> Self::Iter<'_> {
     self.0.iter()
   }
 
-  fn to_owned(c: &u8) -> C {
+  fn to_stored(c: &u8) -> C {
     C::of(if lies(4) { any_letter() } else { *c })
   }
 
@@ -724,14 +724,14 @@ fn a_node_has_no_more_edges_than_there_are_bytes() {
   struct TwoFaced;
   impl RadixKey for TwoFaced {
     type Component<'a> = u8;
-    type Owned = u8;
+    type Stored = u8;
     type Iter<'a> = core::iter::Once<u8>;
 
     fn components(&self) -> Self::Iter<'_> {
       core::iter::once(0)
     }
 
-    fn to_owned(_: u8) -> u8 {
+    fn to_stored(_: u8) -> u8 {
       if IS_SEARCH.replace(false) { 255 } else { 0 }
     }
 

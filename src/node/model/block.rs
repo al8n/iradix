@@ -479,7 +479,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
 
   pub(crate) fn search<K>(self, first: K::Component<'_>) -> Result<usize, usize>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     self.search_by(|stored| K::compare(stored, first.clone()))
   }

@@ -720,7 +720,7 @@ fn exact_lookup_matches_each_component_once_on_a_single_path() {
   struct CellKey([(u8, Cell<usize>); 4]);
 
   impl iradix::RadixKey for CellKey {
-    type Owned = u8;
+    type Stored = u8;
     type Component<'a> = &'a (u8, Cell<usize>);
     type Iter<'a> = core::slice::Iter<'a, (u8, Cell<usize>)>;
 
@@ -729,7 +729,7 @@ fn exact_lookup_matches_each_component_once_on_a_single_path() {
     }
 
     // The search for an edge asks for the byte, and the rest of its label compares.
-    fn to_owned(c: Self::Component<'_>) -> u8 {
+    fn to_stored(c: Self::Component<'_>) -> u8 {
       c.1.set(c.1.get() + 1);
       c.0
     }

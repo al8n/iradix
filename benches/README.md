@@ -3,7 +3,7 @@
 `comparison.rs` benchmarks `iradix` against other Rust radix/prefix-map crates and
 the standard `BTreeMap`, with [criterion](https://docs.rs/criterion). iradix is
 exercised as `unsync::Radix<u8, u64>` with `&[u8]` keys (the `[C]` `RadixKey` impl,
-`Owned = u8`).
+`Stored = u8`).
 
 ## Running
 

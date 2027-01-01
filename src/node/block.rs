@@ -1612,10 +1612,10 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   #[inline]
   pub(crate) fn search<K>(self, first: K::Component<'_>) -> Result<usize, usize>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     if is_byte::<C>()
-      && let Some(byte) = bytes::byte(&K::to_owned(first.clone()))
+      && let Some(byte) = bytes::byte(&K::to_stored(first.clone()))
     {
       return self.search_byte(byte);
     }
@@ -1623,7 +1623,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   }
 
   /// The search for a stored component. It agrees with [`search`](Self::search),
-  /// because `compare` agrees with the order of `Owned`.
+  /// because `compare` agrees with the order of `Stored`.
   #[inline]
   pub(crate) fn search_owned(self, first: &C) -> Result<usize, usize>
   where

@@ -1521,7 +1521,7 @@ impl RadixKey for CellKey {
     = &'a Cell<u8>
   where
     Self: 'a;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a>
     = core::slice::Iter<'a, Cell<u8>>
   where
@@ -1531,11 +1531,11 @@ impl RadixKey for CellKey {
     self.0.iter()
   }
 
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     c.get()
   }
 
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> core::cmp::Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> core::cmp::Ordering {
     owned.cmp(&walked.get())
   }
 }
