@@ -942,26 +942,39 @@ fn key(bytes: &[u8]) -> Vec<KeyBomb> {
 
 #[test]
 fn split_panic_in_label_clone_keeps_txn_consistent() {
-  // Edge "[1,2,3]". Inserting "[1,2,4]" splits it at "[1,2]", cloning the head/tail
-  // labels. A panic during that clone must not have detached the original edge.
+  // Edge "[1,2,3]" from the root. Inserting "[1,2,4]" splits it at "[1,2]". A
+  // component is cloned for the new key's rest ("[4]"), and in a node that a
+  // snapshot shares also for both halves of the label.
   let mut t: Txn<KeyBomb, u32> = Radix::<KeyBomb, u32>::new().txn();
   t.insert(&key(&[1, 2, 3]), 100);
-  assert_eq!(t.len(), 1);
+  let snapshot = t.commit();
+  let mut t = snapshot.txn();
 
-  // Insert is iterator-native: it clones only STORED components. The split first
-  // collects the divergent suffix (`[4]`, one clone), then the head/tail label
-  // clones. Arm to fire on the second clone — partway through the split's label
-  // copying, before the infallible splice.
-  KEY_FUSE.with(|c| c.set(Some(1)));
+  // Whichever of the four clones unwinds, the edge is still there.
+  for at in 0..4 {
+    KEY_FUSE.with(|c| c.set(Some(at)));
+    let r = catch_unwind(AssertUnwindSafe(|| t.insert(&key(&[1, 2, 4]), 200)));
+    KEY_FUSE.with(|c| c.set(None));
+    assert!(r.is_err(), "the armed split clone must have panicked");
+    assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+    assert_eq!(t.get(key(&[1, 2, 4]).as_slice()), None);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.count_values(), 1);
+  }
+
+  // A node of our own moves both halves, so only the rest of the key is cloned.
+  drop(snapshot);
+  KEY_FUSE.with(|c| c.set(Some(0)));
   let r = catch_unwind(AssertUnwindSafe(|| t.insert(&key(&[1, 2, 4]), 200)));
-  KEY_FUSE.with(|c| c.set(None));
-  assert!(r.is_err(), "the armed split clone must have panicked");
-
-  // The pre-existing key still resolves and `len` is unchanged.
-  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
-  assert_eq!(t.get(key(&[1, 2, 4]).as_slice()), None);
+  assert!(r.is_err());
   assert_eq!(t.len(), 1);
-  assert_eq!(t.count_values(), 1);
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+  KEY_FUSE.with(|c| c.set(Some(1)));
+  assert_eq!(t.insert(&key(&[1, 2, 4]), 200), None);
+  KEY_FUSE.with(|c| c.set(None));
+  assert_eq!(t.len(), 2);
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+  assert_eq!(t.get(key(&[1, 2, 4]).as_slice()), Some(&200));
 }
 
 #[test]

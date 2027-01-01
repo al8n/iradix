@@ -8,7 +8,9 @@ use core::{
   ptr::{self, NonNull},
   slice,
 };
-use std::{alloc::handle_alloc_error, vec::Vec};
+use std::vec::Vec;
+
+use super::store::{NoRoom, reserve, reserve_exact};
 
 pub(crate) const LABEL_INLINE: usize = 16;
 
@@ -87,8 +89,19 @@ unsafe fn deallocate_heap<C, A: Allocator>(
   }
 }
 
+/// Pushes what is left of an iterator that need not know its length.
+fn push_all<C, A: Allocator>(
+  vec: &mut Vec<C, A>,
+  iter: impl Iterator<Item = C>,
+) -> Result<(), NoRoom> {
+  for item in iter {
+    reserve(vec, 1)?;
+    vec.push(item);
+  }
+  Ok(())
+}
+
 impl<C, A: Allocator> Label<C, A> {
-  #[cfg(test)]
   #[inline]
   pub(crate) fn new_in(alloc: A) -> Self {
     Self {
@@ -100,13 +113,14 @@ impl<C, A: Allocator> Label<C, A> {
     }
   }
 
-  #[cfg(test)]
   #[inline]
-  pub(crate) fn with_capacity_in(cap: usize, alloc: A) -> Self {
+  pub(crate) fn with_capacity_in(cap: usize, alloc: A) -> Result<Self, NoRoom> {
     if cap <= LABEL_INLINE {
-      Self::new_in(alloc)
+      Ok(Self::new_in(alloc))
     } else {
-      Self::from_heap_vec(Vec::with_capacity_in(cap, alloc))
+      let mut vec = Vec::new_in(alloc);
+      reserve_exact(&mut vec, cap)?;
+      Ok(Self::from_heap_vec(vec))
     }
   }
 
@@ -121,17 +135,20 @@ impl<C, A: Allocator> Label<C, A> {
     }
   }
 
-  pub(crate) fn from_iter_in<I: IntoIterator<Item = C>>(iter: I, alloc: A) -> Self {
+  pub(crate) fn from_iter_in<I: IntoIterator<Item = C>>(iter: I, alloc: A) -> Result<Self, NoRoom> {
     let mut iter = iter.into_iter();
     let lower = iter.size_hint().0;
     if lower > LABEL_INLINE {
-      let mut vec = Vec::with_capacity_in(lower, alloc);
-      vec.extend(iter);
-      return Self::from_heap_vec(vec);
+      let mut vec = Vec::new_in(alloc);
+      reserve_exact(&mut vec, lower)?;
+      // There is room for so many, so this does not grow the vector, and it is faster.
+      vec.extend(iter.by_ref().take(lower));
+      push_all(&mut vec, iter)?;
+      return Ok(Self::from_heap_vec(vec));
     }
 
     // Keep alloc separate from the guard. It belongs to the vector as soon
-    // as we call with_capacity_in, even if that call unwinds.
+    // as there is one, also when the vector finds no room or unwinds.
     let mut slots = [const { MaybeUninit::uninit() }; LABEL_INLINE];
     let mut guard = InlineGuard {
       slots: &mut slots,
@@ -139,7 +156,8 @@ impl<C, A: Allocator> Label<C, A> {
     };
     while let Some(item) = iter.next() {
       if guard.written == LABEL_INLINE {
-        let mut vec = Vec::with_capacity_in(LABEL_INLINE * 2, alloc);
+        let mut vec = Vec::new_in(alloc);
+        reserve_exact(&mut vec, LABEL_INLINE * 2)?;
         // SAFETY: All inline slots are initialized. The fresh vector has
         // sufficient disjoint space. No user code runs during the transfer.
         unsafe {
@@ -152,38 +170,84 @@ impl<C, A: Allocator> Label<C, A> {
         }
         guard.written = 0;
         vec.push(item);
-        vec.extend(iter);
-        return Self::from_heap_vec(vec);
+        push_all(&mut vec, iter)?;
+        return Ok(Self::from_heap_vec(vec));
       }
       guard.slots[guard.written].write(item);
       guard.written += 1;
     }
     let len = core::mem::take(&mut guard.written);
     drop(guard);
-    Self {
+    Ok(Self {
       cap_or_len: len,
       data: LabelData {
         inline: ManuallyDrop::new(slots),
       },
       alloc: ManuallyDrop::new(alloc),
-    }
+    })
   }
 
   #[inline]
-  pub(crate) fn from_slice_cloned_in(slice: &[C], alloc: A) -> Self
+  pub(crate) fn from_slice_cloned_in(slice: &[C], alloc: A) -> Result<Self, NoRoom>
   where
     C: Clone,
   {
     if slice.len() <= LABEL_INLINE {
       return Self::from_iter_in(slice.iter().cloned(), alloc);
     }
-    let mut vec = Vec::with_capacity_in(slice.len(), alloc);
+    let mut vec = Vec::new_in(alloc);
+    reserve_exact(&mut vec, slice.len())?;
     vec.extend_from_slice(slice);
-    Self::from_heap_vec(vec)
+    Ok(Self::from_heap_vec(vec))
   }
 
-  /// Makes room for a suffix without cloning the allocator or any component.
-  pub(crate) fn reserve(&mut self, additional: usize) {
+  /// A copy of both slices, one behind the other.
+  pub(crate) fn joined_in(first: &[C], second: &[C], alloc: A) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+  {
+    let len = first.len() + second.len();
+    if len <= LABEL_INLINE {
+      return Self::from_iter_in(first.iter().chain(second).cloned(), alloc);
+    }
+    let mut vec = Vec::new_in(alloc);
+    reserve_exact(&mut vec, len)?;
+    vec.extend_from_slice(first);
+    vec.extend_from_slice(second);
+    Ok(Self::from_heap_vec(vec))
+  }
+
+  #[inline]
+  pub(crate) fn try_clone(&self) -> Result<Self, NoRoom>
+  where
+    C: Clone,
+    A: Clone,
+  {
+    Self::from_slice_cloned_in(self.as_slice(), A::clone(&self.alloc))
+  }
+
+  /// Moves the components from `at` on into a label of their own. Until this has
+  /// made the room for them, nothing has moved.
+  pub(crate) fn split_off(&mut self, at: usize) -> Result<Self, NoRoom>
+  where
+    A: Clone,
+  {
+    let count = self.len().checked_sub(at).expect("split behind the end");
+    let mut tail = Self::with_capacity_in(count, A::clone(&self.alloc))?;
+    // SAFETY: Both labels exclusively own their storage, and the fresh one has
+    // room for count components. They change owner with the two lengths.
+    unsafe {
+      let from = self.as_slice().as_ptr().add(at);
+      ptr::copy_nonoverlapping(from, tail.start(), count);
+      self.set_len(at);
+      tail.set_len(count);
+    }
+    Ok(tail)
+  }
+
+  /// Makes room for a suffix without cloning the allocator or any component. The
+  /// old buffer is freed last, when the label has the new one.
+  pub(crate) fn reserve(&mut self, additional: usize) -> Result<(), NoRoom> {
     let len = self.len();
     let required = len
       .checked_add(additional)
@@ -194,45 +258,39 @@ impl<C, A: Allocator> Label<C, A> {
         self.data.heap = (NonNull::dangling(), len);
         self.cap_or_len = usize::MAX;
       }
-      return;
+      return Ok(());
     }
 
-    if !self.is_spilled() {
-      if required <= LABEL_INLINE {
-        return;
-      }
-      let layout = Layout::array::<C>(required).expect("label capacity overflow");
-      let ptr = self
-        .alloc
-        .allocate(layout)
-        .unwrap_or_else(|_| handle_alloc_error(layout))
-        .cast::<C>();
-      // SAFETY: The fresh allocation is disjoint and holds at least len
-      // elements. Transfer the initialized prefix before changing the tag.
-      unsafe {
-        ptr::copy_nonoverlapping((&raw const self.data.inline).cast::<C>(), ptr.as_ptr(), len);
-      }
-      self.data.heap = (ptr, len);
-      self.cap_or_len = required;
-    } else if required > self.cap_or_len {
-      let old_cap = self.cap_or_len;
-      let old_layout = Layout::array::<C>(old_cap).expect("label capacity overflow");
-      let new_layout = Layout::array::<C>(required).expect("label capacity overflow");
-      // SAFETY: The heap arm owns a live block from this allocator with
-      // old_layout. Growth preserves the initialized prefix and alignment.
-      let new_ptr = unsafe {
-        let old_ptr = self.data.heap.0;
-        self.alloc.grow(old_ptr.cast(), old_layout, new_layout)
-      }
-      .unwrap_or_else(|_| handle_alloc_error(new_layout))
-      .cast::<C>();
-      self.data.heap = (new_ptr, len);
-      self.cap_or_len = required;
+    let capacity = self.cap_or_len.max(LABEL_INLINE);
+    if required <= capacity {
+      return Ok(());
     }
+    let layout = Layout::array::<C>(required).expect("label capacity overflow");
+    let Ok(ptr) = self.alloc.allocate(layout) else {
+      return Err(NoRoom::new(layout));
+    };
+    let ptr = ptr.cast::<C>();
+    let old = self.is_spilled().then(|| {
+      let layout = Layout::array::<C>(capacity).expect("label capacity overflow");
+      // SAFETY: The capacity tag selects the heap arm.
+      (unsafe { self.data.heap.0 }, layout)
+    });
+    // SAFETY: The fresh allocation is disjoint and holds at least len
+    // elements. They change owner when the tag and the pointer do.
+    unsafe { ptr::copy_nonoverlapping(self.as_slice().as_ptr(), ptr.as_ptr(), len) };
+    self.data.heap = (ptr, len);
+    self.cap_or_len = required;
+    if let Some((old, layout)) = old {
+      // SAFETY: The old buffer came from this allocator with this layout, and its
+      // elements have moved.
+      unsafe { self.alloc.deallocate(old.cast(), layout) };
+    }
+    Ok(())
   }
 
-  /// Moves a complete label into previously reserved space.
-  pub(crate) fn append_moved(&mut self, mut other: Self) {
+  /// Moves all components of `other` behind the own ones, into reserved space.
+  /// `other` keeps its buffer.
+  pub(crate) fn append(&mut self, other: &mut Self) {
     let len = self.len();
     let count = other.len();
     let capacity = self.cap_or_len.max(LABEL_INLINE);
@@ -241,14 +299,21 @@ impl<C, A: Allocator> Label<C, A> {
     // initialized prefix into spare space, then transfer drop responsibility
     // without changing either heap capacity.
     unsafe {
-      let dst = if !self.is_spilled() {
-        (&raw mut self.data.inline).cast::<C>()
-      } else {
-        self.data.heap.0.as_ptr()
-      };
-      ptr::copy_nonoverlapping(other.as_slice().as_ptr(), dst.add(len), count);
+      let to = self.start().add(len);
+      ptr::copy_nonoverlapping(other.as_slice().as_ptr(), to, count);
       self.set_len(len + count);
       other.set_len(0);
+    }
+  }
+
+  /// The place of the first component, there or not.
+  #[inline]
+  fn start(&mut self) -> *mut C {
+    if self.is_spilled() {
+      // SAFETY: The capacity tag selects the heap arm.
+      unsafe { self.data.heap.0 }.as_ptr()
+    } else {
+      (&raw mut self.data.inline).cast::<C>()
     }
   }
 
@@ -311,13 +376,6 @@ impl<C, A: Allocator> Label<C, A> {
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
     self.len() == 0
-  }
-}
-
-impl<C: Clone, A: Allocator + Clone> Clone for Label<C, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self::from_slice_cloned_in(self.as_slice(), A::clone(&self.alloc))
   }
 }
 

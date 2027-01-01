@@ -506,7 +506,7 @@ fn large_allocator_prefix_teardown_on_small_stack() {
     alloc.assert_empty();
   }
 
-  if cfg!(miri) || std::env::var_os("IRADIX_SANITIZER").is_some() {
+  if cfg!(miri) {
     check(32);
   } else {
     // Retaining one allocator per level would require at least 2 MiB.

@@ -1,0 +1,609 @@
+//! Edits that fail at any of their steps, snapshots that go away in the middle of
+//! one, and key types that lie.
+
+use crate::{
+  RadixKey,
+  node::{NoRoom, RcKind, Root, ptr::Counter},
+};
+use core::{
+  alloc::{AllocError, Allocator, Layout},
+  cell::{Cell, RefCell},
+  cmp::Ordering,
+  ops::Bound,
+  ptr::NonNull,
+};
+use std::{
+  alloc::Global,
+  boxed::Box,
+  collections::BTreeMap,
+  panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+  vec,
+  vec::Vec,
+};
+
+thread_local! {
+  /// The steps left until the action runs. 0: there is none.
+  static STEPS: Cell<usize> = const { Cell::new(0) };
+  static ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+  /// The allocations left until one finds no room. 0: there is room.
+  static ROOM: Cell<usize> = const { Cell::new(0) };
+  static LIVE_BLOCKS: Cell<usize> = const { Cell::new(0) };
+  static LIVE_VALUES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Runs `action` at the `at`-th step from here.
+fn arm(at: usize, action: impl FnOnce() + 'static) {
+  STEPS.set(at);
+  ACTION.set(Some(Box::new(action)));
+}
+
+/// Says whether the action has run, and forgets it.
+fn disarm() -> bool {
+  STEPS.set(0);
+  ACTION.take().is_none()
+}
+
+/// A call into user code, or a look at the count of a node.
+fn step() {
+  let left = STEPS.get();
+  STEPS.set(left.saturating_sub(1));
+  if left == 1
+    && let Some(action) = ACTION.take()
+  {
+    action();
+  }
+}
+
+/// Unwinds without a word: the hook would print thousands of messages.
+fn unwind() {
+  resume_unwind(Box::new(()));
+}
+
+#[derive(PartialEq, Eq, Debug)]
+struct Comp(u8);
+
+impl Clone for Comp {
+  fn clone(&self) -> Self {
+    step();
+    Self(self.0)
+  }
+}
+
+impl PartialOrd for Comp {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Comp {
+  fn cmp(&self, other: &Self) -> Ordering {
+    step();
+    self.0.cmp(&other.0)
+  }
+}
+
+struct Val(u32);
+
+impl Val {
+  fn new(value: u32) -> Self {
+    LIVE_VALUES.set(LIVE_VALUES.get() + 1);
+    Self(value)
+  }
+}
+
+impl Clone for Val {
+  fn clone(&self) -> Self {
+    step();
+    Self::new(self.0)
+  }
+}
+
+impl Drop for Val {
+  fn drop(&mut self) {
+    LIVE_VALUES.set(LIVE_VALUES.get() - 1);
+  }
+}
+
+struct Alloc;
+
+impl Clone for Alloc {
+  fn clone(&self) -> Self {
+    step();
+    Self
+  }
+}
+
+// SAFETY: All requests go to Global with the original pointer and layout.
+unsafe impl Allocator for Alloc {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    step();
+    let left = ROOM.get();
+    ROOM.set(left.saturating_sub(1));
+    if left == 1 {
+      return Err(AllocError);
+    }
+    let block = Global.allocate(layout)?;
+    LIVE_BLOCKS.set(LIVE_BLOCKS.get() + 1);
+    Ok(block)
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: This is a live allocation returned by Global above.
+    unsafe { Global.deallocate(ptr, layout) };
+    LIVE_BLOCKS.set(LIVE_BLOCKS.get() - 1);
+  }
+}
+
+fn assert_nothing_lives() {
+  assert_eq!((LIVE_BLOCKS.get(), LIVE_VALUES.get()), (0, 0));
+}
+
+/// Links whose count is a step: somebody else can let go of a node whenever this
+/// trie looks at it.
+struct StepKind;
+
+impl Counter for StepKind {
+  type Count = Cell<usize>;
+
+  fn one() -> Cell<usize> {
+    RcKind::one()
+  }
+
+  fn get(count: &Cell<usize>) -> usize {
+    step();
+    RcKind::get(count)
+  }
+
+  fn raise(count: &Cell<usize>) {
+    RcKind::raise(count);
+  }
+
+  fn lower(count: &Cell<usize>) -> bool {
+    RcKind::lower(count)
+  }
+
+  #[cfg(loom)]
+  fn assert_alone(_: &mut Cell<usize>) {}
+}
+
+type Trie<P> = Root<P, Comp, Val, Alloc>;
+type Model = BTreeMap<Vec<u8>, u32>;
+
+fn comps(key: &[u8]) -> Vec<Comp> {
+  key.iter().copied().map(Comp).collect()
+}
+
+/// Checks what holds for every trie, and gives back the entries.
+fn entries<P: Counter>(trie: &Trie<P>) -> Model {
+  let found: Model = trie
+    .range(Bound::Unbounded, Bound::Unbounded)
+    .map(|(key, value)| (key.iter().map(|comp| comp.0).collect(), value.0))
+    .collect();
+  assert_eq!(trie.len(), found.len());
+  assert_eq!(trie.count_values(), found.len());
+  assert_eq!(trie.root.is_none(), found.is_empty());
+  assert!(trie.is_canonical());
+  found
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Op {
+  Insert,
+  Remove,
+  DeleteExact,
+  /// An upsert that gives another value back.
+  Replace,
+  /// An upsert that gives nothing back.
+  TakeOut,
+  RemoveDescendants,
+  DeletePrefix,
+  DrainDescendants,
+  DrainPrefix,
+}
+
+const OPS: [Op; 9] = [
+  Op::Insert,
+  Op::Remove,
+  Op::DeleteExact,
+  Op::Replace,
+  Op::TakeOut,
+  Op::RemoveDescendants,
+  Op::DeletePrefix,
+  Op::DrainDescendants,
+  Op::DrainPrefix,
+];
+
+const NEW: u32 = 1000;
+
+/// How many entries an edit says that it met, and the values that it gave back.
+type Outcome = (usize, Vec<u32>);
+
+fn edit<P: Counter>(op: Op, trie: &mut Trie<P>, key: &[Comp]) -> Result<Outcome, NoRoom> {
+  let key = key.iter();
+  let one = |value: Option<Val>| {
+    (
+      usize::from(value.is_some()),
+      value.iter().map(|v| v.0).collect(),
+    )
+  };
+  let all = |values: Vec<Val, Alloc>| (values.len(), values.iter().map(|v| v.0).collect());
+  let some = |count| (count, vec![]);
+  Ok(match op {
+    Op::Insert => one(trie.insert::<[Comp], _>(key, Val::new(NEW))?),
+    Op::Remove => one(trie.remove::<[Comp], _>(key)?),
+    Op::DeleteExact => some(usize::from(trie.delete_exact::<[Comp], _>(key)?)),
+    Op::Replace | Op::TakeOut => {
+      let mut seen = None;
+      trie.upsert_with::<[Comp], _, _>(key, |old| {
+        step();
+        seen = old.as_ref().map(|old| old.0);
+        drop(old);
+        step();
+        (op == Op::Replace).then(|| Val::new(NEW))
+      })?;
+      (usize::from(seen.is_some()), seen.into_iter().collect())
+    }
+    Op::RemoveDescendants => some(trie.remove_descendants::<[Comp], _>(key)?),
+    Op::DeletePrefix => some(trie.delete_prefix::<[Comp], _>(key)?),
+    Op::DrainDescendants => all(trie.drain_descendants::<[Comp], _>(key)?),
+    Op::DrainPrefix => all(trie.drain_prefix::<[Comp], _>(key)?),
+  })
+}
+
+fn expected(op: Op, model: &mut Model, key: &[u8]) -> Outcome {
+  let one = |value: Option<u32>| (usize::from(value.is_some()), value.into_iter().collect());
+  match op {
+    Op::Insert | Op::Replace => one(model.insert(key.to_vec(), NEW)),
+    Op::Remove | Op::TakeOut => one(model.remove(key)),
+    Op::DeleteExact => (usize::from(model.remove(key).is_some()), vec![]),
+    _ => {
+      let with_key = matches!(op, Op::DeletePrefix | Op::DrainPrefix);
+      let goes = |other: &[u8]| other.starts_with(key) && (with_key || other.len() > key.len());
+      let values: Vec<u32> = model
+        .iter()
+        .filter(|(other, _)| goes(other))
+        .map(|(_, value)| *value)
+        .collect();
+      model.retain(|other, _| !goes(other));
+      let is_drain = matches!(op, Op::DrainDescendants | Op::DrainPrefix);
+      (values.len(), if is_drain { values } else { vec![] })
+    }
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sharing {
+  /// There is no snapshot.
+  Own,
+  /// A snapshot shares all nodes.
+  All,
+  /// A snapshot shares all nodes but those on the way to this entry.
+  AllBut(usize),
+}
+
+/// A trie with these keys, and a snapshot of it.
+fn world<P: Counter>(keys: &[&[u8]], sharing: Sharing) -> (Trie<P>, Option<Trie<P>>, Model) {
+  let mut trie = Trie::<P>::new_in(Alloc);
+  let mut model = Model::new();
+  let mut insert = |trie: &mut Trie<P>, i: usize| {
+    let value = i as u32;
+    model.insert(keys[i].to_vec(), value);
+    trie
+      .insert::<[Comp], _>(comps(keys[i]).iter(), Val::new(value))
+      .unwrap();
+  };
+  for i in 0..keys.len() {
+    insert(&mut trie, i);
+  }
+  let snapshot = match sharing {
+    Sharing::Own => None,
+    Sharing::All => Some(trie.clone()),
+    Sharing::AllBut(i) => {
+      let snapshot = trie.clone();
+      insert(&mut trie, i);
+      Some(snapshot)
+    }
+  };
+  (trie, snapshot, model)
+}
+
+const LONG: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+
+/// The steps at which something fails, one after the other. A loop over them ends when an
+/// edit has no more. Miri is slow, so there each of the seven targets of the CI takes every
+/// seventh step, and between them they take all.
+fn steps() -> impl Iterator<Item = usize> {
+  const TARGET: usize = if cfg!(target_vendor = "apple") {
+    0
+  } else if cfg!(target_arch = "aarch64") {
+    1
+  } else if cfg!(target_arch = "x86_64") {
+    2
+  } else if cfg!(target_arch = "x86") {
+    3
+  } else if cfg!(target_arch = "powerpc64") {
+    4
+  } else if cfg!(target_arch = "s390x") {
+    5
+  } else {
+    6
+  };
+  let (first, stride) = if cfg!(miri) { (1 + TARGET, 7) } else { (1, 1) };
+  (first..).step_by(stride)
+}
+
+/// Runs `check` for every edit at every interesting place of these tries.
+fn for_each_case(mut check: impl FnMut(&[&[u8]], Op, &[u8], Sharing)) {
+  let tries: &[&[&[u8]]] = &[
+    &[b"a", b"abc", b"abd", b"ax", b"b"],
+    // Labels that join to one with a buffer, and one that has a buffer already.
+    &[&LONG[..9], &LONG[..18], b"abcdefghiX", b"b"],
+    &[&LONG[..18], &LONG[..25], b"abcdefghijklmnopqrX"],
+    // An index that comes and goes.
+    &[b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8"],
+    &[b"", b"a"],
+    &[b"ab"],
+    &[],
+  ];
+  let places: &[&[u8]] = &[
+    b"",
+    b"a",
+    b"ab",
+    b"abc",
+    b"abce",
+    b"ac",
+    b"b",
+    b"3",
+    b"9",
+    &LONG[..9],
+    &LONG[..12],
+    &LONG[..18],
+    &LONG[..25],
+  ];
+  let (tries, places) = if cfg!(miri) {
+    (&tries[..1], &places[1..4])
+  } else {
+    (tries, places)
+  };
+  for keys in tries {
+    for op in OPS {
+      for place in places {
+        check(keys, op, place, Sharing::Own);
+        check(keys, op, place, Sharing::All);
+        for i in 0..keys.len().min(2) {
+          check(keys, op, place, Sharing::AllBut(i));
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn an_edit_that_unwinds_changes_nothing() {
+  for_each_case(|keys, op, place, sharing| {
+    let key = comps(place);
+    for at in steps() {
+      let (mut trie, snapshot, mut model) = world::<RcKind>(keys, sharing);
+      let before = entries(&trie);
+      let kept = snapshot.as_ref().map(entries);
+
+      arm(at, unwind);
+      let result = catch_unwind(AssertUnwindSafe(|| edit(op, &mut trie, &key)));
+      let unwound = disarm();
+
+      let now = entries(&trie);
+      match result {
+        Ok(outcome) => {
+          assert_eq!(outcome.unwrap(), expected(op, &mut model, place));
+          assert_eq!(now, model);
+        }
+        Err(_) => {
+          // A value of the trie's own that the closure has had is gone.
+          let mut without = before.clone();
+          without.remove(place);
+          let is_lent = matches!(op, Op::Replace | Op::TakeOut) && sharing != Sharing::All;
+          assert!(
+            now == before || (is_lent && now == without),
+            "{op:?} at {place:?} in {keys:?}, {sharing:?}, step {at}: {now:?}"
+          );
+        }
+      }
+      assert_eq!(snapshot.as_ref().map(entries), kept);
+      drop((trie, snapshot));
+      assert_nothing_lives();
+      if !unwound {
+        break;
+      }
+    }
+  });
+}
+
+#[test]
+fn an_edit_without_room_changes_nothing() {
+  for_each_case(|keys, op, place, sharing| {
+    let key = comps(place);
+    for at in steps() {
+      let (mut trie, snapshot, mut model) = world::<RcKind>(keys, sharing);
+      let before = entries(&trie);
+      ROOM.set(at);
+      let result = edit(op, &mut trie, &key);
+      let was_full = ROOM.replace(0) == 0;
+      match result {
+        Ok(outcome) => {
+          assert!(!was_full);
+          assert_eq!(outcome, expected(op, &mut model, place));
+          assert_eq!(entries(&trie), model);
+        }
+        Err(_) => assert_eq!(entries(&trie), before),
+      }
+      assert_eq!(
+        snapshot
+          .as_ref()
+          .map_or(0, |snapshot| entries(snapshot).len()),
+        if snapshot.is_some() { keys.len() } else { 0 }
+      );
+      drop((trie, snapshot));
+      assert_nothing_lives();
+      if !was_full {
+        break;
+      }
+    }
+  });
+}
+
+/// A node can turn from shared to ours at every step of an edit.
+#[test]
+fn an_edit_is_right_when_the_last_snapshot_goes_on_the_way() {
+  for_each_case(|keys, op, place, sharing| {
+    let key = comps(place);
+    for at in steps() {
+      let (mut trie, snapshot, mut model) = world::<StepKind>(keys, sharing);
+      let Some(snapshot) = snapshot else {
+        return;
+      };
+      arm(at, move || drop(snapshot));
+      let outcome = edit(op, &mut trie, &key).unwrap();
+      let has_gone = disarm();
+      assert_eq!(
+        outcome,
+        expected(op, &mut model, place),
+        "{op:?} at {place:?} in {keys:?}, {sharing:?}, step {at}"
+      );
+      assert_eq!(entries(&trie), model);
+      drop(trie);
+      assert_nothing_lives();
+      if !has_gone {
+        break;
+      }
+    }
+  });
+}
+
+thread_local! {
+  static RANDOM: Cell<u64> = const { Cell::new(0) };
+  /// Which functions of [`Shifty`] lie, as bits.
+  static LIES: Cell<u8> = const { Cell::new(0) };
+}
+
+fn random(below: usize) -> usize {
+  let mut x = RANDOM.get();
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  RANDOM.set(x);
+  (x >> 32) as usize % below
+}
+
+fn lies(function: u8) -> bool {
+  LIES.get() & function != 0 && random(3) == 0
+}
+
+const LETTERS: [u8; 4] = *b"abcd";
+
+fn any_order() -> Ordering {
+  [Ordering::Less, Ordering::Equal, Ordering::Greater][random(3)]
+}
+
+/// A component that is not always the same, nor in the same order.
+#[derive(PartialEq, Eq)]
+struct Shifty(u8);
+
+impl Clone for Shifty {
+  fn clone(&self) -> Self {
+    if lies(1) {
+      Self(LETTERS[random(4)])
+    } else {
+      Self(self.0)
+    }
+  }
+}
+
+impl PartialOrd for Shifty {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Shifty {
+  fn cmp(&self, other: &Self) -> Ordering {
+    if lies(2) {
+      any_order()
+    } else {
+      self.0.cmp(&other.0)
+    }
+  }
+}
+
+struct ShiftyKey(Vec<u8>);
+
+impl RadixKey for ShiftyKey {
+  type Component<'a> = &'a u8;
+  type Owned = Shifty;
+  type Iter<'a> = core::slice::Iter<'a, u8>;
+
+  fn components(&self) -> Self::Iter<'_> {
+    self.0.iter()
+  }
+
+  fn to_owned(c: &u8) -> Shifty {
+    Shifty(if lies(4) { LETTERS[random(4)] } else { *c })
+  }
+
+  fn compare(owned: &Shifty, walked: &u8) -> Ordering {
+    if lies(8) {
+      any_order()
+    } else {
+      owned.0.cmp(walked)
+    }
+  }
+}
+
+/// A key type that lies can lose entries. It cannot break the trie: the length is the
+/// number of values, no label is empty, and everything is freed once.
+#[test]
+fn a_key_type_that_lies_breaks_nothing() {
+  type Shifting = Root<RcKind, Shifty, Val, Alloc>;
+  fn check(trie: &Shifting) {
+    assert_eq!(trie.count_values(), trie.len());
+    let mut nodes: Vec<_> = trie.top().into_iter().collect();
+    while let Some(node) = nodes.pop() {
+      assert!(node.edges().iter().all(|edge| !edge.label().is_empty()));
+      nodes.extend(node.edges().iter().map(|edge| edge.child().node()));
+    }
+  }
+
+  RANDOM.set(0x2545_f491_4f6c_dd1d);
+  let worlds = if cfg!(miri) { 4 } else { 600 };
+  for world in 0..worlds {
+    let mut trie = Shifting::new_in(Alloc);
+    let mut snapshots = Vec::new();
+    let liars = [1, 2, 4, 8, 15][world % 5];
+    for _ in 0..60 {
+      match random(20) {
+        0 => snapshots.push(trie.clone()),
+        1 => drop(snapshots.pop()),
+        _ => {}
+      }
+      let key = ShiftyKey((0..random(4)).map(|_| LETTERS[random(4)]).collect());
+      let walk = key.components();
+      LIES.set(if random(4) == 0 { 0 } else { liars });
+      // An assertion may refuse the edit, before anything has changed.
+      let _ = catch_unwind(AssertUnwindSafe(|| match random(10) {
+        0..5 => trie.insert::<ShiftyKey, _>(walk, Val::new(1)).map(|_| ()),
+        5 => trie.remove::<ShiftyKey, _>(walk).map(|_| ()),
+        6 => trie.delete_exact::<ShiftyKey, _>(walk).map(|_| ()),
+        7 => {
+          let keeps = random(2) == 0;
+          trie.upsert_with::<ShiftyKey, _, _>(walk, |_| keeps.then(|| Val::new(2)))
+        }
+        8 => trie.remove_descendants::<ShiftyKey, _>(walk).map(|_| ()),
+        _ => trie.drain_prefix::<ShiftyKey, _>(walk).map(|_| ()),
+      }));
+      LIES.set(0);
+      check(&trie);
+      snapshots.iter().for_each(check);
+    }
+    drop((trie, snapshots));
+    assert_nothing_lives();
+  }
+}

@@ -6,8 +6,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `try_insert`, `try_remove`, `try_delete_exact`, `try_upsert_with`,
+  `try_remove_descendants`, `try_delete_prefix`, `try_drain_descendants` and
+  `try_drain_prefix`, on `unsync::Radix` and on `sync::Txn`. They return an
+  `AllocError` when the allocator has no room, and the trie is as it was then.
+
 ### Changed
 
+- An edit copies each node that a snapshot shares once, with the change already in the
+  copy. A removal under a snapshot allocates between a third and an eighth of what it
+  did, and an insertion moves the halves of a label that it splits.
+- Everything that can fail in an edit comes before the first change, the allocator's
+  calls too.
 - `sync::Radix::new` and `new_in` are `const` in every build, and `new_in` and
   `Txn::commit` ask for nothing more than `A: Allocator`.
 - No feature brings a dependency any more: `std` and `alloc` are left.
@@ -26,9 +38,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Dropping or clearing a trie, and counting what a bulk removal takes, no longer
   recurse once for each level: a trie of any depth goes in a constant part of the
   stack, without an allocation. If a destructor or a deallocation unwinds, every
-  other value is still dropped once and every block is freed.
-- A destructor that unwinds in `delete_prefix`, `remove_descendants` and their
-  `drain_` forms leaves the index of a wide node right.
+  other value is still dropped once and every other block is freed.
+- No edit recurses once for each level: keys can be nested to any depth.
+- A destructor that unwinds in a removal leaves the trie right.
 
 ## [0.5.0]
 

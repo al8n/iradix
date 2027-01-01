@@ -45,7 +45,7 @@ pipeline for Rust repositories.
 - `AB_CRITERION_ARGS`: override Criterion flags (default: `--quick --noplot`)
 
 `benches/icount.rs` implements the unified CLI contract (`--list`, `--check`, `--alloc --check`,
-`--alloc`, `<case> <iters>`) for all 11 deterministic `iradix` workloads.
+`--alloc`, `<case> <iters>`) for all deterministic `iradix` workloads.
 
 ## Manual Workflow Dispatch Examples
 

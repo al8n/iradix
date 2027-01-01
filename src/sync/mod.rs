@@ -23,7 +23,7 @@
 use std::{alloc::Global, vec::Vec};
 
 use core::{
-  alloc::Allocator,
+  alloc::{AllocError, Allocator},
   fmt,
   iter::FusedIterator,
   ops::{Bound, RangeBounds},
@@ -33,7 +33,7 @@ use crate::{
   RadixKey,
   node::{
     ArcKind, DebugIter, ExactRevValueIter, ExactValueIter, RangeIter, RevRangeIter, RevValueIter,
-    Root, SliceIter, ValueIter, collect_in, materialize_bound,
+    Root, SliceIter, ValueIter, collect_in, materialize_bound, or_abort,
   },
 };
 
@@ -725,7 +725,19 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.working.insert::<K, _>(key.components(), value)
+    or_abort(self.working.insert::<K, _>(key.components(), value))
+  }
+
+  /// [`insert`](Self::insert) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was, and `value` has been dropped.
+  pub fn try_insert<K>(&mut self, key: &K, value: V) -> Result<Option<V>, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.insert::<K, _>(key.components(), value)?)
   }
 
   /// Removes and returns the value at exactly `key` in the working copy, if any.
@@ -733,7 +745,20 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.working.remove::<K, _>(key.components())
+    or_abort(self.working.remove::<K, _>(key.components()))
+  }
+
+  /// [`remove`](Self::remove) for an allocator that can be full. A removal
+  /// allocates to copy what a snapshot shares, and to join two long labels.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was.
+  pub fn try_remove<K>(&mut self, key: &K) -> Result<Option<V>, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.remove::<K, _>(key.components())?)
   }
 
   /// Deletes the value at exactly `key` in the working copy, preserving any
@@ -748,7 +773,19 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.working.delete_exact::<K, _>(key.components())
+    or_abort(self.working.delete_exact::<K, _>(key.components()))
+  }
+
+  /// [`delete_exact`](Self::delete_exact) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was.
+  pub fn try_delete_exact<K>(&mut self, key: &K) -> Result<bool, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.delete_exact::<K, _>(key.components())?)
   }
 
   /// Inserts, replaces in place, or removes the entry at `key` in a single lazy trie
@@ -777,7 +814,21 @@ where
     K: RadixKey<Owned = C> + ?Sized,
     F: FnOnce(Option<V>) -> Option<V>,
   {
-    self.working.upsert_with::<K, _, _>(key.components(), f);
+    or_abort(self.working.upsert_with::<K, _, _>(key.components(), f));
+  }
+
+  /// [`upsert_with`](Self::upsert_with) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was. If `f` has run, what it gave
+  /// back has been dropped.
+  pub fn try_upsert_with<K, F>(&mut self, key: &K, f: F) -> Result<(), AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    Ok(self.working.upsert_with::<K, _, _>(key.components(), f)?)
   }
 
   /// Removes every *strict* descendant of `key` (the value at `key`, if any, is
@@ -787,9 +838,19 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self
-      .working
-      .remove_descendants::<K, _, _>(|| key.components())
+    or_abort(self.working.remove_descendants::<K, _>(key.components()))
+  }
+
+  /// [`remove_descendants`](Self::remove_descendants) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was.
+  pub fn try_remove_descendants<K>(&mut self, key: &K) -> Result<usize, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.remove_descendants::<K, _>(key.components())?)
   }
 
   /// Removes every *strict* descendant of `key` and returns their values (the
@@ -798,9 +859,19 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self
-      .working
-      .drain_descendants::<K, _, _>(|| key.components())
+    or_abort(self.working.drain_descendants::<K, _>(key.components()))
+  }
+
+  /// [`drain_descendants`](Self::drain_descendants) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was.
+  pub fn try_drain_descendants<K>(&mut self, key: &K) -> Result<Vec<V, A>, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.drain_descendants::<K, _>(key.components())?)
   }
 
   /// Removes the value at `key` **and** every strict descendant (node-inclusive;
@@ -814,7 +885,19 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.working.delete_prefix::<K, _, _>(|| key.components())
+    or_abort(self.working.delete_prefix::<K, _>(key.components()))
+  }
+
+  /// [`delete_prefix`](Self::delete_prefix) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was.
+  pub fn try_delete_prefix<K>(&mut self, key: &K) -> Result<usize, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.delete_prefix::<K, _>(key.components())?)
   }
 
   /// Removes the value at `key` **and** every strict descendant (node-inclusive)
@@ -824,7 +907,19 @@ where
   where
     K: RadixKey<Owned = C> + ?Sized,
   {
-    self.working.drain_prefix::<K, _, _>(|| key.components())
+    or_abort(self.working.drain_prefix::<K, _>(key.components()))
+  }
+
+  /// [`drain_prefix`](Self::drain_prefix) for an allocator that can be full.
+  ///
+  /// # Errors
+  ///
+  /// The allocator had no room. The working copy is as it was.
+  pub fn try_drain_prefix<K>(&mut self, key: &K) -> Result<Vec<V, A>, AllocError>
+  where
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    Ok(self.working.drain_prefix::<K, _>(key.components())?)
   }
 }
 

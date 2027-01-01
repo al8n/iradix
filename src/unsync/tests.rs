@@ -432,16 +432,41 @@ enum Op {
   Insert(Vec<u8>, u32),
   Remove(Vec<u8>),
   DeleteExact(Vec<u8>),
+  /// Puts this in the place of what is there, or nothing.
+  Upsert(Vec<u8>, Option<u32>),
   RemoveDescendants(Vec<u8>),
+  DeletePrefix(Vec<u8>),
+  /// `true`: with the value at the key.
+  Drain(Vec<u8>, bool),
+  Snapshot,
+  /// Lets go of this snapshot, if there are so many.
+  Forget(usize),
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
   prop_oneof![
-    (key_strategy(), 0u32..1000).prop_map(|(k, v)| Op::Insert(k, v)),
-    key_strategy().prop_map(Op::Remove),
-    key_strategy().prop_map(Op::DeleteExact),
-    key_strategy().prop_map(Op::RemoveDescendants),
+    4 => (key_strategy(), 0u32..1000).prop_map(|(k, v)| Op::Insert(k, v)),
+    2 => key_strategy().prop_map(Op::Remove),
+    1 => key_strategy().prop_map(Op::DeleteExact),
+    2 => (key_strategy(), prop::option::of(0u32..1000)).prop_map(|(k, v)| Op::Upsert(k, v)),
+    1 => key_strategy().prop_map(Op::RemoveDescendants),
+    1 => key_strategy().prop_map(Op::DeletePrefix),
+    1 => (key_strategy(), any::<bool>()).prop_map(|(k, with_key)| Op::Drain(k, with_key)),
+    1 => Just(Op::Snapshot),
+    1 => (0usize..3).prop_map(Op::Forget),
   ]
+}
+
+/// The entries that a bulk removal takes, in the order of the keys.
+fn model_drain(model: &mut BTreeMap<Vec<u8>, u32>, prefix: &[u8], with_key: bool) -> Vec<u32> {
+  let goes = |k: &[u8]| k.starts_with(prefix) && (with_key || k.len() > prefix.len());
+  let values = model
+    .iter()
+    .filter(|(k, _)| goes(k))
+    .map(|(_, v)| *v)
+    .collect();
+  model.retain(|k, _| !goes(k));
+  values
 }
 
 // Model: a BTreeMap with the same semantics.
@@ -493,8 +518,42 @@ proptest! {
   fn model_matches_reference(ops in prop::collection::vec(op_strategy(), 0..if cfg!(miri) { 16 } else { 60 })) {
     let mut trie: Trie = Radix::new();
     let mut model: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut snapshots = Vec::new();
     for op in ops {
       match op {
+        Op::Snapshot => {
+          snapshots.truncate(2);
+          snapshots.push((trie.clone(), model.clone()));
+        }
+        Op::Forget(i) => {
+          if i < snapshots.len() {
+            snapshots.remove(i);
+          }
+        }
+        Op::Upsert(k, v) => {
+          let mut trie_old = None;
+          trie.upsert_with(k.as_slice(), |old| {
+            trie_old = old;
+            v
+          });
+          let model_old = match v {
+            Some(v) => model.insert(k, v),
+            None => model.remove(&k),
+          };
+          prop_assert_eq!(trie_old, model_old);
+        }
+        Op::DeletePrefix(k) => {
+          let n = trie.delete_prefix(k.as_slice());
+          prop_assert_eq!(n, model_drain(&mut model, &k, true).len());
+        }
+        Op::Drain(k, with_key) => {
+          let drained = if with_key {
+            trie.drain_prefix(k.as_slice())
+          } else {
+            trie.drain_descendants(k.as_slice())
+          };
+          prop_assert_eq!(drained, model_drain(&mut model, &k, with_key));
+        }
         Op::Insert(k, v) => {
           let trie_old = trie.insert(&k.clone(), v);
           let model_old = model.insert(k, v);
@@ -525,6 +584,12 @@ proptest! {
       // children subsumed under the same prefix)
       for (k, v) in &model {
         prop_assert_eq!(trie.get(k.as_slice()), Some(v));
+      }
+      // no snapshot sees an edit
+      for (snapshot, model) in &snapshots {
+        prop_assert_eq!(snapshot.len(), model.len());
+        prop_assert!(snapshot.is_canonical());
+        prop_assert!(snapshot.iter().eq(model.iter().map(|(k, v)| (k.clone(), v))));
       }
     }
     // exhaustive query agreement over the small key space
@@ -564,7 +629,11 @@ proptest! {
         Op::Insert(k, v) => { trie.insert(&k, v); }
         Op::Remove(k) => { trie.remove(k.as_slice()); }
         Op::DeleteExact(k) => { trie.delete_exact(k.as_slice()); }
+        Op::Upsert(k, v) => { trie.upsert_with(k.as_slice(), |_| v); }
         Op::RemoveDescendants(k) => { trie.remove_descendants(k.as_slice()); }
+        Op::DeletePrefix(k) => { trie.delete_prefix(k.as_slice()); }
+        Op::Drain(k, _) => { trie.drain_prefix(k.as_slice()); }
+        Op::Snapshot | Op::Forget(_) => {}
       }
     }
     // The snapshot is unchanged.
@@ -637,27 +706,38 @@ fn key(bytes: &[u8]) -> Vec<KeyBomb> {
 
 #[test]
 fn split_panic_in_label_clone_keeps_trie_consistent() {
-  // Edge "[1,2,3]" from the root. Inserting "[1,2,4]" splits it at "[1,2]",
-  // which clones the head/tail labels. A panic during that clone must not have
-  // detached the original edge.
+  // Edge "[1,2,3]" from the root. Inserting "[1,2,4]" splits it at "[1,2]". A
+  // component is cloned for the new key's rest ("[4]"), and in a node that a
+  // snapshot shares also for both halves of the label.
   let mut t: Radix<KeyBomb, u32> = Radix::new();
   t.insert(&key(&[1, 2, 3]), 100);
-  assert_eq!(t.len(), 1);
+  let snapshot = t.clone();
 
-  // Insert is iterator-native: it clones only STORED components. The split first
-  // collects the divergent suffix (`[4]`, one clone), then the head/tail label
-  // clones. Arm to fire on the second clone — partway through the split's label
-  // copying, before the infallible splice.
-  KEY_FUSE.with(|c| c.set(Some(1)));
+  // Whichever of the four clones unwinds, the edge is still there.
+  for at in 0..4 {
+    KEY_FUSE.with(|c| c.set(Some(at)));
+    let r = catch_unwind(AssertUnwindSafe(|| t.insert(&key(&[1, 2, 4]), 200)));
+    KEY_FUSE.with(|c| c.set(None));
+    assert!(r.is_err(), "the armed split clone must have panicked");
+    assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+    assert_eq!(t.get(key(&[1, 2, 4]).as_slice()), None);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.count_values(), 1);
+  }
+
+  // A node of our own moves both halves, so only the rest of the key is cloned.
+  drop(snapshot);
+  KEY_FUSE.with(|c| c.set(Some(0)));
   let r = catch_unwind(AssertUnwindSafe(|| t.insert(&key(&[1, 2, 4]), 200)));
-  KEY_FUSE.with(|c| c.set(None));
-  assert!(r.is_err(), "the armed split clone must have panicked");
-
-  // The pre-existing key still resolves and `len` is unchanged.
-  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
-  assert_eq!(t.get(key(&[1, 2, 4]).as_slice()), None);
+  assert!(r.is_err());
   assert_eq!(t.len(), 1);
-  assert_eq!(t.count_values(), 1);
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+  KEY_FUSE.with(|c| c.set(Some(1)));
+  assert_eq!(t.insert(&key(&[1, 2, 4]), 200), None);
+  KEY_FUSE.with(|c| c.set(None));
+  assert_eq!(t.len(), 2);
+  assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&100));
+  assert_eq!(t.get(key(&[1, 2, 4]).as_slice()), Some(&200));
 }
 
 #[test]
@@ -1813,8 +1893,10 @@ fn delete_prefix_panic_in_make_mut_before_unlink_keeps_len() {
   t.insert(&key(&[1]), 1);
   t.insert(&key(&[1, 2]), 2);
   t.insert(&key(&[1, 2, 3]), 3);
+  // Stays, so that the node above has to be copied: without it the whole trie would go.
+  t.insert(&key(&[9]), 9);
   let snap = t.clone();
-  assert_eq!(t.len(), 3);
+  assert_eq!(t.len(), 4);
 
   // `delete_prefix` materializes no key, and the existence pass only reads, so the
   // FIRST `KeyBomb` clone is the copy-on-write `make_mut` of the shared path. Arm on
@@ -1824,8 +1906,8 @@ fn delete_prefix_panic_in_make_mut_before_unlink_keeps_len() {
   KEY_FUSE.with(|c| c.set(None));
   assert!(r.is_err(), "the make_mut clone must have panicked");
 
-  assert_eq!(t.len(), 3);
-  assert_eq!(t.count_values(), 3);
+  assert_eq!(t.len(), 4);
+  assert_eq!(t.count_values(), 4);
   assert_eq!(t.get(key(&[1]).as_slice()), Some(&1));
   assert_eq!(t.get(key(&[1, 2]).as_slice()), Some(&2));
   assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&3));
@@ -1838,8 +1920,10 @@ fn drain_prefix_panic_in_make_mut_before_unlink_keeps_len() {
   t.insert(&key(&[1]), 1);
   t.insert(&key(&[1, 2]), 2);
   t.insert(&key(&[1, 2, 3]), 3);
+  // Stays, so that the node above has to be copied: without it the whole trie would go.
+  t.insert(&key(&[9]), 9);
   let snap = t.clone();
-  assert_eq!(t.len(), 3);
+  assert_eq!(t.len(), 4);
 
   // Phase 1 clones only the `u32` values (no key is materialized); the panic is in
   // Phase 2's make_mut (the copy-on-write of the shared path), before anything is
@@ -1849,8 +1933,8 @@ fn drain_prefix_panic_in_make_mut_before_unlink_keeps_len() {
   KEY_FUSE.with(|c| c.set(None));
   assert!(r.is_err(), "the make_mut clone must have panicked");
 
-  assert_eq!(t.len(), 3);
-  assert_eq!(t.count_values(), 3);
+  assert_eq!(t.len(), 4);
+  assert_eq!(t.count_values(), 4);
   assert_eq!(t.get(key(&[1]).as_slice()), Some(&1));
   assert_eq!(t.get(key(&[1, 2, 3]).as_slice()), Some(&3));
   drop(snap);
@@ -2071,16 +2155,15 @@ fn upsert_with_panic_safety_and_branches_on_unsync() {
 
 #[test]
 fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
-  // Exceed FIRSTS_THRESHOLD (8) to exercise `FirstsUpdate::Build`, `FirstsUpdate::Splice`,
-  // wide-node `firsts` binary search (`child_index` & `child_index_cmp`), `firsts.clone()`,
-  // `firsts.remove(i)` (staying > 8), and dropping `firsts` back to empty (<= 8).
+  // More than 8 edges, so that the node gets an index: it is built, grows, is searched
+  // by keys and by stored components, is copied, shrinks, and goes again with 8 edges.
   let mut t: Trie = Radix::new();
   for idx in 0u8..10 {
     let k = [b'a' + idx, b'0'];
     assert_eq!(t.insert(k.as_slice(), u32::from(idx)), None);
     assert!(t.is_canonical());
   }
-  // Cross further via upsert_with (hits `FirstsUpdate::Splice` through upsert_with).
+  // Cross further via upsert_with.
   for idx in 10u8..12 {
     let k = [b'a' + idx, b'0'];
     t.upsert_with(k.as_slice(), |old| {
@@ -2092,7 +2175,7 @@ fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
   assert_eq!(t.len(), 12);
   assert_eq!(t.root_child_count(), 12);
 
-  // Exercise wide `child_index_cmp` (get) and wide `child_index` (range / range_rev).
+  // Searches by keys (get) and by stored components (range / range_rev).
   for idx in 0u8..12 {
     let k = [b'a' + idx, b'0'];
     assert_eq!(t.get(k.as_slice()), Some(&u32::from(idx)));
@@ -2114,10 +2197,10 @@ fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
     .collect();
   assert_eq!(mid_rev, vec![8, 7, 6, 5, 4, 3]);
 
-  // Snapshot shares the wide root (exercises `firsts.clone()` on subsequent COW).
+  // The snapshot shares the wide root, so the next edit copies the index.
   let snap = t.clone();
 
-  // Remove while staying > 8 children (exercises `firsts.remove(i)`).
+  // Remove while staying > 8 children.
   assert!(t.delete_exact(b"a0".as_slice())); // 12 -> 11
   assert!(t.is_canonical());
   t.upsert_with(b"b0".as_slice(), |old| {
@@ -2127,7 +2210,7 @@ fn wide_node_firsts_index_insert_upsert_remove_and_delete_exact() {
   assert!(t.is_canonical());
   assert_eq!(t.remove(b"c0".as_slice()), Some(2)); // 10 -> 9
   assert!(t.is_canonical());
-  assert_eq!(t.delete_prefix(b"d0".as_slice()), 1); // 9 -> 8 (drops `firsts`)
+  assert_eq!(t.delete_prefix(b"d0".as_slice()), 1); // 9 -> 8, without an index
   assert!(t.is_canonical());
   assert_eq!(t.len(), 8);
   assert_eq!(t.count_values(), 8);

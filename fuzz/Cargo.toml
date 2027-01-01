@@ -1,0 +1,23 @@
+[package]
+name = "iradix-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+iradix = { path = ".." }
+libfuzzer-sys = "0.4"
+
+# Not a member of a workspace: it needs a nightly compiler.
+[workspace]
+
+[[bin]]
+name = "ops"
+path = "fuzz_targets/ops.rs"
+test = false
+doc = false
+bench = false
