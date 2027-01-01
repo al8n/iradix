@@ -1,6 +1,6 @@
 use super::*;
 use crate::node::tests::{BigAlloc, Tracked};
-use core::{cell::Cell, fmt::Debug};
+use core::{cell::Cell, fmt::Debug, ops::Range};
 use std::{
   format,
   panic::{AssertUnwindSafe, catch_unwind},
@@ -55,18 +55,20 @@ fn only_a_label_that_grows_needs_a_buffer() {
   for (len, more) in [(0, 1), (0, 2), (1, 1), (4, 3)] {
     let alloc = BigAlloc::default();
     let drops = Cell::new(0);
-    let parts = |range: core::ops::Range<usize>| {
+    let parts = |range: Range<usize>| {
       let components = range.map(|i| Tracked::new(i, &drops, None));
       Label::collect(components, &alloc).unwrap()
     };
     let mut label = parts(0..len);
     let (mut tail, _) = parts(len..len + more).into_parts();
     let blocks = alloc.live();
-    label.reserve(more).unwrap();
-    label.reserve(more).unwrap();
+    for _ in 0..2 {
+      // SAFETY: The label has come from this allocator.
+      unsafe { label.parts.reserve(more, &alloc) }.unwrap();
+    }
     let grew = len + more > Parts::<Tracked<'_>>::INLINE;
     assert_eq!(alloc.live(), blocks + usize::from(grew && len <= 1));
-    label.append(&mut tail, 0);
+    label.parts.append(&mut tail, 0);
     assert!(label.iter().map(|item| item.id).eq(0..len + more));
     assert!(tail.as_slice().is_empty());
     assert_eq!(drops.get(), 0);
@@ -77,34 +79,112 @@ fn only_a_label_that_grows_needs_a_buffer() {
   }
 }
 
-#[test]
-fn a_label_is_cut_and_joined_without_a_copy() {
+/// Cuts a label of `len` components at `at`, which has room for `room` of them. Every
+/// allocation fails once, and nothing has changed then.
+fn check_cut<C>(
+  (len, room, at): (usize, usize, usize),
+  make: &impl Fn(usize) -> C,
+  id: &impl Fn(&C) -> usize,
+) {
   let alloc = BigAlloc::default();
-  for len in [2, 9, 16, 17, 40] {
-    for at in 0..=len {
-      let drops = Cell::new(0);
-      let components = (0..len).map(|i| Tracked::new(i, &drops, None));
-      let (mut head, _) = Label::collect(components, &alloc).unwrap().into_parts();
-      let mut tail = Label::with_room(len - at, &alloc).unwrap();
-      tail.append(&mut head, at);
-      assert!(head.as_slice().iter().map(|item| item.id).eq(0..at));
-      assert!(tail.iter().map(|item| item.id).eq(at..len));
+  let mut label = Label::with_room(room, &alloc).unwrap();
+  label.fill(&mut (0..len).map(make));
+  let (mut parts, _) = label.into_parts();
+  parts.set_mark(true);
+  let (start, live) = (parts.start(), alloc.live());
+  let is = |parts: &Parts<C>, ids: Range<usize>| parts.as_slice().iter().map(id).eq(ids);
 
-      // The head has the room still.
-      let (mut tail, _) = tail.into_parts();
-      head.append(&mut tail, 0);
-      assert!(head.as_slice().iter().map(|item| item.id).eq(0..len));
-      assert_eq!(drops.get(), 0);
-      // SAFETY: Both have come from labels with this allocator.
-      drop(unsafe {
-        (
-          Label::from_parts(head, &alloc),
-          Label::from_parts(tail, &alloc),
-        )
-      });
-      assert_eq!(drops.get(), len);
-      alloc.assert_empty();
+  let mut made = 0;
+  let (tail, left_over) = loop {
+    alloc.set_room(Some(made));
+    // SAFETY: The label has come from this allocator.
+    if let Ok(cut) = unsafe { Label::cut_off(&mut parts, at, &alloc) } {
+      break cut;
     }
+    assert!(is(&parts, 0..len) && parts.mark());
+    assert_eq!((parts.start(), alloc.live()), (start, live));
+    made += 1;
+  };
+
+  let behind = len - at;
+  assert!(is(&parts, 0..at) && is(&tail.parts, at..len));
+  assert!(parts.suits(at) && tail.parts.suits(behind));
+  assert!(parts.mark(), "it belongs to the edge");
+
+  // The longer half keeps a buffer that is not too large for it. Nothing is freed yet.
+  let needs_buffer = |len: usize| len > Parts::<C>::INLINE;
+  let longer = at.max(behind);
+  let keeps = needs_buffer(room) && needs_buffer(longer) && room <= 2 * longer;
+  let buffers = [at, behind].map(needs_buffer).map(usize::from);
+  assert_eq!(made, buffers[0] + buffers[1] - usize::from(keeps));
+  assert_eq!(alloc.live(), live + made);
+  assert_eq!(left_over.is_some(), needs_buffer(room) && !keeps);
+  if needs_buffer(room) {
+    let keeper = match &left_over {
+      Some(label) => &label.parts,
+      None if at >= behind => &parts,
+      None => &tail.parts,
+    };
+    assert_eq!(keeper.start(), start);
+  }
+  assert!(left_over.as_ref().is_none_or(|label| label.is_empty()));
+  // SAFETY: The label has come from this allocator.
+  drop((unsafe { Label::from_parts(parts, &alloc) }, tail, left_over));
+  alloc.assert_empty();
+}
+
+fn check_cuts<C>(make: impl Fn(usize) -> C, id: impl Fn(&C) -> usize) {
+  let lens: &[usize] = if cfg!(miri) {
+    &[2, 9, 17, 33]
+  } else {
+    &[2, 9, 16, 17, 30, 32, 33, 40, 100]
+  };
+  for &len in lens {
+    for at in 0..=len {
+      check_cut((len, len, at), &make, &id);
+      check_cut((len, 2 * len, at), &make, &id);
+    }
+  }
+}
+
+#[test]
+fn both_halves_of_a_label_lie_where_they_should() {
+  check_cuts(|i| i as u8, |byte| usize::from(*byte));
+  check_cuts(|i| i as u32, |number| *number as usize);
+  let (made, drops) = (Cell::new(0), Cell::new(0));
+  let make = |id| {
+    made.set(made.get() + 1);
+    Tracked::new(id, &drops, None)
+  };
+  check_cuts(make, |item| item.id);
+  assert_eq!(drops.get(), made.get());
+}
+
+/// Promises so many items more than it has.
+struct Boaster<I>(I, usize);
+
+impl<I: Iterator> Iterator for Boaster<I> {
+  type Item = I::Item;
+
+  fn next(&mut self) -> Option<I::Item> {
+    self.0.next()
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.0.size_hint().0 + self.1, None)
+  }
+}
+
+#[test]
+fn a_promise_that_is_not_kept_leaves_no_room_to_spare() {
+  for (len, more) in [(0u8, 20), (5, 20), (16, 1), (17, 17), (17, 18), (40, 100)] {
+    let alloc = BigAlloc::default();
+    let label = Label::collect(Boaster(0..len, more), &alloc).unwrap();
+    assert!(label.iter().copied().eq(0..len));
+    assert!(label.parts.suits(label.len()));
+    assert_eq!(alloc.live(), usize::from(len > 16));
+    drop(label);
+    alloc.assert_empty();
   }
 }
 
@@ -113,8 +193,14 @@ fn components_only_move_into_room_that_is_there() {
   let alloc = BigAlloc::default();
   let (mut more, _) = Label::collect(0..9u64, &alloc).unwrap().into_parts();
   let mut label = Label::copy_of(&[1u64], &alloc).unwrap();
-  assert!(catch_unwind(AssertUnwindSafe(|| label.append(&mut more, 0))).is_err());
-  assert!(catch_unwind(AssertUnwindSafe(|| label.append(&mut more, 10))).is_err());
+  for at in [0, 10] {
+    let append = AssertUnwindSafe(|| label.parts.append(&mut more, at));
+    assert!(catch_unwind(append).is_err());
+  }
+  for at in [9, 10] {
+    let append = AssertUnwindSafe(|| label.parts.append_first(&mut more, at));
+    assert!(catch_unwind(append).is_err());
+  }
   assert!(catch_unwind(AssertUnwindSafe(|| label.extend(&[2, 3]))).is_err());
   assert_eq!(&*label, [1]);
   assert!(more.as_slice().iter().copied().eq(0..9));
@@ -129,8 +215,8 @@ fn a_label_that_is_too_long_changes_nothing() {
     let alloc = BigAlloc::default();
     let mut label = Label::collect(0..len as u64, &alloc).unwrap();
     let live = alloc.live();
-    for more in [usize::MAX, isize::MAX as usize, MOST, MOST - len + 1] {
-      assert!(catch_unwind(AssertUnwindSafe(|| label.reserve(more))).is_err());
+    for room in [usize::MAX, isize::MAX as usize, MOST + 1] {
+      assert!(catch_unwind(AssertUnwindSafe(|| label.resize(room))).is_err());
     }
     assert_eq!(alloc.live(), live);
     assert!(label.iter().copied().eq(0..len as u64));
@@ -154,12 +240,13 @@ fn zero_sized_components_never_allocate() {
 
   let alloc = BigAlloc::default();
   let mut label = Label::collect((0..40).map(|_| Zst), &alloc).unwrap();
-  label.reserve(MOST - 40).unwrap();
+  label.resize(MOST).unwrap();
   assert_eq!(label.len(), 40);
   assert_eq!(label.as_ptr().align_offset(128), 0);
   let (mut head, _) = label.into_parts();
-  let mut tail = Label::with_room(30, &alloc).unwrap();
-  tail.append(&mut head, 10);
+  // SAFETY: The parts have come from a label with this allocator.
+  let (tail, left_over) = unsafe { Label::cut_off(&mut head, 10, &alloc) }.unwrap();
+  assert!(left_over.is_none());
   assert_eq!((head.as_slice().len(), tail.len()), (10, 30));
   drop(tail);
   assert_eq!(DROPS.get(), 30);

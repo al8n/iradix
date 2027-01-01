@@ -27,6 +27,8 @@ pub(super) struct Stats {
   allocations: Cell<usize>,
   /// From here on an allocation is an error of the test.
   sealed: Cell<bool>,
+  /// How many more allocations there is room for, if not for all.
+  room: Cell<Option<usize>>,
   fail_clone_at: Cell<Option<usize>>,
   deallocations: Cell<usize>,
   /// The deallocation that unwinds, after it has freed its memory.
@@ -68,6 +70,11 @@ impl<const N: usize> Clone for StatefulAlloc<N> {
 }
 
 impl<const N: usize> StatefulAlloc<N> {
+  /// From here on there is room for so many more allocations, or for all.
+  pub(super) fn set_room(&self, allocations: Option<usize>) {
+    self.stats.room.set(allocations);
+  }
+
   /// The blocks that are allocated now.
   pub(super) fn live(&self) -> usize {
     self.stats.live.get()
@@ -102,6 +109,10 @@ impl<const N: usize> StatefulAlloc<N> {
 unsafe impl<const N: usize> Allocator for StatefulAlloc<N> {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     assert!(!self.stats.sealed.get(), "allocation");
+    if let Some(room) = self.stats.room.get() {
+      let left = room.checked_sub(1).ok_or(AllocError)?;
+      self.stats.room.set(Some(left));
+    }
     let block = System.allocate(layout)?;
     self.stats.allocations.set(self.stats.allocations.get() + 1);
     self.stats.live.set(self.stats.live.get() + 1);

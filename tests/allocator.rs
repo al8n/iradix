@@ -173,6 +173,10 @@ impl PanicCloneAlloc {
     self.inner.counts.live_allocs.load(Relaxed)
   }
 
+  fn live_bytes(&self) -> usize {
+    self.inner.counts.live_bytes.load(Relaxed)
+  }
+
   fn alloc_calls(&self) -> usize {
     self.inner.counts.alloc_calls.load(Relaxed)
   }
@@ -712,6 +716,45 @@ fn unary_merges_move_labels_without_cloning_allocator() {
         assert_eq!(alloc.alloc_calls(), calls + usize::from(head + tail > 16));
       });
     }
+  }
+}
+
+/// Each round leaves a short key, which begins like a long one that goes again.
+#[test]
+fn a_long_key_that_goes_leaves_no_memory_behind() {
+  let rounds = if cfg!(miri) { 4u8 } else { 100 };
+  let len = if cfg!(miri) { 1 << 12 } else { 1 << 16 };
+  for_both_tries!(|tree, alloc| {
+    for round in 0..rounds {
+      let long = vec![round; len];
+      tree.insert(long.as_slice(), 1);
+      tree.insert(&[round, u8::MAX], 2);
+      assert_eq!(tree.remove(long.as_slice()), Some(1));
+      let (left, held) = (tree.len(), alloc.live_bytes());
+      assert_eq!(left, usize::from(round) + 1);
+      assert!(held <= 1024 + 256 * left, "{held} bytes for {left} keys");
+    }
+  });
+}
+
+/// Each of the prefixes cuts the label of what is left of the long key.
+#[test]
+fn the_prefixes_of_a_long_key_do_not_multiply_its_memory() {
+  let len = if cfg!(miri) { 1 << 11 } else { 1 << 13 };
+  let count = if cfg!(miri) { 16 } else { 128 };
+  let key = vec![7u8; len];
+  for from_the_shortest in [true, false] {
+    for_both_tries!(|tree, alloc| {
+      tree.insert(key.as_slice(), 0);
+      let mut needed = len;
+      for i in 1..=count {
+        let end = if from_the_shortest { i } else { count + 1 - i };
+        tree.insert(&key[..end], 1);
+        needed += end;
+      }
+      let held = alloc.live_bytes();
+      assert!(held <= 4 * needed, "{held} bytes for {needed} of keys");
+    });
   }
 }
 

@@ -31,6 +31,8 @@ thread_local! {
   static ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
   /// The allocations left until one finds no room. 0: there is room.
   static ROOM: Cell<usize> = const { Cell::new(0) };
+  /// The deallocations left until one unwinds, when it has freed its memory. 0: none does.
+  static FREES: Cell<usize> = const { Cell::new(0) };
   static LIVE_BLOCKS: Cell<usize> = const { Cell::new(0) };
   /// The values, and the components with a destructor.
   static LIVE_ITEMS: Cell<usize> = const { Cell::new(0) };
@@ -220,11 +222,16 @@ unsafe impl Allocator for Alloc {
     // SAFETY: This is a live allocation returned by Global above.
     unsafe { Global.deallocate(ptr, layout) };
     LIVE_BLOCKS.set(LIVE_BLOCKS.get() - 1);
+    let left = FREES.get();
+    FREES.set(left.saturating_sub(1));
+    if left == 1 {
+      unwind();
+    }
   }
 }
 
-// SAFETY: All clones go to Global. One can unwind, which the trait forbids: an edit has to
-// leave the trie as it was even then.
+// SAFETY: All clones go to Global. A clone and a deallocation can unwind, which the traits
+// forbid: an edit has to leave the trie right even then.
 unsafe impl SharedAllocator for Alloc {}
 
 fn assert_nothing_lives() {
@@ -326,7 +333,13 @@ fn edit<P: Counter, C: Letter, V: Stored>(
       value.iter().map(V::get).collect(),
     )
   };
-  let all = |values: Vec<V, Alloc>| (values.len(), values.iter().map(V::get).collect());
+  let all = |values: Vec<V, Alloc>| {
+    let outcome: Outcome = (values.len(), values.iter().map(V::get).collect());
+    // Here and not at the end: what a block gives back leaks if a destructor unwinds there
+    // (rust-lang/rust#47949).
+    drop(values);
+    outcome
+  };
   let some = |count| (count, vec![]);
   Ok(match op {
     Op::Insert => one(trie.insert(key, V::new(NEW))?),
@@ -410,7 +423,7 @@ fn world<P: Counter, C: Letter, V: Stored>(keys: &[&[u8]], sharing: Sharing) -> 
   (trie, snapshot, model)
 }
 
-const LONG: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+const LONG: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
 /// More than a node of bytes keeps in a list.
 static WIDE: [&[u8]; 17] = [
@@ -448,6 +461,8 @@ fn for_each_case(mut check: impl FnMut(&[&[u8]], Op, &[u8], Sharing)) {
     // Labels that join to one with a buffer, and one that has a buffer already.
     &[&LONG[..9], &LONG[..18], b"abcdefghiX", b"b"],
     &[&LONG[..18], &LONG[..25], b"abcdefghijklmnopqrX"],
+    // A label with as much room to spare as it needs. No part of it keeps the buffer.
+    &[LONG, &LONG[..18]],
     // Room for one edge more, none, and none in the list of bytes.
     &WIDE[..15],
     &WIDE[..16],
@@ -468,6 +483,7 @@ fn for_each_case(mut check: impl FnMut(&[&[u8]], Op, &[u8], Sharing)) {
     b"9",
     &LONG[..9],
     &LONG[..12],
+    &LONG[..17],
     &LONG[..18],
     &LONG[..25],
   ];
@@ -574,6 +590,45 @@ fn an_edit_without_room_changes_nothing() {
   for_all_kinds!(check_a_full_allocator);
 }
 
+fn check_a_deallocation_that_unwinds<C: Letter, V: Stored>() {
+  for_each_case(|keys, op, place, sharing| {
+    let key = comps::<C>(place);
+    for at in steps() {
+      let (mut trie, snapshot, before) = world::<RcKind, C, V>(keys, sharing);
+      let mut after = before.clone();
+      let outcome = expected(op, &mut after, place);
+      let kept = snapshot.as_ref().map(entries);
+
+      FREES.set(at);
+      let result = catch_unwind(AssertUnwindSafe(|| edit(op, &mut trie, &key)));
+      let unwound = FREES.replace(0) == 0;
+
+      let now = entries(&trie);
+      assert_eq!(result.is_err(), unwound);
+      match result {
+        Ok(result) => assert_eq!((result.unwrap(), now), (outcome, after)),
+        Err(_) => assert!(
+          now == before || now == after,
+          "{op:?} at {place:?} in {keys:?}, {sharing:?}, deallocation {at}: {now:?}"
+        ),
+      }
+      assert_eq!(snapshot.as_ref().map(entries), kept);
+      drop((trie, snapshot));
+      if !unwound {
+        break;
+      }
+    }
+    drop(key);
+    assert_nothing_lives();
+  });
+}
+
+/// The allocator frees what is left over when the entries and the length are right.
+#[test]
+fn an_edit_is_whole_when_a_deallocation_unwinds() {
+  for_all_kinds!(check_a_deallocation_that_unwinds);
+}
+
 /// A node can turn from shared to ours at every step of an edit.
 fn check_a_snapshot_that_goes<C: Letter, V: Stored>() {
   for_each_case(|keys, op, place, sharing| {
@@ -664,6 +719,7 @@ fn check_a_key_type_that_lies<C: Letter, V: Stored>() {
     let mut nodes: Vec<_> = trie.link().map(Link::node).into_iter().collect();
     while let Some(node) = nodes.pop() {
       assert!(node.edges().iter().all(|edge| !edge.label().is_empty()));
+      assert!(node.edges().iter().all(Edge::label_is_in_place));
       let children = node.edges().iter().filter_map(Edge::child);
       nodes.extend(children.map(Link::node));
     }
@@ -707,7 +763,8 @@ fn check_a_key_type_that_lies<C: Letter, V: Stored>() {
 }
 
 /// A key type that lies can lose entries. It cannot break the trie: the length is the
-/// number of values, no label is empty, and everything is freed once.
+/// number of values, no label is empty, each lies where it should, and everything is freed
+/// once.
 #[test]
 fn a_key_type_that_lies_breaks_nothing() {
   for_all_kinds!(check_a_key_type_that_lies);

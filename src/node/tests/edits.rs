@@ -1,12 +1,13 @@
 //! What an edit copies, and that it takes no more stack in a deep trie.
 
 use super::{
+  BigAlloc,
   teardown::{deep, on_a_small_stack},
   walk,
 };
-use crate::node::{ArcKind, Link, RcKind, Root, count::Counter};
+use crate::node::{ArcKind, Link, RcKind, Root, block::Edge, count::Counter};
 use core::cell::Cell;
-use std::{alloc::Global, collections::BTreeMap, string::String, vec, vec::Vec};
+use std::{alloc::Global, collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 type Trie<V> = Root<RcKind, u8, V, Global>;
 
@@ -181,6 +182,54 @@ fn a_node_is_copied_once() {
   assert_eq!(insert(&mut trie, b"bx"), 4);
   assert_eq!(insert(&mut trie, b"by"), 4);
   assert_eq!((snapshot.len(), trie.len()), (5, 9));
+}
+
+/// Random keys as programs have them, the same in every run: numbers as text, and hashes.
+fn random_keys(count: usize) -> [Vec<Vec<u8>>; 2] {
+  let mut state = 0x2545_f491_4f6c_dd1du64;
+  let mut next = || {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    state
+  };
+  let texts: Vec<_> = (0..count)
+    .map(|_| format!("{:016x}-{:016x}", next(), next()).into_bytes())
+    .collect();
+  let hashes: Vec<_> = (0..count)
+    .map(|_| [(); 4].map(|()| next().to_be_bytes()).concat())
+    .collect();
+  [texts, hashes]
+}
+
+/// Keys that come one by one cut the long labels again and again, and a removal joins them.
+#[test]
+fn a_short_label_has_no_buffer_however_it_came_about() {
+  let count = if cfg!(miri) { 20 } else { 300 };
+  for keys in random_keys(count) {
+    let alloc = BigAlloc::default();
+    let mut trie = Root::<RcKind, u8, u32, _>::new_in(alloc.clone());
+    let check = |trie: &Root<RcKind, u8, u32, BigAlloc>| {
+      let mut blocks = 0;
+      let mut waiting = vec![trie.link().unwrap().node()];
+      while let Some(node) = waiting.pop() {
+        let labels = node.edges().iter().map(Edge::label);
+        // One for the node, and one for each label that does not fit into its edge.
+        blocks += 1 + labels.filter(|label| label.len() > 16).count();
+        waiting.extend(node.edges().iter().filter_map(Edge::child).map(Link::node));
+      }
+      assert_eq!(alloc.live(), blocks);
+      assert!(trie.is_canonical());
+    };
+    for key in &keys {
+      assert_eq!(trie.insert(walk(key), 1).unwrap(), None);
+      check(&trie);
+    }
+    for key in &keys[1..] {
+      assert_eq!(trie.remove(walk(key)).unwrap(), Some(1));
+      check(&trie);
+    }
+  }
 }
 
 /// Every kind of edit at the lower end of a chain, in its middle and at its upper end.
