@@ -199,6 +199,13 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     self.parts.suits(self.parts.len())
   }
 
+  /// The room that [`Link::join_edge`] needs to put the label of `low` behind this one, or
+  /// none if it is here already.
+  #[inline]
+  pub(crate) fn room_for<'a>(&self, low: &Self, alloc: &'a A) -> Result<Room<'a, C, A>, NoRoom> {
+    Label::room_for(&self.parts, &low.parts, alloc)
+  }
+
   /// The first 16 bytes of the label, and more bytes behind it if it is shorter. Only for
   /// a label of bytes that lies in the edge.
   #[inline]
@@ -305,6 +312,10 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
   }
 }
 
+/// A label without components: the room for a longer one, or a place that an edit leaves
+/// over. `None` if there is nothing to make or to free.
+pub(crate) type Room<'a, C, A> = Option<Label<C, &'a A>>;
+
 /// An edge in hand, in no node. Its drop frees it, so no failure can lose one.
 pub(crate) struct Loose<'a, P: Counter, C, V, A: Allocator> {
   edge: ManuallyDrop<Edge<P, C, V, A>>,
@@ -348,7 +359,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
   }
 
   #[inline]
-  pub(crate) fn label(&self) -> &[C] {
+  fn label(&self) -> &[C] {
     self.edge.label()
   }
 
@@ -1195,15 +1206,6 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     self.append_edge(edge, first);
   }
 
-  /// Makes room for `more` components behind the label of edge `i`.
-  pub(crate) fn reserve_label(&mut self, i: usize, more: usize) -> Result<(), NoRoom> {
-    let block = self.block();
-    let edge = self.edge_mut(i);
-    // SAFETY: The allocator is another place in the block than the edges, and it is one of
-    // the trie (I5).
-    unsafe { edge.parts.reserve(more, block.alloc().as_ref()) }
-  }
-
   /// Puts an edge at index `at`.
   pub(crate) fn insert_edge(&mut self, at: usize, edge: Loose<'_, P, C, V, A>) -> Result<(), NoRoom>
   where
@@ -1275,7 +1277,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     rest: Option<Label<C, A>>,
     value: V,
     alloc: &'a A,
-  ) -> Result<Option<Label<C, &'a A>>, NoRoom>
+  ) -> Result<Room<'a, C, A>, NoRoom>
   where
     C: Component,
     A: SharedAllocator,
@@ -1422,22 +1424,24 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     }
   }
 
-  /// Edge `i` takes over the components of `low`, for which
-  /// [`reserve_label`](Self::reserve_label) has made the room, and leads to where `low`
-  /// has led. Gives back what is left: an empty label, and where the edge has led.
+  /// Edge `i` takes over the components of `low` and leads to where that has led. `room` is
+  /// what [`Edge::room_for`] has made for the two. Gives back what is left: an empty label
+  /// with where the edge has led, and the old place of its own label if that has moved.
   pub(crate) fn join_edge<'a>(
     &mut self,
     i: usize,
     mut low: Loose<'a, P, C, V, A>,
-  ) -> Loose<'a, P, C, V, A> {
+    mut room: Room<'a, C, A>,
+  ) -> (Loose<'a, P, C, V, A>, Room<'a, C, A>) {
     let edge = self.edge_mut(i);
-    edge.parts.append(&mut low.edge.parts, 0);
+    // SAFETY: I5.
+    unsafe { Label::join(&mut edge.parts, &mut low.edge.parts, room.as_mut()) };
     // The marks, and then the ends.
     let (mark, low_mark) = (edge.parts.mark(), low.edge.parts.mark());
     edge.parts.set_mark(low_mark);
     low.edge.parts.set_mark(mark);
     mem::swap(&mut edge.end, &mut low.edge.end);
-    low
+    (low, room)
   }
 
   /// Takes all edges out. They go with what this gives back, and the node has none

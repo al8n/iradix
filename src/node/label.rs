@@ -216,34 +216,6 @@ impl<C> Parts<C> {
     }
   }
 
-  /// Makes room for `more` components behind those that are there. The old buffer is
-  /// freed last, when the new one is in its place.
-  ///
-  /// # Safety
-  ///
-  /// `alloc` is an allocator of the trie (L2).
-  pub(super) unsafe fn reserve<A: Allocator>(
-    &mut self,
-    more: usize,
-    alloc: &A,
-  ) -> Result<(), NoRoom> {
-    let len = self.len as usize;
-    let room = len.checked_add(more).expect("a label is too long");
-    if room <= self.room() {
-      return Ok(());
-    }
-    let mut new = Self::with_room(room, alloc)?;
-    // SAFETY: The new parts have room for the `len` components and more. They move, and
-    // are not looked at in the old place any more.
-    unsafe { ptr::copy_nonoverlapping(self.start(), new.start_mut(), len) };
-    new.len = self.len;
-    new.set_mark(self.mark());
-    let old = mem::replace(self, new);
-    // SAFETY: By the contract, and the components have moved.
-    unsafe { old.free_buffer(alloc) };
-    Ok(())
-  }
-
   /// Frees the buffer, if there is one, and not the components.
   ///
   /// # Safety
@@ -290,7 +262,7 @@ impl<C> Parts<C> {
 
   /// Moves the components of `from` from index `at` on behind the own ones. There must
   /// be room for them. `from` keeps its buffer.
-  pub(super) fn append(&mut self, from: &mut Self, at: usize) {
+  fn append(&mut self, from: &mut Self, at: usize) {
     let (len, end) = (self.len as usize, from.len as usize);
     let count = end.checked_sub(at).expect("an index in the label");
     assert!(count <= self.room() - len, "no room in the label");
@@ -496,6 +468,34 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
     other.parts.append(parts, 0);
     parts.swap_places(&mut other.parts);
     Ok((tail, Some(other)))
+  }
+
+  /// Exactly the room that [`join`](Self::join) needs for both labels, or none if `up` has
+  /// it already.
+  pub(super) fn room_for(
+    up: &Parts<C>,
+    low: &Parts<C>,
+    alloc: &'a A,
+  ) -> Result<Option<Self>, NoRoom> {
+    let len = up.len() + low.len();
+    if len <= up.room() {
+      return Ok(None);
+    }
+    Self::with_room(len, alloc).map(Some)
+  }
+
+  /// Moves the components of `low` behind those of `up`, the label of an edge. With a
+  /// `room`, all of them go there, and it takes the old place of `up` in exchange.
+  ///
+  /// # Safety
+  ///
+  /// The allocator of `room` is one of the trie (L2).
+  pub(super) unsafe fn join(up: &mut Parts<C>, low: &mut Parts<C>, room: Option<&mut Self>) {
+    if let Some(room) = room {
+      room.parts.append(up, 0);
+      up.swap_places(&mut room.parts);
+    }
+    up.append(low, 0);
   }
 
   /// The parts, for an edge. Whoever takes them has to free them.

@@ -14,7 +14,7 @@
 //! - **First comes all that can fail, then only moves.** User code and the allocator
 //!   run before the first change. So an edit that unwinds, or finds the allocator
 //!   full, leaves the entries, the length and every snapshot as they were. The one
-//!   exception is the closure of `upsert_with`, see there.
+//!   exception is a value that `upsert_with` takes out for its closure, see there.
 //! - **What leaves the trie is dropped last,** when the nodes and the length are
 //!   right.
 //!
@@ -36,10 +36,10 @@ use std::vec::Vec;
 
 use super::{
   super::{
-    block::{Change, Label, Link, Loose, Node, Target},
+    block::{Change, Label, Link, Loose, Node, Room, Target},
     bytes::is_plain,
     count::Counter,
-    room::{NoRoom, reserve, reserve_exact},
+    room::{NoRoom, make_or_abort, reserve, reserve_exact},
   },
   Root,
   walk::{Off, Step, Walk, find},
@@ -170,7 +170,7 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
     link: &mut Link<P, C, V, A>,
     value: V,
     alloc: &'a A,
-  ) -> Result<Option<Label<C, &'a A>>, NoRoom> {
+  ) -> Result<Room<'a, C, A>, NoRoom> {
     match self {
       Self::New(at, rest) => link.insert_edge(at, Loose::leaf(rest, value, alloc)?)?,
       Self::Below(i, rest) => link.split_leaf(i, rest, value, alloc)?,
@@ -289,29 +289,30 @@ impl<'t, P: Counter, C, V, A: Allocator> At<'t, P, C, V, A> {
     Self::Under(self.into_link(), i)
   }
 
-  /// Makes the room that [`cut`](Self::cut) needs.
-  fn plan_cut(&mut self, i: usize) -> Result<Cut, NoRoom> {
+  /// What becomes of the node without edge `i`, and the room that a join needs.
+  fn plan_cut<'a>(&self, i: usize, alloc: &'a A) -> Result<(Cut, Room<'a, C, A>), NoRoom> {
     let Self::Under(above, to_node) = self else {
-      return Ok(Cut::Stay);
+      return Ok((Cut::Stay, None));
     };
+    let edge = &above.node().edges()[*to_node];
     let node = above.node().child(*to_node);
     let cut = Cut::of(node);
-    if let Cut::Join = cut {
-      let more = node.edges()[1 - i].label().len();
-      above.reserve_label(*to_node, more)?;
-    }
-    Ok(cut)
+    let room = match cut {
+      Cut::Join => edge.room_for(&node.edges()[1 - i], alloc)?,
+      Cut::Stay | Cut::Fold => None,
+    };
+    Ok((cut, room))
   }
 
-  /// Takes edge `i` of the node out. Only moves.
-  fn cut<'a>(self, i: usize, cut: Cut, alloc: &'a A) -> Loose<'a, P, C, V, A> {
+  /// Takes edge `i` of the node out, as [`plan_cut`](Self::plan_cut) has said. Only moves.
+  fn cut<'a>(self, i: usize, cut: Cut, room: Room<'a, C, A>, alloc: &'a A) -> Junk<'a, P, C, V, A> {
     match (cut, self) {
       (Cut::Join, Self::Under(above, to_node)) => {
         let low = above.child_mut(to_node).take_edge(1 - i, alloc);
-        above.join_edge(to_node, low)
+        Junk::Join(above.join_edge(to_node, low, room))
       }
-      (Cut::Fold, Self::Under(above, to_node)) => above.fold_node(to_node, alloc),
-      (_, at) => at.into_link().take_edge(i, alloc),
+      (Cut::Fold, Self::Under(above, to_node)) => Junk::Edge(above.fold_node(to_node, alloc)),
+      (_, at) => Junk::Edge(at.into_link().take_edge(i, alloc)),
     }
   }
 }
@@ -334,22 +335,19 @@ enum Spot<'t, 'a, P: Counter, C, V, A: Allocator> {
   Deep(Place<'t, P, C, V, A>, Path<'a, A>, Option<Off>),
 }
 
-/// The removal of a value, with everything made that can fail.
-enum Removal<'t, 'a, P: Counter, C, V, A: Allocator> {
+/// The removal of a value, with everything made that can fail. Nothing has changed yet, so
+/// it can also be dropped. The room is for the two labels that become one.
+enum Plan<'a, P: Counter, C, V, A: Allocator> {
   /// The node is ours and keeps its edges.
-  Stay(&'t mut Link<P, C, V, A>),
+  Stay,
   /// The node is shared and keeps its edges. This copy without the value takes its
   /// place.
-  Copy(&'t mut Link<P, C, V, A>, Link<P, C, V, A>),
+  Copy(Link<P, C, V, A>),
   /// The edge to the node takes over the node's only edge, or this copy of it if the
   /// node is shared.
-  Join(
-    &'t mut Link<P, C, V, A>,
-    usize,
-    Option<Loose<'a, P, C, V, A>>,
-  ),
+  Join(Option<Loose<'a, P, C, V, A>>, Room<'a, C, A>),
   /// There are no edges below the value. The edge to it goes.
-  Cut(At<'t, P, C, V, A>, usize, Cut),
+  Cut(Cut, Room<'a, C, A>),
 }
 
 /// What has left the trie, to be dropped last.
@@ -358,51 +356,8 @@ enum Junk<'a, P: Counter, C, V, A: Allocator> {
   None,
   Link(Link<P, C, V, A>),
   Edge(Loose<'a, P, C, V, A>),
-}
-
-impl<'t, 'a, P: Counter, C, V, A: Allocator> Removal<'t, 'a, P, C, V, A> {
-  /// Takes the value out, which is ours. A plain value in an edge stays there until the
-  /// edge goes.
-  fn take_value(&mut self) -> Option<V> {
-    match self {
-      Self::Stay(link) | Self::Copy(link, _) => link.replace_value(None),
-      Self::Join(above, i, _) => above.child_mut(*i).replace_value(None),
-      Self::Cut(at, i, _) => {
-        let link = at.link();
-        match link.node().edges()[*i].target() {
-          Target::Node(_) => link.child_mut(*i).replace_value(None),
-          leaf => leaf.copy_value(),
-        }
-      }
-    }
-  }
-
-  /// Puts a value into the node that [`take_value`](Self::take_value) has emptied.
-  fn put_back(&mut self, value: V) {
-    let link: &mut Link<P, C, V, A> = match self {
-      Self::Stay(link) | Self::Copy(link, _) => link,
-      Self::Join(above, i, _) => above.child_mut(*i),
-      Self::Cut(at, i, _) => at.link().child_mut(*i),
-    };
-    link.replace_value(Some(value));
-  }
-
-  /// Finishes the removal. A node that is ours has lost its value already. Only
-  /// moves.
-  fn commit(self, alloc: &'a A) -> Junk<'a, P, C, V, A> {
-    match self {
-      Self::Stay(_) => Junk::None,
-      Self::Copy(link, copy) => Junk::Link(mem::replace(link, copy)),
-      Self::Join(above, i, copy) => {
-        let low = match copy {
-          Some(low) => low,
-          None => above.child_mut(i).take_edge(0, alloc),
-        };
-        Junk::Edge(above.join_edge(i, low))
-      }
-      Self::Cut(at, i, cut) => Junk::Edge(at.cut(i, cut, alloc)),
-    }
-  }
+  /// What a join leaves over.
+  Join((Loose<'a, P, C, V, A>, Room<'a, C, A>)),
 }
 
 impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
@@ -462,40 +417,53 @@ impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
     }
   }
 
-  /// Prepares the removal of the value there. `mine` is the answer to the question
-  /// whether it is ours.
-  fn plan_removal<'a>(
-    self,
-    mine: bool,
-    alloc: &'a A,
-  ) -> Result<Removal<'t, 'a, P, C, V, A>, NoRoom> {
-    let link = match self {
-      Self::Root(link) => link,
-      Self::Below(mut at, i) => match at.link().node().edges()[i].target().len() {
+  /// Makes all that the removal of the value there needs, and changes nothing. `mine` is
+  /// the answer to the question whether it is ours.
+  fn plan<'a>(&mut self, mine: bool, alloc: &'a A) -> Result<Plan<'a, P, C, V, A>, NoRoom> {
+    if let Self::Below(at, i) = self {
+      let above = at.link().node();
+      let edge = &above.edges()[*i];
+      match edge.target().len() {
         0 => {
-          let cut = at.plan_cut(i)?;
-          return Ok(Removal::Cut(at, i, cut));
+          let (cut, room) = at.plan_cut(*i, alloc)?;
+          return Ok(Plan::Cut(cut, room));
         }
         1 => {
-          let above = at.into_link();
-          let low = &above.node().child(i).edges()[0];
-          let more = low.label().len();
+          let low = &above.child(*i).edges()[0];
           let copy = if mine {
             None
           } else {
             Some(Loose::copy_of(low, alloc)?)
           };
-          above.reserve_label(i, more)?;
-          return Ok(Removal::Join(above, i, copy));
+          let room = edge.room_for(low, alloc)?;
+          return Ok(Plan::Join(copy, room));
         }
-        _ => at.into_link().child_mut(i),
-      },
-    };
+        _ => {}
+      }
+    }
     if mine {
-      Ok(Removal::Stay(link))
-    } else {
-      let copy = link.copy(None, Change::None, alloc)?;
-      Ok(Removal::Copy(link, copy))
+      return Ok(Plan::Stay);
+    }
+    let copy = self.link().copy(None, Change::None, alloc)?;
+    Ok(Plan::Copy(copy))
+  }
+
+  /// Finishes the removal that [`plan`](Self::plan) has prepared. A node that is ours has
+  /// lost its value already. Only moves.
+  fn commit<'a>(self, plan: Plan<'a, P, C, V, A>, alloc: &'a A) -> Junk<'a, P, C, V, A> {
+    match (plan, self) {
+      (Plan::Stay, _) => Junk::None,
+      (Plan::Copy(copy), mut place) => Junk::Link(mem::replace(place.link(), copy)),
+      (Plan::Join(copy, room), Self::Below(at, i)) => {
+        let above = at.into_link();
+        let low = match copy {
+          Some(low) => low,
+          None => above.child_mut(i).take_edge(0, alloc),
+        };
+        Junk::Join(above.join_edge(i, low, room))
+      }
+      (Plan::Cut(cut, room), Self::Below(at, i)) => at.cut(i, cut, room, alloc),
+      (Plan::Join(..) | Plan::Cut(..), Self::Root(_)) => unreachable!("no edge leads to the root"),
     }
   }
 }
@@ -551,9 +519,10 @@ impl<P: Counter, C: Clone, V: Clone, A: SharedAllocator> Place<'_, P, C, V, A> {
       // The first shared node goes. The one above it is ours and changes in place.
       (Cut::Join, None, Self::Below(at, to_node)) => {
         let above = at.into_link();
-        let low = Loose::copy_of(&above.node().child(to_node).edges()[1 - i], alloc)?;
-        above.reserve_label(to_node, low.label().len())?;
-        return Ok(Junk::Edge(above.join_edge(to_node, low)));
+        let low = &above.node().child(to_node).edges()[1 - i];
+        let copy = Loose::copy_of(low, alloc)?;
+        let room = above.node().edges()[to_node].room_for(low, alloc)?;
+        return Ok(Junk::Join(above.join_edge(to_node, copy, room)));
       }
       (Cut::Fold, None, Self::Below(at, to_node)) => {
         return Ok(Junk::Edge(at.into_link().fold_node(to_node, alloc)));
@@ -638,16 +607,24 @@ impl<P: Counter, C, V, A: Allocator> Drop for Edit<'_, P, C, V, A> {
 
 /// A value of ours in the hands of the closure of `upsert_with`. The entry goes
 /// with this, unless the closure has given a value back.
-struct Lent<'l, 't, 'a, P: Counter, C, V, A: Allocator> {
-  removal: Option<Removal<'t, 'a, P, C, V, A>>,
+struct Lent<'l, 't, 'a, P: Counter, C: Clone, V, A: SharedAllocator> {
+  /// The place that the value has come from. `None`: there is a value again.
+  place: Option<Place<'t, P, C, V, A>>,
+  /// The removal, if it was planned before the closure.
+  plan: Option<Plan<'a, P, C, V, A>>,
   len: &'l mut usize,
   alloc: &'a A,
 }
 
-impl<P: Counter, C, V, A: Allocator> Drop for Lent<'_, '_, '_, P, C, V, A> {
+impl<P: Counter, C: Clone, V, A: SharedAllocator> Drop for Lent<'_, '_, '_, P, C, V, A> {
   fn drop(&mut self) {
-    if let Some(removal) = self.removal.take() {
-      let junk = removal.commit(self.alloc);
+    if let Some(mut place) = self.place.take() {
+      let plan = match self.plan.take() {
+        Some(plan) => plan,
+        // The entry cannot stay without its value.
+        None => make_or_abort(|| place.plan(true, self.alloc)),
+      };
+      let junk = place.commit(plan, self.alloc);
       *self.len -= 1;
       drop(junk);
     }
@@ -774,9 +751,9 @@ where
           drop(old);
           return Ok(Some(value));
         }
-        let mut removal = place.plan_removal(mine, alloc)?;
-        let value = if mine { removal.take_value() } else { copy };
-        (value, removal.commit(alloc))
+        let plan = place.plan(mine, alloc)?;
+        let value = if mine { place.take_value() } else { copy };
+        (value, place.commit(plan, alloc))
       }
       Spot::Deep(mut place, ref path, None) => {
         let Some(value) = follow(place.link().node(), path.as_slice()).value() else {
@@ -816,10 +793,31 @@ where
   /// Puts what `f` makes of the value at `key` in its place.
   ///
   /// `f` gets the value itself if its node is ours and it is not plain, else a clone.
-  /// While `f` has the value itself the entry is out of the trie, and it stays out if `f`
-  /// unwinds. The room for its removal is made before, so that this needs only moves. In
-  /// all other cases nothing changes if something fails.
-  pub(crate) fn upsert_with<F>(&mut self, mut key: impl Walk<C>, f: F) -> Result<(), NoRoom>
+  /// While `f` has the value itself the entry is out of the trie. To put a value back needs
+  /// no room. If `f` gives none or unwinds, the entry goes, and the process ends if there
+  /// is no room for that. In all other cases nothing changes if something fails.
+  pub(crate) fn upsert_with<F>(&mut self, key: impl Walk<C>, f: F) -> Result<(), NoRoom>
+  where
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    self.upsert::<false, _>(key, f)
+  }
+
+  /// [`upsert_with`](Self::upsert_with) for a caller who wants to know that there is no
+  /// room. So it makes the room for a removal before `f` gets the value itself. If there is
+  /// none, `f` gets a clone, and only a removal fails.
+  pub(crate) fn try_upsert_with<F>(&mut self, key: impl Walk<C>, f: F) -> Result<(), NoRoom>
+  where
+    F: FnOnce(Option<V>) -> Option<V>,
+  {
+    self.upsert::<true, _>(key, f)
+  }
+
+  fn upsert<const PLANS_FIRST: bool, F>(
+    &mut self,
+    mut key: impl Walk<C>,
+    f: F,
+  ) -> Result<(), NoRoom>
   where
     F: FnOnce(Option<V>) -> Option<V>,
   {
@@ -841,15 +839,22 @@ where
         let mine = place.is_ours();
         let was_there = place.target().value().is_some();
         if mine && was_there && !is_plain::<V>() {
-          let removal = place.plan_removal(mine, alloc)?;
-          lend(removal, len, f, alloc);
-          return Ok(());
+          let plan = if PLANS_FIRST {
+            place.plan(mine, alloc).map(Some)
+          } else {
+            Ok(None)
+          };
+          if let Ok(plan) = plan {
+            lend(place, plan, len, f, alloc);
+            return Ok(());
+          }
+          // Without room for a removal `f` gets a clone. What it gives back needs none.
         }
         match f(place.target().value().cloned()) {
           Some(value) if mine => {
-            // What was there is plain.
-            place.replace_value(value);
+            let old = place.replace_value(value);
             *len += usize::from(!was_there);
+            drop(old);
           }
           Some(value) => {
             let link = place.link();
@@ -866,14 +871,11 @@ where
               drop(old);
               return Ok(());
             }
-            let mut removal = place.plan_removal(mine, alloc)?;
-            if mine {
-              // It is plain, as above.
-              removal.take_value();
-            }
-            let junk = removal.commit(alloc);
+            let plan = place.plan(mine, alloc)?;
+            let old = if mine { place.take_value() } else { None };
+            let junk = place.commit(plan, alloc);
             *len -= 1;
-            drop(junk);
+            drop((old, junk));
           }
           None => {}
         }
@@ -1023,9 +1025,9 @@ where
         })?;
         Junk::Link(old)
       }
-      Spot::Here(Place::Below(mut at, i)) | Spot::Off(mut at, Off::Inside(i, _)) => {
-        let cut = at.plan_cut(i)?;
-        Junk::Edge(at.cut(i, cut, alloc))
+      Spot::Here(Place::Below(at, i)) | Spot::Off(at, Off::Inside(i, _)) => {
+        let (cut, room) = at.plan_cut(i, alloc)?;
+        at.cut(i, cut, room, alloc)
       }
       Spot::Deep(place, ref path, Some(Off::Inside(i, _))) => {
         place.cut_below(path.as_slice(), i, alloc)?
@@ -1085,21 +1087,23 @@ fn bare_copy<P: Counter, C, V: Clone, A: SharedAllocator>(
 }
 
 /// Gives the value of a node of ours to `f`, and puts back what `f` makes of it.
-fn lend<'a, P: Counter, C, V, A: Allocator>(
-  mut removal: Removal<'_, 'a, P, C, V, A>,
+fn lend<'a, P: Counter, C: Clone, V, A: SharedAllocator>(
+  mut place: Place<'_, P, C, V, A>,
+  plan: Option<Plan<'a, P, C, V, A>>,
   len: &mut usize,
   f: impl FnOnce(Option<V>) -> Option<V>,
   alloc: &'a A,
 ) {
-  let value = removal.take_value();
+  let value = place.take_value();
   let mut lent = Lent {
-    removal: Some(removal),
+    place: Some(place),
+    plan,
     len,
     alloc,
   };
   if let Some(value) = f(value)
-    && let Some(mut removal) = lent.removal.take()
+    && let Some(mut place) = lent.place.take()
   {
-    removal.put_back(value);
+    place.replace_value(value);
   }
 }

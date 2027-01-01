@@ -1,6 +1,9 @@
 //! When the allocator has no room.
 
-use core::alloc::{AllocError, Allocator, Layout};
+use core::{
+  alloc::{AllocError, Allocator, Layout},
+  mem,
+};
 use std::{alloc::handle_alloc_error, vec::Vec};
 
 /// The allocator had no room for this layout. Nothing has changed.
@@ -35,6 +38,24 @@ pub(crate) fn or_abort<T>(result: Result<T, NoRoom>) -> T {
     Ok(value) => value,
     Err(NoRoom(layout)) => handle_alloc_error(layout),
   }
+}
+
+/// What `make` gives, for an edit that has no way back any more. So the process ends if there
+/// is no room, and also if `make` unwinds or [`handle_alloc_error`] does.
+pub(super) fn make_or_abort<T>(make: impl FnOnce() -> Result<T, NoRoom>) -> T {
+  /// A panic in a drop that runs because of another one ends the process.
+  struct NoWayBack;
+
+  impl Drop for NoWayBack {
+    fn drop(&mut self) {
+      panic!("an edit cannot be finished");
+    }
+  }
+
+  let no_way_back = NoWayBack;
+  let made = or_abort(make());
+  mem::forget(no_way_back);
+  made
 }
 
 /// An empty vector in the memory of another one, whose items have the same layout.

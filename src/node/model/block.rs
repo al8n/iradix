@@ -34,6 +34,8 @@ impl<C, A> Deref for Label<C, A> {
   }
 }
 
+pub(crate) type Room<'a, C, A> = Option<Label<C, &'a A>>;
+
 pub(crate) enum Target<'a, P: Counter, C, V, A: Allocator> {
   Node(Node<'a, P, C, V, A>),
   Value(&'a V),
@@ -111,6 +113,10 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     true
   }
 
+  pub(crate) fn room_for<'a>(&self, _: &Self, _: &'a A) -> Result<Room<'a, C, A>, NoRoom> {
+    Ok(None)
+  }
+
   /// Labels are compared one component after the other here.
   pub(crate) fn word(&self) -> Option<u128> {
     None
@@ -151,10 +157,6 @@ impl<'a, P: Counter, C, V, A: Allocator> Loose<'a, P, C, V, A> {
       edge: Edge { label, end },
       alloc: PhantomData,
     }
-  }
-
-  pub(crate) fn label(&self) -> &[C] {
-    self.edge.label()
   }
 
   pub(crate) fn leaf(label: Label<C, A>, value: V, alloc: &'a A) -> Result<Self, NoRoom>
@@ -330,10 +332,6 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     Ok(copy)
   }
 
-  pub(crate) fn reserve_label(&mut self, _: usize, _: usize) -> Result<(), NoRoom> {
-    Ok(())
-  }
-
   pub(crate) fn insert_edge(
     &mut self,
     at: usize,
@@ -350,7 +348,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     rest: Option<Label<C, A>>,
     value: V,
     alloc: &'a A,
-  ) -> Result<Option<Label<C, &'a A>>, NoRoom>
+  ) -> Result<Room<'a, C, A>, NoRoom>
   where
     C: Component,
     A: Clone,
@@ -425,11 +423,12 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     &mut self,
     i: usize,
     low: Loose<'a, P, C, V, A>,
-  ) -> Loose<'a, P, C, V, A> {
+    room: Room<'a, C, A>,
+  ) -> (Loose<'a, P, C, V, A>, Room<'a, C, A>) {
     let edge = &mut self.body_mut().edges[i];
     edge.label.extend(low.edge.label);
     let old = mem::replace(&mut edge.end, low.edge.end);
-    Loose::new(Vec::new(), old)
+    (Loose::new(Vec::new(), old), room)
   }
 
   pub(crate) fn clear_edges(&mut self) -> Vec<Edge<P, C, V, A>> {
