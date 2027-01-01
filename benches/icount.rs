@@ -6,13 +6,15 @@
 //! (two-point `k1`/`k2` iteration differencing) and for exact zero-noise allocation counting.
 //!
 //! The rows `segments`, `str` and `arc` take the same paths as a sequence of `String`s, as a `str`,
-//! and with an `Arc` for a value.
+//! and with an `Arc` for a value. The rows `uuid` and `hash32` exercise 36-byte UUID strings and
+//! 32-byte random hashes across `insert`, `get_hit`, `remove`, and in-place `upsert_with` updates
+//! on boxed values.
 
 #[cfg(not(miri))]
 mod driver {
   use std::{
     alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     env,
     hint::black_box,
@@ -204,6 +206,46 @@ mod driver {
     keys
   }
 
+  fn uuid_keys(n: usize) -> Vec<String> {
+    let mut rng = SplitMix64::new(0x2468_ACE0_1357_9BDF);
+    let mut keys = Vec::with_capacity(n);
+    let mut seen = BTreeSet::new();
+    while keys.len() < n {
+      let hi = rng.next_u64();
+      let lo = rng.next_u64();
+      let key = format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        (hi >> 32) as u32,
+        (hi >> 16) as u16,
+        (hi as u16) & 0x0FFF,
+        (((lo >> 48) as u16) & 0x3FFF) | 0x8000,
+        lo & 0xFFFF_FFFF_FFFF,
+      );
+      debug_assert_eq!(key.len(), 36);
+      if seen.insert(key.clone()) {
+        keys.push(key);
+      }
+    }
+    keys
+  }
+
+  fn hash32_keys(n: usize) -> Vec<Vec<u8>> {
+    let mut rng = SplitMix64::new(0x0F1E_2D3C_4B5A_6978);
+    let mut keys = Vec::with_capacity(n);
+    let mut seen = BTreeSet::new();
+    while keys.len() < n {
+      let mut key = Vec::with_capacity(32);
+      for _ in 0..4 {
+        key.extend_from_slice(&rng.next_u64().to_le_bytes());
+      }
+      debug_assert_eq!(key.len(), 32);
+      if seen.insert(key.clone()) {
+        keys.push(key);
+      }
+    }
+    keys
+  }
+
   fn path_keys(n: usize) -> Vec<Vec<u8>> {
     (0..n)
       .map(|i| {
@@ -273,6 +315,22 @@ mod driver {
     map
   }
 
+  fn build_str_box(keys: &[String]) -> Radix<Utf8, Box<u64>> {
+    let mut map = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(k.as_str(), Box::new(i as u64));
+    }
+    map
+  }
+
+  fn build_radix_box(keys: &[Vec<u8>]) -> Radix<u8, Box<u64>> {
+    let mut map = Radix::new();
+    for (i, k) in keys.iter().enumerate() {
+      map.insert(k.as_slice(), Box::new(i as u64));
+    }
+    map
+  }
+
   fn build_arc(keys: &[Vec<u8>]) -> Radix<u8, Arc<u64>> {
     let mut map = Radix::new();
     for (i, k) in keys.iter().enumerate() {
@@ -336,6 +394,12 @@ mod driver {
     prefix_marks: Radix<u8, u64>,
     sync_path_map: SyncRadix<u8, u64>,
     path_range_pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    uuid_keys: Vec<String>,
+    uuid_map: Radix<Utf8, u64>,
+    uuid_box_map: RefCell<Radix<Utf8, Box<u64>>>,
+    hash32_keys: Vec<Vec<u8>>,
+    hash32_map: Radix<u8, u64>,
+    hash32_box_map: RefCell<Radix<u8, Box<u64>>>,
   }
 
   impl Context {
@@ -375,6 +439,14 @@ mod driver {
       let sync_path_map = build_sync_radix(&path_keys);
       let path_range_pairs = bounded_range_pairs(&path_keys);
 
+      let uuid_keys = uuid_keys(KEY_COUNT);
+      let uuid_map = build_str(&uuid_keys);
+      let uuid_box_map = RefCell::new(build_str_box(&uuid_keys));
+
+      let hash32_keys = hash32_keys(KEY_COUNT);
+      let hash32_map = build_radix(&hash32_keys);
+      let hash32_box_map = RefCell::new(build_radix_box(&hash32_keys));
+
       Self {
         random_keys,
         random_misses,
@@ -395,6 +467,12 @@ mod driver {
         prefix_marks,
         sync_path_map,
         path_range_pairs,
+        uuid_keys,
+        uuid_map,
+        uuid_box_map,
+        hash32_keys,
+        hash32_map,
+        hash32_box_map,
       }
     }
   }
@@ -1126,6 +1204,94 @@ mod driver {
     black_box(sum)
   }
 
+  #[inline(never)]
+  fn row_insert_uuid(ctx: &Context) -> u64 {
+    let map = build_str(black_box(ctx.uuid_keys.as_slice()));
+    let len = map.len() as u64;
+    black_box(map);
+    len
+  }
+
+  #[inline(never)]
+  fn row_insert_hash32(ctx: &Context) -> u64 {
+    let map = build_radix(black_box(ctx.hash32_keys.as_slice()));
+    let len = map.len() as u64;
+    black_box(map);
+    len
+  }
+
+  #[inline(never)]
+  fn row_get_hit_uuid(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.uuid_keys.as_slice()) {
+      sum = sum.wrapping_add(*black_box(ctx.uuid_map.get(k.as_str())).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_get_hit_hash32(ctx: &Context) -> u64 {
+    let mut sum = 0u64;
+    for k in black_box(ctx.hash32_keys.as_slice()) {
+      sum = sum.wrapping_add(*black_box(ctx.hash32_map.get(k.as_slice())).unwrap());
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_remove_uuid(ctx: &Context) -> u64 {
+    let mut map = black_box(&ctx.uuid_map).clone();
+    let mut sum = 0u64;
+    for k in black_box(ctx.uuid_keys.as_slice()) {
+      sum = sum.wrapping_add(black_box(map.remove(k.as_str())).unwrap());
+    }
+    black_box(map);
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_remove_hash32(ctx: &Context) -> u64 {
+    let mut map = black_box(&ctx.hash32_map).clone();
+    let mut sum = 0u64;
+    for k in black_box(ctx.hash32_keys.as_slice()) {
+      sum = sum.wrapping_add(black_box(map.remove(k.as_slice())).unwrap());
+    }
+    black_box(map);
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_update_in_place_uuid(ctx: &Context) -> u64 {
+    let mut map = ctx.uuid_box_map.borrow_mut();
+    let mut sum = 0u64;
+    for k in black_box(ctx.uuid_keys.as_slice()) {
+      map.upsert_with(k.as_str(), |old| {
+        let mut v = old.unwrap();
+        let n = *v;
+        sum = sum.wrapping_add(n);
+        *v = black_box(n);
+        Some(v)
+      });
+    }
+    black_box(sum)
+  }
+
+  #[inline(never)]
+  fn row_update_in_place_hash32(ctx: &Context) -> u64 {
+    let mut map = ctx.hash32_box_map.borrow_mut();
+    let mut sum = 0u64;
+    for k in black_box(ctx.hash32_keys.as_slice()) {
+      map.upsert_with(k.as_slice(), |old| {
+        let mut v = old.unwrap();
+        let n = *v;
+        sum = sum.wrapping_add(n);
+        *v = black_box(n);
+        Some(v)
+      });
+    }
+    black_box(sum)
+  }
+
   struct Case {
     name: &'static str,
     expect_zero_alloc: bool,
@@ -1438,6 +1604,46 @@ mod driver {
       expect_zero_alloc: false,
       func: row_sync_txn_remove_commit,
     },
+    Case {
+      name: "insert/uuid",
+      expect_zero_alloc: false,
+      func: row_insert_uuid,
+    },
+    Case {
+      name: "insert/hash32",
+      expect_zero_alloc: false,
+      func: row_insert_hash32,
+    },
+    Case {
+      name: "get_hit/uuid",
+      expect_zero_alloc: true,
+      func: row_get_hit_uuid,
+    },
+    Case {
+      name: "get_hit/hash32",
+      expect_zero_alloc: true,
+      func: row_get_hit_hash32,
+    },
+    Case {
+      name: "remove/uuid",
+      expect_zero_alloc: false,
+      func: row_remove_uuid,
+    },
+    Case {
+      name: "remove/hash32",
+      expect_zero_alloc: false,
+      func: row_remove_hash32,
+    },
+    Case {
+      name: "update_in_place/uuid",
+      expect_zero_alloc: true,
+      func: row_update_in_place_uuid,
+    },
+    Case {
+      name: "update_in_place/hash32",
+      expect_zero_alloc: true,
+      func: row_update_in_place_hash32,
+    },
   ];
 
   fn find_case(name: &str) -> &'static Case {
@@ -1518,19 +1724,26 @@ mod driver {
       .wrapping_add((PATHS_PER_MODULE as u64).wrapping_mul(prefix_len_sum))
       .wrapping_add(path_len_sum);
     match name {
-      "insert/random" | "insert/paths" | "insert/segments" | "insert/str" => KEY_COUNT as u64,
+      "insert/random" | "insert/paths" | "insert/segments" | "insert/str" | "insert/uuid"
+      | "insert/hash32" => KEY_COUNT as u64,
       "get_hit/random"
       | "get_hit/paths"
       | "get_hit/segments"
       | "get_hit/str"
       | "get_hit/arc"
+      | "get_hit/uuid"
+      | "get_hit/hash32"
       | "iter/random"
       | "iter/paths"
       | "iter/arc"
       | "remove/random"
       | "remove/paths"
+      | "remove/uuid"
+      | "remove/hash32"
       | "remove_owned/random"
       | "remove_owned/paths"
+      | "update_in_place/uuid"
+      | "update_in_place/hash32"
       | "get_ancestor/paths"
       | "values_rev/paths"
       | "descendants/paths"
