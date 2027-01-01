@@ -1391,3 +1391,79 @@ fn a_scan_loses_no_entry_when_there_is_no_room() {
     }
   }
 }
+
+#[test]
+fn removing_the_last_entry_under_a_snapshot_needs_no_room() {
+  macro_rules! check {
+    ($mod:ident, $val:ty, $mk:path) => {{
+      let keys: [&[u8]; 3] = [b"", b"a", LONG];
+      for key in keys {
+        // `try_remove`
+        let left = Cell::new(0);
+        let full = Full(&left);
+        let mut trie = $mod::Radix::<u8, $val, _>::new_in(&full);
+        assert_eq!(trie.insert(key, $mk(7)), None);
+        let snap = trie.clone();
+        left.set(1);
+        assert_eq!(trie.try_remove(b"absent"), Ok(None));
+        assert_eq!(trie.len(), 1);
+        assert_eq!(trie.try_remove(key), Ok(Some($mk(7))));
+        assert_eq!(left.get(), 1, "must not allocate on last-entry try_remove");
+        assert!(trie.is_empty());
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.get(key), Some(&$mk(7)));
+
+        // `try_delete_exact`
+        let left = Cell::new(0);
+        let full = Full(&left);
+        let mut trie = $mod::Radix::<u8, $val, _>::new_in(&full);
+        assert_eq!(trie.insert(key, $mk(9)), None);
+        let snap = trie.clone();
+        left.set(1);
+        assert_eq!(trie.try_delete_exact(b"absent"), Ok(false));
+        assert_eq!(trie.len(), 1);
+        assert_eq!(trie.try_delete_exact(key), Ok(true));
+        assert_eq!(
+          left.get(),
+          1,
+          "must not allocate on last-entry try_delete_exact"
+        );
+        assert!(trie.is_empty());
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.get(key), Some(&$mk(9)));
+
+        // `try_upsert_with` removing the last entry
+        let left = Cell::new(0);
+        let full = Full(&left);
+        let mut trie = $mod::Radix::<u8, $val, _>::new_in(&full);
+        assert_eq!(trie.insert(key, $mk(11)), None);
+        let snap = trie.clone();
+        left.set(1);
+        assert_eq!(trie.try_upsert_with(b"absent", |old| old), Ok(()));
+        assert_eq!(trie.len(), 1);
+        let mut seen = None;
+        assert_eq!(
+          trie.try_upsert_with(key, |old| {
+            seen = old;
+            None
+          }),
+          Ok(())
+        );
+        assert_eq!(
+          left.get(),
+          1,
+          "must not allocate on last-entry try_upsert_with"
+        );
+        assert_eq!(seen, Some($mk(11)));
+        assert!(trie.is_empty());
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.get(key), Some(&$mk(11)));
+      }
+    }};
+  }
+
+  check!(unsync, usize, core::convert::identity);
+  check!(unsync, Box<usize>, Box::new);
+  check!(sync, usize, core::convert::identity);
+  check!(sync, Box<usize>, Box::new);
+}
