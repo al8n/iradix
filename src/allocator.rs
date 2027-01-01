@@ -15,8 +15,9 @@ use std::{alloc::Global, rc::Rc};
 ///
 /// # Safety
 ///
-/// A clone can free, grow and shrink what the original has given, and the other way round,
-/// and such memory stays valid as long as one of them lives. Cloning does not unwind.
+/// All clones of an allocator, and clones of clones, are the same allocator: each can free,
+/// grow and shrink what another one has given, and such memory stays valid as long as one
+/// of them lives. Cloning does not unwind.
 ///
 /// # Examples
 ///
@@ -97,7 +98,7 @@ use std::{alloc::Global, rc::Rc};
 /// # }
 /// let trie = Radix::<u8, u32, _>::new_in(Arena::default());
 /// ```
-// When `core::alloc::AllocatorClone` is stable, it takes the place of this trait.
+// A later breaking release puts `core::alloc::AllocatorClone` in place of this trait.
 pub unsafe trait SharedAllocator: Allocator + Clone {}
 
 // The quotations are from the documentation of `Allocator`, "Equivalent allocators".

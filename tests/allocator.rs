@@ -720,7 +720,7 @@ fn exact_lookup_matches_each_component_once_on_a_single_path() {
   struct CellKey([(u8, Cell<usize>); 4]);
 
   impl iradix::RadixKey for CellKey {
-    type Owned = u8;
+    type Stored = u8;
     type Component<'a> = &'a (u8, Cell<usize>);
     type Iter<'a> = core::slice::Iter<'a, (u8, Cell<usize>)>;
 
@@ -729,7 +729,7 @@ fn exact_lookup_matches_each_component_once_on_a_single_path() {
     }
 
     // The search for an edge asks for the byte, and the rest of its label compares.
-    fn to_owned(c: Self::Component<'_>) -> u8 {
+    fn to_stored(c: Self::Component<'_>) -> u8 {
       c.1.set(c.1.get() + 1);
       c.0
     }
@@ -1144,19 +1144,18 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(rvals.clone().count(), 4);
     assert_eq!(rvals.fold(0u32, |a, &v| a * 10 + v), 5321);
 
-    // `Ancestors` and `PathEntries`: `as_slice`, `Clone`, `DoubleEnded`, `ExactSize`, `nth`/`nth_back`.
+    // `Ancestors` and `PathEntries`: `Clone`, `DoubleEnded`, `ExactSize`, `nth`/`nth_back`.
     let mut anc = $tree.ancestors(LONG);
-    assert_eq!(anc.as_slice(), &[&1, &2, &3, &5]);
+    assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&1, &2, &3, &5]);
     let anc_clone = anc.clone();
     assert_eq!(anc.next(), Some(&1));
     assert_eq!(anc.next_back(), Some(&5));
-    assert_eq!(anc.as_slice(), &[&2, &3]);
+    assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&2, &3]);
     assert_eq!(anc.len(), 2);
     assert_eq!(anc_clone.len(), 4);
 
     let mut path = $tree.walk_path(LONG);
     assert_eq!(path.len(), 4);
-    assert_eq!(path.as_slice().len(), 4);
     let mut path_clone = path.clone();
     let (pk0, pv0) = path.next().unwrap();
     assert_eq!((pk0.as_slice(), *pv0), (b"a".as_slice(), 1));
@@ -1184,7 +1183,9 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(pref.clone().rfold(0u32, |a, (_, &v)| a * 10 + v), 53);
     assert_eq!(pref.fold(0u32, |a, (_, &v)| a * 10 + v), 35);
 
-    let rrng = $tree.range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice()))).rev();
+    let rrng = $tree
+      .range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice())))
+      .rev();
     assert_eq!(rrng.clone().count(), 3);
     assert_eq!(rrng.fold(0u32, |a, (_, &v)| a * 10 + v), 532);
 
@@ -1390,4 +1391,80 @@ fn a_scan_loses_no_entry_when_there_is_no_room() {
       return;
     }
   }
+}
+
+#[test]
+fn removing_the_last_entry_under_a_snapshot_needs_no_room() {
+  macro_rules! check {
+    ($mod:ident, $val:ty, $mk:path) => {{
+      let keys: [&[u8]; 3] = [b"", b"a", LONG];
+      for key in keys {
+        // `try_remove`
+        let left = Cell::new(0);
+        let full = Full(&left);
+        let mut trie = $mod::Radix::<u8, $val, _>::new_in(&full);
+        assert_eq!(trie.insert(key, $mk(7)), None);
+        let snap = trie.clone();
+        left.set(1);
+        assert_eq!(trie.try_remove(b"absent"), Ok(None));
+        assert_eq!(trie.len(), 1);
+        assert_eq!(trie.try_remove(key), Ok(Some($mk(7))));
+        assert_eq!(left.get(), 1, "must not allocate on last-entry try_remove");
+        assert!(trie.is_empty());
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.get(key), Some(&$mk(7)));
+
+        // `try_delete_exact`
+        let left = Cell::new(0);
+        let full = Full(&left);
+        let mut trie = $mod::Radix::<u8, $val, _>::new_in(&full);
+        assert_eq!(trie.insert(key, $mk(9)), None);
+        let snap = trie.clone();
+        left.set(1);
+        assert_eq!(trie.try_delete_exact(b"absent"), Ok(false));
+        assert_eq!(trie.len(), 1);
+        assert_eq!(trie.try_delete_exact(key), Ok(true));
+        assert_eq!(
+          left.get(),
+          1,
+          "must not allocate on last-entry try_delete_exact"
+        );
+        assert!(trie.is_empty());
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.get(key), Some(&$mk(9)));
+
+        // `try_upsert_with` removing the last entry
+        let left = Cell::new(0);
+        let full = Full(&left);
+        let mut trie = $mod::Radix::<u8, $val, _>::new_in(&full);
+        assert_eq!(trie.insert(key, $mk(11)), None);
+        let snap = trie.clone();
+        left.set(1);
+        assert_eq!(trie.try_upsert_with(b"absent", |old| old), Ok(()));
+        assert_eq!(trie.len(), 1);
+        let mut seen = None;
+        assert_eq!(
+          trie.try_upsert_with(key, |old| {
+            seen = old;
+            None
+          }),
+          Ok(())
+        );
+        assert_eq!(
+          left.get(),
+          1,
+          "must not allocate on last-entry try_upsert_with"
+        );
+        assert_eq!(seen, Some($mk(11)));
+        assert!(trie.is_empty());
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.get(key), Some(&$mk(11)));
+      }
+    }};
+  }
+
+  check!(unsync, usize, core::convert::identity);
+  check!(unsync, Box<usize>, Box::new);
+  check!(sync, usize, core::convert::identity);
+  check!(sync, Box<usize>, Box::new);
 }

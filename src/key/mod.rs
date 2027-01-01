@@ -31,18 +31,18 @@ pub use component::{Component, Utf8};
 ///
 /// A walk is **zero-copy**: [`components`](RadixKey::components) yields borrowed
 /// [`Component<'_>`](RadixKey::Component)s that borrow directly from the key, and the
-/// descent compares each against a stored [`Owned`](RadixKey::Owned) component with
-/// [`compare`](RadixKey::compare). The trie uses [`to_owned`](RadixKey::to_owned)
+/// descent compares each against a stored [`Stored`](RadixKey::Stored) component with
+/// [`compare`](RadixKey::compare). The trie uses [`to_stored`](RadixKey::to_stored)
 /// when it stores components. See [Allocation](#allocation).
 ///
 /// # Consistency
 ///
-/// [`Owned`](RadixKey::Owned)'s [`Ord`](core::cmp::Ord) orders stored components against
+/// [`Stored`](RadixKey::Stored)'s [`Ord`](core::cmp::Ord) orders stored components against
 /// each other (the trie keeps children sorted by their owned first component);
 /// [`compare`](RadixKey::compare) orders a stored owned component against a walked
 /// borrowed one (the descent step). The two **must agree**: for any component `c`,
-/// `Self::compare(&Self::to_owned(c.clone()), c)` must be [`Equal`](Ordering::Equal), and
-/// `compare` must impose the same total order on owned components as `Owned: Ord`. An
+/// `Self::compare(&Self::to_stored(c.clone()), c)` must be [`Equal`](Ordering::Equal), and
+/// `compare` must impose the same total order on owned components as `Stored: Ord`. An
 /// inconsistent pair reads a different key than it writes, exactly like an inconsistent
 /// [`Ord`](core::cmp::Ord) / [`Hash`](core::hash::Hash) for the standard collections.
 ///
@@ -65,7 +65,7 @@ pub use component::{Component, Utf8};
 /// error: it can read a different key than it writes, producing wrong results.
 /// This is not undefined behavior — it is the same class of contract as an
 /// inconsistent [`Ord`](core::cmp::Ord) or [`Hash`](core::hash::Hash) for the
-/// standard collections. The same goes for [`as_owned`](RadixKey::as_owned), whose
+/// standard collections. The same goes for [`as_stored`](RadixKey::as_stored), whose
 /// components must be those of `components`. The foundational impls (`[C]`, `Vec<C>`,
 /// `str`) satisfy it trivially.
 ///
@@ -107,12 +107,16 @@ pub use component::{Component, Utf8};
 /// let key: &[u8] = b"abc";
 /// let collected: Vec<u8> = key.components().copied().collect();
 /// assert_eq!(collected, b"abc");
+///
+/// // Importing `RadixKey` does not collide with `ToOwned::to_owned` from the prelude.
+/// let owned: Vec<String> = ["a", "b"].into_iter().map(str::to_owned).collect();
+/// assert_eq!(owned, ["a", "b"]);
 /// ```
 pub trait RadixKey {
   /// The borrowed component yielded while walking the key — zero-copy, it borrows
-  /// from the key. The descent compares it against a stored [`Owned`](Self::Owned)
+  /// from the key. The descent compares it against a stored [`Stored`](Self::Stored)
   /// component with [`compare`](Self::compare); [`insert`](crate::unsync::Radix::insert)
-  /// turns it into its owned form with [`to_owned`](Self::to_owned).
+  /// turns it into its owned form with [`to_stored`](Self::to_stored).
   type Component<'a>: Clone
   where
     Self: 'a;
@@ -120,7 +124,7 @@ pub trait RadixKey {
   /// The owned component that a trie stores: a type that is `Ord + Clone`,
   /// or [`Utf8`]. Its order is that of stored components; it must agree with
   /// [`compare`](Self::compare) (see the trait's *Consistency* section).
-  type Owned: Component;
+  type Stored: Component;
 
   /// The (nameable) iterator [`components`](Self::components) returns.
   type Iter<'a>: Iterator<Item = Self::Component<'a>>
@@ -135,23 +139,23 @@ pub trait RadixKey {
   /// operation.
   fn components(&self) -> Self::Iter<'_>;
 
-  /// Turns a walked [`Component`](Self::Component) into the [`Owned`](Self::Owned)
+  /// Turns a walked [`Component`](Self::Component) into the [`Stored`](Self::Stored)
   /// component that a trie stores.
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned;
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored;
 
-  /// Compares a **stored** [`Owned`](Self::Owned) component against a **walked**
+  /// Compares a **stored** [`Stored`](Self::Stored) component against a **walked**
   /// [`Component`](Self::Component) — the descent step. Must be consistent with
-  /// [`Owned: Ord`](Self::Owned) (see the trait's *Consistency* section).
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering;
+  /// [`Stored: Ord`](Self::Stored) (see the trait's *Consistency* section).
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering;
 
   /// The same components as [`components`](Self::components), if they lie side by side in
-  /// their [`Owned`](Self::Owned) form. A trie compares them with whole labels then, and
+  /// their [`Stored`](Self::Stored) form. A trie compares them with whole labels then, and
   /// calls neither `components` nor [`compare`](Self::compare).
   ///
   /// It is `Some` for slices, strings, OS strings and C strings, and what wraps one of
   /// them.
   #[inline]
-  fn as_owned(&self) -> Option<&[Self::Owned]> {
+  fn as_stored(&self) -> Option<&[Self::Stored]> {
     None
   }
 
@@ -169,7 +173,7 @@ where
     = &'a C
   where
     Self: 'a;
-  type Owned = C;
+  type Stored = C;
   type Iter<'a>
     = core::slice::Iter<'a, C>
   where
@@ -181,17 +185,17 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.order(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[C]> {
+  fn as_stored(&self) -> Option<&[C]> {
     Some(self)
   }
 }
@@ -204,7 +208,7 @@ where
     = &'a C
   where
     Self: 'a;
-  type Owned = C;
+  type Stored = C;
   type Iter<'a>
     = core::slice::Iter<'a, C>
   where
@@ -216,17 +220,17 @@ where
   }
 
   #[inline]
-  fn to_owned(c: &C) -> Self::Owned {
+  fn to_stored(c: &C) -> Self::Stored {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: &C) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: &C) -> Ordering {
     owned.order(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[C]> {
+  fn as_stored(&self) -> Option<&[C]> {
     Some(self)
   }
 }
@@ -235,7 +239,7 @@ where
 /// gives [`String`]s back.
 impl RadixKey for str {
   type Component<'a> = &'a Utf8;
-  type Owned = Utf8;
+  type Stored = Utf8;
   type Iter<'a> = core::slice::Iter<'a, Utf8>;
 
   const IS_TEXT: bool = true;
@@ -246,17 +250,17 @@ impl RadixKey for str {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     *c
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.order(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[Utf8]> {
+  fn as_stored(&self) -> Option<&[Utf8]> {
     Some(Utf8::slice(self))
   }
 }
@@ -264,7 +268,7 @@ impl RadixKey for str {
 /// Keys on its bytes, as [`str`] does: both are the same key.
 impl RadixKey for String {
   type Component<'a> = &'a Utf8;
-  type Owned = Utf8;
+  type Stored = Utf8;
   type Iter<'a> = core::slice::Iter<'a, Utf8>;
 
   const IS_TEXT: bool = true;
@@ -275,17 +279,17 @@ impl RadixKey for String {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     *c
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.order(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[Utf8]> {
+  fn as_stored(&self) -> Option<&[Utf8]> {
     Some(Utf8::slice(self))
   }
 }
@@ -298,7 +302,7 @@ where
     = &'a C
   where
     Self: 'a;
-  type Owned = C;
+  type Stored = C;
   type Iter<'a>
     = core::slice::Iter<'a, C>
   where
@@ -310,17 +314,17 @@ where
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     c.clone()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.order(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[C]> {
+  fn as_stored(&self) -> Option<&[C]> {
     Some(self)
   }
 }
@@ -330,7 +334,7 @@ impl<K: RadixKey + ?Sized> RadixKey for &K {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = K::Owned;
+  type Stored = K::Stored;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -342,18 +346,18 @@ impl<K: RadixKey + ?Sized> RadixKey for &K {
   }
 
   #[inline]
-  fn to_owned(c: K::Component<'_>) -> K::Owned {
-    K::to_owned(c)
+  fn to_stored(c: K::Component<'_>) -> K::Stored {
+    K::to_stored(c)
   }
 
   #[inline]
-  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Stored, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[K::Owned]> {
-    K::as_owned(self)
+  fn as_stored(&self) -> Option<&[K::Stored]> {
+    K::as_stored(self)
   }
 
   const IS_TEXT: bool = K::IS_TEXT;
@@ -364,7 +368,7 @@ impl<K: RadixKey + ?Sized> RadixKey for &mut K {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = K::Owned;
+  type Stored = K::Stored;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -376,18 +380,18 @@ impl<K: RadixKey + ?Sized> RadixKey for &mut K {
   }
 
   #[inline]
-  fn to_owned(c: K::Component<'_>) -> K::Owned {
-    K::to_owned(c)
+  fn to_stored(c: K::Component<'_>) -> K::Stored {
+    K::to_stored(c)
   }
 
   #[inline]
-  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Stored, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[K::Owned]> {
-    K::as_owned(self)
+  fn as_stored(&self) -> Option<&[K::Stored]> {
+    K::as_stored(self)
   }
 
   const IS_TEXT: bool = K::IS_TEXT;
@@ -398,7 +402,7 @@ impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = <K as RadixKey>::Owned;
+  type Stored = K::Stored;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -410,18 +414,18 @@ impl<K: RadixKey + ToOwned + ?Sized> RadixKey for Cow<'_, K> {
   }
 
   #[inline]
-  fn to_owned(c: K::Component<'_>) -> <K as RadixKey>::Owned {
-    <K as RadixKey>::to_owned(c)
+  fn to_stored(c: K::Component<'_>) -> K::Stored {
+    K::to_stored(c)
   }
 
   #[inline]
-  fn compare(owned: &<K as RadixKey>::Owned, walked: K::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Stored, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[<K as RadixKey>::Owned]> {
-    K::as_owned(self)
+  fn as_stored(&self) -> Option<&[K::Stored]> {
+    K::as_stored(self)
   }
 
   const IS_TEXT: bool = K::IS_TEXT;
@@ -432,7 +436,7 @@ impl<K: RadixKey + ?Sized, A: Allocator> RadixKey for Box<K, A> {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = K::Owned;
+  type Stored = K::Stored;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -444,18 +448,18 @@ impl<K: RadixKey + ?Sized, A: Allocator> RadixKey for Box<K, A> {
   }
 
   #[inline]
-  fn to_owned(c: K::Component<'_>) -> K::Owned {
-    K::to_owned(c)
+  fn to_stored(c: K::Component<'_>) -> K::Stored {
+    K::to_stored(c)
   }
 
   #[inline]
-  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Stored, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[K::Owned]> {
-    K::as_owned(self)
+  fn as_stored(&self) -> Option<&[K::Stored]> {
+    K::as_stored(self)
   }
 
   const IS_TEXT: bool = K::IS_TEXT;
@@ -466,7 +470,7 @@ impl<K: RadixKey + ?Sized> RadixKey for Rc<K> {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = K::Owned;
+  type Stored = K::Stored;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -478,18 +482,18 @@ impl<K: RadixKey + ?Sized> RadixKey for Rc<K> {
   }
 
   #[inline]
-  fn to_owned(c: K::Component<'_>) -> K::Owned {
-    K::to_owned(c)
+  fn to_stored(c: K::Component<'_>) -> K::Stored {
+    K::to_stored(c)
   }
 
   #[inline]
-  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Stored, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[K::Owned]> {
-    K::as_owned(self)
+  fn as_stored(&self) -> Option<&[K::Stored]> {
+    K::as_stored(self)
   }
 
   const IS_TEXT: bool = K::IS_TEXT;
@@ -501,7 +505,7 @@ impl<K: RadixKey + ?Sized> RadixKey for std::sync::Arc<K> {
     = K::Component<'a>
   where
     Self: 'a;
-  type Owned = K::Owned;
+  type Stored = K::Stored;
   type Iter<'a>
     = K::Iter<'a>
   where
@@ -513,18 +517,18 @@ impl<K: RadixKey + ?Sized> RadixKey for std::sync::Arc<K> {
   }
 
   #[inline]
-  fn to_owned(c: K::Component<'_>) -> K::Owned {
-    K::to_owned(c)
+  fn to_stored(c: K::Component<'_>) -> K::Stored {
+    K::to_stored(c)
   }
 
   #[inline]
-  fn compare(owned: &K::Owned, walked: K::Component<'_>) -> Ordering {
+  fn compare(owned: &K::Stored, walked: K::Component<'_>) -> Ordering {
     K::compare(owned, walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[K::Owned]> {
-    K::as_owned(self)
+  fn as_stored(&self) -> Option<&[K::Stored]> {
+    K::as_stored(self)
   }
 
   const IS_TEXT: bool = K::IS_TEXT;
@@ -533,7 +537,7 @@ impl<K: RadixKey + ?Sized> RadixKey for std::sync::Arc<K> {
 /// A C string keys on its bytes, excluding the terminating nul.
 impl RadixKey for CStr {
   type Component<'a> = &'a u8;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   #[inline]
@@ -542,24 +546,24 @@ impl RadixKey for CStr {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     *c
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[u8]> {
+  fn as_stored(&self) -> Option<&[u8]> {
     Some(self.to_bytes())
   }
 }
 
 impl RadixKey for std::ffi::CString {
   type Component<'a> = &'a u8;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   #[inline]
@@ -568,17 +572,17 @@ impl RadixKey for std::ffi::CString {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     *c
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[u8]> {
+  fn as_stored(&self) -> Option<&[u8]> {
     Some(self.to_bytes())
   }
 }
@@ -596,7 +600,7 @@ macro_rules! impl_radixkey_uint {
   ($($t:ty => $n:literal),+ $(,)?) => {$(
     impl RadixKey for $t {
       type Component<'a> = u8;
-      type Owned = u8;
+      type Stored = u8;
       type Iter<'a> = core::array::IntoIter<u8, $n>;
 
       #[inline]
@@ -605,12 +609,12 @@ macro_rules! impl_radixkey_uint {
       }
 
       #[inline]
-      fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+      fn to_stored(c: Self::Component<'_>) -> Self::Stored {
         c
       }
 
       #[inline]
-      fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+      fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
         owned.cmp(&walked)
       }
     }
@@ -621,7 +625,7 @@ macro_rules! impl_radixkey_int {
   ($($t:ty => $u:ty, $n:literal),+ $(,)?) => {$(
     impl RadixKey for $t {
       type Component<'a> = u8;
-      type Owned = u8;
+      type Stored = u8;
       type Iter<'a> = core::array::IntoIter<u8, $n>;
 
       #[inline]
@@ -634,12 +638,12 @@ macro_rules! impl_radixkey_int {
       }
 
       #[inline]
-      fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+      fn to_stored(c: Self::Component<'_>) -> Self::Stored {
         c
       }
 
       #[inline]
-      fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+      fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
         owned.cmp(&walked)
       }
     }
@@ -664,7 +668,7 @@ impl_radixkey_int!(
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl RadixKey for std::ffi::OsStr {
   type Component<'a> = &'a u8;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   #[inline]
@@ -673,17 +677,17 @@ impl RadixKey for std::ffi::OsStr {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     *c
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[u8]> {
+  fn as_stored(&self) -> Option<&[u8]> {
     Some(self.as_encoded_bytes())
   }
 }
@@ -692,7 +696,7 @@ impl RadixKey for std::ffi::OsStr {
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl RadixKey for std::ffi::OsString {
   type Component<'a> = &'a u8;
-  type Owned = u8;
+  type Stored = u8;
   type Iter<'a> = core::slice::Iter<'a, u8>;
 
   #[inline]
@@ -701,17 +705,17 @@ impl RadixKey for std::ffi::OsString {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     *c
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.cmp(walked)
   }
 
   #[inline]
-  fn as_owned(&self) -> Option<&[u8]> {
+  fn as_stored(&self) -> Option<&[u8]> {
     Some(self.as_os_str().as_encoded_bytes())
   }
 }
@@ -725,7 +729,7 @@ impl RadixKey for std::ffi::OsString {
 ///
 /// The **walk is allocation-free**. The trie stores each component as an
 /// [`OsString`](std::ffi::OsString) (a [`std::path::Component`] cannot be reconstructed
-/// from owned storage). Converting a component via [`to_owned`](RadixKey::to_owned)
+/// from owned storage). Converting a component via [`to_stored`](RadixKey::to_stored)
 /// creates an `OsString`. Stored components are ordered by
 /// `OsString`'s [`Ord`](core::cmp::Ord), and [`compare`](RadixKey::compare) bridges a
 /// stored `OsString` and a walked `Component` through their common
@@ -734,7 +738,7 @@ impl RadixKey for std::ffi::OsString {
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl RadixKey for std::path::Path {
   type Component<'a> = std::path::Component<'a>;
-  type Owned = std::ffi::OsString;
+  type Stored = std::ffi::OsString;
   type Iter<'a> = std::path::Components<'a>;
 
   #[inline]
@@ -743,12 +747,12 @@ impl RadixKey for std::path::Path {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     c.as_os_str().to_os_string()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.as_os_str().cmp(walked.as_os_str())
   }
 }
@@ -759,7 +763,7 @@ impl RadixKey for std::path::Path {
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl RadixKey for std::path::PathBuf {
   type Component<'a> = std::path::Component<'a>;
-  type Owned = std::ffi::OsString;
+  type Stored = std::ffi::OsString;
   type Iter<'a> = std::path::Components<'a>;
 
   #[inline]
@@ -768,12 +772,12 @@ impl RadixKey for std::path::PathBuf {
   }
 
   #[inline]
-  fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+  fn to_stored(c: Self::Component<'_>) -> Self::Stored {
     c.as_os_str().to_os_string()
   }
 
   #[inline]
-  fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+  fn compare(owned: &Self::Stored, walked: Self::Component<'_>) -> Ordering {
     owned.as_os_str().cmp(walked.as_os_str())
   }
 }
@@ -1050,7 +1054,7 @@ where
     = &'a B::Target
   where
     Self: 'a;
-  type Owned = C;
+  type Stored = C;
   type Iter<'a>
     = BorrowedKeyIter<'a, B>
   where
@@ -1062,7 +1066,7 @@ where
   }
 
   #[inline]
-  fn to_owned(c: &B::Target) -> C {
+  fn to_stored(c: &B::Target) -> C {
     C::from(c)
   }
 

@@ -25,7 +25,7 @@ use crate::{
 /// Calls a function of the trie with the walk that fits the key.
 macro_rules! with_walk {
   ($key:ident, |$walk:ident| $call:expr) => {
-    match $key.as_owned() {
+    match $key.as_stored() {
       Some(components) => {
         let $walk = SliceWalk::new(components);
         $call
@@ -42,7 +42,7 @@ macro_rules! with_walk {
 /// back.
 macro_rules! with_new_key {
   ($key:ident, |$walk:ident| $call:expr) => {
-    match $key.as_owned() {
+    match $key.as_stored() {
       Some(components) => {
         if !K::IS_TEXT {
           C::check(components);
@@ -52,7 +52,7 @@ macro_rules! with_new_key {
       }
       None if C::IS_CHECKED => {
         // What is checked is what is stored, also if the key is another one the next time.
-        let components: Vec<C> = $key.components().map(K::to_owned).collect();
+        let components: Vec<C> = $key.components().map(K::to_stored).collect();
         C::check(&components);
         let $walk = SliceWalk::new(&components);
         $call
@@ -87,8 +87,8 @@ macro_rules! with_new_key {
 /// Keys can be nested to any depth: no operation takes more of the stack for a deep trie.
 /// A node has its edges in one block of memory, so an edit under a snapshot copies all
 /// edges of each node on its way, and a node does not give room back when it loses edges.
-/// A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it,
-/// and any other value has a block of its own.
+/// A value that is an integer or a float of at most 64 bits, a `bool`, a `char` or `()`
+/// lies in the edge that leads to it, and any other value has a block of its own.
 ///
 /// # Bounds
 ///
@@ -177,7 +177,7 @@ where
   #[inline]
   pub fn get<K>(&self, key: &K) -> Option<&V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     with_walk!(key, |walk| self.inner.get(walk))
   }
@@ -186,7 +186,7 @@ where
   #[inline]
   pub fn contains<K>(&self, key: &K) -> bool
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     self.get(key).is_some()
   }
@@ -196,7 +196,7 @@ where
   #[inline]
   pub fn get_ancestor<K>(&self, key: &K) -> Option<&V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     with_walk!(key, |walk| self.inner.ancestor(walk, true))
   }
@@ -206,7 +206,7 @@ where
   #[inline]
   pub fn strict_ancestor<K>(&self, key: &K) -> Option<&V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     with_walk!(key, |walk| self.inner.ancestor(walk, false))
   }
@@ -215,7 +215,7 @@ where
   #[inline]
   pub fn has_ancestor<K>(&self, key: &K) -> bool
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     self.get_ancestor(key).is_some()
   }
@@ -249,7 +249,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn range<K, R>(&self, range: R) -> Range<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
     R: RangeBounds<K>,
   {
     let (lower, upper) = bounds(&range);
@@ -260,7 +260,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn values_range<K, R>(&self, range: R) -> ValuesRange<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
     R: RangeBounds<K>,
   {
     let (lower, upper) = bounds(&range);
@@ -272,7 +272,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn seek_lower_bound<K>(&self, key: &K) -> Range<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     self.range::<K, _>((Included(key), Unbounded))
   }
@@ -282,7 +282,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn walk_prefix<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Range::new(|cursor| {
       or_abort(with_walk!(prefix, |walk| cursor.start_prefix(
@@ -297,7 +297,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn walk_prefix_strict<K>(&self, prefix: &K) -> Range<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Range::new(|cursor| {
       or_abort(with_walk!(prefix, |walk| cursor.start_prefix(
@@ -321,7 +321,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
     scratch: &'s mut Scratch<C, B>,
   ) -> Result<Scan<'_, 's, C, V, A, B>, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
     R: RangeBounds<K>,
     B: Allocator + Clone,
   {
@@ -343,7 +343,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
     scratch: &'s mut Scratch<C, B>,
   ) -> Result<Scan<'_, 's, C, V, A, B>, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
     B: Allocator + Clone,
   {
     Scan::new(scratch, |cursor| {
@@ -356,7 +356,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn descendants<K>(&self, key: &K) -> Descendants<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Descendants::new(|cursor| {
       or_abort(with_walk!(key, |walk| cursor.start_prefix(
@@ -372,7 +372,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn descendants_inclusive<K>(&self, key: &K) -> Descendants<'_, C, V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Descendants::new(|cursor| {
       or_abort(with_walk!(key, |walk| cursor.start_prefix(
@@ -388,7 +388,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn ancestors<K>(&self, key: &K) -> Ancestors<'_, V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     let values = with_walk!(key, |walk| self.inner.ancestors(walk));
     Ancestors {
@@ -400,7 +400,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn walk_path<K>(&self, key: &K) -> PathEntries<'_, C, V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     let entries = with_walk!(key, |walk| self.inner.ancestor_entries(walk));
     PathEntries {
@@ -467,7 +467,7 @@ impl<C: Component, V, A: Allocator> Radix<C, V, A> {
   #[inline]
   pub fn shares_prefix<K>(&self, other: &Self, prefix: &K) -> bool
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     self.ptr_eq(other) || {
       let ours = with_walk!(prefix, |walk| self.inner.place(walk));
@@ -554,7 +554,7 @@ where
   /// Inserts `value` at `key`, returning the previous value if the key was set.
   pub fn insert<K>(&mut self, key: &K, value: V) -> Option<V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_new_key!(key, |walk| self.inner.insert(walk, value)))
   }
@@ -566,7 +566,7 @@ where
   /// The allocator had no room. The trie is as it was, and `value` has been dropped.
   pub fn try_insert<K>(&mut self, key: &K, value: V) -> Result<Option<V>, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_new_key!(key, |walk| self.inner.insert(walk, value))?)
   }
@@ -574,20 +574,21 @@ where
   /// Removes and returns the value at exactly `key`, if any.
   pub fn remove<K>(&mut self, key: &K) -> Option<V>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_walk!(key, |walk| self.inner.remove(walk)))
   }
 
   /// [`remove`](Self::remove) for an allocator that can be full. A removal
-  /// allocates to copy what a snapshot shares, and to join two long labels.
+  /// allocates to copy what a snapshot shares, to join two long labels, and to
+  /// walk a shared path deeper than 16 levels.
   ///
   /// # Errors
   ///
   /// The allocator had no room. The trie is as it was.
   pub fn try_remove<K>(&mut self, key: &K) -> Result<Option<V>, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_walk!(key, |walk| self.inner.remove(walk))?)
   }
@@ -602,19 +603,21 @@ where
   /// preserves structural sharing.
   pub fn delete_exact<K>(&mut self, key: &K) -> bool
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_walk!(key, |walk| self.inner.delete_exact(walk)))
   }
 
   /// [`delete_exact`](Self::delete_exact) for an allocator that can be full.
+  /// Below a snapshot deeper than 16 levels, walking the path also takes space
+  /// from the trie's allocator and can fail when it is full.
   ///
   /// # Errors
   ///
   /// The allocator had no room. The trie is as it was.
   pub fn try_delete_exact<K>(&mut self, key: &K) -> Result<bool, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_walk!(key, |walk| self.inner.delete_exact(walk))?)
   }
@@ -636,13 +639,14 @@ where
   /// uniquely owned target node (refcount 1), `old` is moved into `f(Some(old))`
   /// without cloning so in-place copy-on-write values preserve refcount 1; if `f` panics
   /// after taking `old`, the entry is cleanly removed and the trie remains canonical
-  /// with an accurate `len` (basic exception guarantee). A number, a `bool`, a `char` or
-  /// `()` is always copied, so there nothing has changed. Panics before mutating the
+  /// with an accurate `len` (basic exception guarantee). An integer or a float of at most
+  /// 64 bits, a `bool`, a `char` or `()` is always copied, so there nothing has changed.
+  /// Panics before mutating the
   /// trie if `f(None)` mutates an aliased interior-mutable key component in a way that
   /// invalidates the insertion or split order.
   pub fn upsert_with<K, F>(&mut self, key: &K, f: F)
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
     F: FnOnce(Option<V>) -> Option<V>,
   {
     or_abort(with_new_key!(key, |walk| self.inner.upsert_with(walk, f)));
@@ -656,7 +660,7 @@ where
   /// back has been dropped.
   pub fn try_upsert_with<K, F>(&mut self, key: &K, f: F) -> Result<(), AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
     F: FnOnce(Option<V>) -> Option<V>,
   {
     Ok(with_new_key!(key, |walk| self.inner.upsert_with(walk, f))?)
@@ -667,19 +671,21 @@ where
   /// the copy-on-write path to `key` may be duplicated, as in every mutator.
   pub fn remove_descendants<K>(&mut self, key: &K) -> usize
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_walk!(key, |walk| self.inner.remove_descendants(walk)))
   }
 
   /// [`remove_descendants`](Self::remove_descendants) for an allocator that can be full.
+  /// Deeper than 16 levels, walking a shared path or counting the removed values takes
+  /// space from the trie's allocator and can fail when it is full.
   ///
   /// # Errors
   ///
   /// The allocator had no room. The trie is as it was.
   pub fn try_remove_descendants<K>(&mut self, key: &K) -> Result<usize, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_walk!(key, |walk| self.inner.remove_descendants(walk))?)
   }
@@ -688,7 +694,7 @@ where
   /// value at `key`, if any, is kept). Clones values out before unlinking.
   pub fn drain_descendants<K>(&mut self, key: &K) -> Vec<V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_walk!(key, |walk| self.inner.drain_descendants(walk)))
   }
@@ -700,7 +706,7 @@ where
   /// The allocator had no room. The trie is as it was.
   pub fn try_drain_descendants<K>(&mut self, key: &K) -> Result<Vec<V, A>, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_walk!(key, |walk| self.inner.drain_descendants(walk))?)
   }
@@ -714,19 +720,21 @@ where
   /// mutator.
   pub fn delete_prefix<K>(&mut self, key: &K) -> usize
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_walk!(key, |walk| self.inner.delete_prefix(walk)))
   }
 
   /// [`delete_prefix`](Self::delete_prefix) for an allocator that can be full.
+  /// Deeper than 16 levels, walking a shared path or counting the removed values takes
+  /// space from the trie's allocator and can fail when it is full.
   ///
   /// # Errors
   ///
   /// The allocator had no room. The trie is as it was.
   pub fn try_delete_prefix<K>(&mut self, key: &K) -> Result<usize, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_walk!(key, |walk| self.inner.delete_prefix(walk))?)
   }
@@ -736,7 +744,7 @@ where
   /// if any, first). Clones values out before unlinking.
   pub fn drain_prefix<K>(&mut self, key: &K) -> Vec<V, A>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     or_abort(with_walk!(key, |walk| self.inner.drain_prefix(walk)))
   }
@@ -748,7 +756,7 @@ where
   /// The allocator had no room. The trie is as it was.
   pub fn try_drain_prefix<K>(&mut self, key: &K) -> Result<Vec<V, A>, AllocError>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     Ok(with_walk!(key, |walk| self.inner.drain_prefix(walk))?)
   }
@@ -1057,15 +1065,6 @@ impl<C, V, A: Allocator, B: Allocator> Drop for Scan<'_, '_, C, V, A, B> {
 /// An iterator over a list that was made at once.
 macro_rules! list {
   ($name:ident<$($parameter:ident $(: $bound:path)?),+>, $item:ty) => {
-    impl<'a, $($parameter $(: $bound)?),+> $name<'a, $($parameter),+> {
-      /// Returns what is left, in the order in which it comes.
-      #[inline]
-      #[must_use]
-      pub fn as_slice(&self) -> &[$item] {
-        self.inner.as_slice()
-      }
-    }
-
     impl<'a, $($parameter $(: $bound)?),+> Clone for $name<'a, $($parameter),+>
     where
       $item: Clone,
@@ -1084,7 +1083,7 @@ macro_rules! list {
     {
       fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple(stringify!($name))
-          .field(&self.as_slice())
+          .field(&self.inner.as_slice())
           .finish()
       }
     }

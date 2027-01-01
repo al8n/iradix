@@ -32,8 +32,8 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
 ## Highlights
 
 - **Bring-your-own-key.** [`RadixKey`] walks a key into components. A walk yields a
-  **borrowed** `Component<'a>` and the trie stores an **owned** `Owned` (the trie's
-  component type `C`); `to_owned` produces the owned form on `insert`, and `compare`
+  **borrowed** `Component<'a>` and the trie stores an **owned** `Stored` (the trie's
+  component type `C`); `to_stored` produces the owned form on `insert`, and `compare`
   orders a stored owned component against a walked borrowed one on descent. Each type
   keys on its natural element: sequences `[C]` / `Vec<C, A>` / `[C; N]` walk
   `&C` / store `C`; `str` / `String` → `Utf8`; byte-addressed `OsStr` / `OsString` /
@@ -50,7 +50,7 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
   borrows `&C` and a `Path` yields borrowed components). Storing components
   can allocate inside the component itself, as for an `OsString` in a path key. Every query accepts a key implementing
-  `RadixKey<Owned = C>`, and `C` can be any type that is `Ord + Clone`.
+  `RadixKey<Stored = C>`, and `C` can be any type that is `Ord + Clone`.
 - **Strings are strings.** A `Radix<Utf8, V>` takes `&str` keys, is sorted as `str` is,
   and gives its keys back as `String`s. [`Utf8`] is a byte of a string, so a trie of
   strings stays apart from one of other bytes.
@@ -64,8 +64,9 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
   `commit()` finishes it.
 - **Path-compressed, ordered.** A node is one block of memory with its edges in it, in
   the order of their first components. A byte is found at once, in a short list or in a
-  table, and another component by binary search. No hashing. A number, a `bool`, a `char`
-  or `()` as value lies in the edge that leads to it, and any other value in a node.
+  table, and another component by binary search. No hashing. An integer or a float of at
+  most 64 bits, a `bool`, a `char` or `()` as value lies in the edge that leads to it, and
+  any other value in a node.
 - **Prefix queries.** Inclusive [`get_ancestor`] (longest covered prefix),
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`

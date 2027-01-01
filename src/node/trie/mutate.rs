@@ -447,6 +447,20 @@ impl<'t, P: Counter, C: Clone, V, A: SharedAllocator> Place<'t, P, C, V, A> {
     }
   }
 
+  /// Takes the value out, where all is ours. A plain value in an edge is copied out.
+  fn take_value(&mut self) -> Option<V> {
+    match self {
+      Self::Root(link) => link.replace_value(None),
+      Self::Below(at, i) => {
+        let link = at.link();
+        match link.node().edges()[*i].target() {
+          Target::Node(_) => link.child_mut(*i).replace_value(None),
+          leaf => leaf.copy_value(),
+        }
+      }
+    }
+  }
+
   /// Prepares the removal of the value there. `mine` is the answer to the question
   /// whether it is ours.
   fn plan_removal<'a>(
@@ -734,17 +748,28 @@ where
     let edit = Edit(self);
     let Root { root, len, alloc } = &mut *edit.0;
     let alloc = &*alloc;
-    let Some(root) = root.as_mut() else {
+    let Some(top) = root.as_mut() else {
       return Ok(None);
     };
-    let (value, junk) = match locate(root, &mut key, alloc)? {
+    let (value, junk) = match locate(top, &mut key, alloc)? {
       Spot::Here(mut place) => {
         // The one question to this node.
         let mine = place.is_ours();
-        let Some(value) = place.target().value() else {
+        let Some(copy) = place
+          .target()
+          .value()
+          .map(|value| if mine { None } else { copy(value) })
+        else {
           return Ok(None);
         };
-        let copy = if mine { None } else { copy(value) };
+        if *len == 1 {
+          let value = if mine { place.take_value() } else { copy };
+          drop(place);
+          let old = root.take();
+          *len = 0;
+          drop(old);
+          return Ok(Some(value));
+        }
         let mut removal = place.plan_removal(mine, alloc)?;
         let value = if mine { removal.take_value() } else { copy };
         (value, removal.commit(alloc))
@@ -754,6 +779,13 @@ where
           return Ok(None);
         };
         let copy = copy(value);
+        if *len == 1 {
+          drop(place);
+          let old = root.take();
+          *len = 0;
+          drop(old);
+          return Ok(Some(copy));
+        }
         (copy, place.remove_below(path.as_slice(), alloc)?)
       }
       Spot::Off(..) | Spot::Deep(..) => return Ok(None),
@@ -823,6 +855,13 @@ where
             drop(old);
           }
           None if was_there => {
+            if *len == 1 {
+              drop(place);
+              let old = root.take();
+              *len = 0;
+              drop(old);
+              return Ok(());
+            }
             let mut removal = place.plan_removal(mine, alloc)?;
             if mine {
               // It is plain, as above.
@@ -863,6 +902,13 @@ where
             Junk::Link(old)
           }
           None if was_there => {
+            if *len == 1 {
+              drop(place);
+              let old = root.take();
+              *len = 0;
+              drop(old);
+              return Ok(());
+            }
             let junk = place.remove_below(path, alloc)?;
             *len -= 1;
             junk

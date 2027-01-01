@@ -66,6 +66,10 @@ impl<C: Component> Walk<C> for SliceWalk<'_, C> {
 
   #[inline]
   fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, C, V, A>) -> usize {
+    if edge.label_len() == 1 {
+      self.at += 1;
+      return 1;
+    }
     let (label, left) = (edge.label(), self.left());
     let most = label.len().min(left.len());
     let matched = if let Some(word) = edge.word() {
@@ -109,17 +113,17 @@ impl<'k, K: RadixKey + ?Sized> IterWalk<'k, K> {
   }
 }
 
-impl<K: RadixKey + ?Sized> Walk<K::Owned> for IterWalk<'_, K> {
+impl<K: RadixKey + ?Sized> Walk<K::Stored> for IterWalk<'_, K> {
   #[inline]
   fn search<P: Counter, V, A: Allocator>(
     &mut self,
-    node: Node<'_, P, K::Owned, V, A>,
+    node: Node<'_, P, K::Stored, V, A>,
   ) -> Option<Result<usize, usize>> {
     let first = self.0.peek()?;
     Some(node.search::<K>(first.clone()))
   }
 
-  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> usize {
+  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Stored, V, A>) -> usize {
     self.0.next();
     let mut matched = 1;
     for stored in &edge.label()[1..] {
@@ -140,13 +144,13 @@ impl<K: RadixKey + ?Sized> Walk<K::Owned> for IterWalk<'_, K> {
   }
 
   #[inline]
-  fn is_before(&mut self, other: &K::Owned) -> bool {
+  fn is_before(&mut self, other: &K::Stored) -> bool {
     let next = self.0.peek();
     next.is_some_and(|next| K::compare(other, next.clone()).is_gt())
   }
 
-  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
-    Label::collect(self.0.by_ref().map(K::to_owned), alloc.clone())
+  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<K::Stored, A>, NoRoom> {
+    Label::collect(self.0.by_ref().map(K::to_stored), alloc.clone())
   }
 }
 
@@ -188,7 +192,7 @@ pub(super) fn find<C: Component, P: Counter, V, A: Allocator>(
   };
   let edge = &node.edges()[i];
   let matched = key.follow(edge);
-  if matched == edge.label().len() {
+  if matched == edge.label_len() {
     match edge.target() {
       Target::Node(_) => Step::Down(i),
       Target::Value(_) if key.is_done() => Step::Leaf(i),
@@ -203,13 +207,13 @@ pub(super) fn find<C: Component, P: Counter, V, A: Allocator>(
 
 /// A key in one form or the other, where two keys must have the same type.
 pub(crate) enum AnyWalk<'k, K: RadixKey + ?Sized> {
-  Slice(SliceWalk<'k, K::Owned>),
+  Slice(SliceWalk<'k, K::Stored>),
   Iter(IterWalk<'k, K>),
 }
 
 impl<'k, K: RadixKey + ?Sized> AnyWalk<'k, K> {
   pub(crate) fn new(key: &'k K) -> Self {
-    match key.as_owned() {
+    match key.as_stored() {
       Some(components) => Self::Slice(SliceWalk::new(components)),
       None => Self::Iter(IterWalk::new(key)),
     }
@@ -225,15 +229,15 @@ macro_rules! either {
   };
 }
 
-impl<K: RadixKey + ?Sized> Walk<K::Owned> for AnyWalk<'_, K> {
+impl<K: RadixKey + ?Sized> Walk<K::Stored> for AnyWalk<'_, K> {
   fn search<P: Counter, V, A: Allocator>(
     &mut self,
-    node: Node<'_, P, K::Owned, V, A>,
+    node: Node<'_, P, K::Stored, V, A>,
   ) -> Option<Result<usize, usize>> {
     either!(self, key => key.search(node))
   }
 
-  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Owned, V, A>) -> usize {
+  fn follow<P: Counter, V, A: Allocator>(&mut self, edge: &Edge<P, K::Stored, V, A>) -> usize {
     either!(self, key => key.follow(edge))
   }
 
@@ -241,11 +245,11 @@ impl<K: RadixKey + ?Sized> Walk<K::Owned> for AnyWalk<'_, K> {
     either!(self, key => key.is_done())
   }
 
-  fn is_before(&mut self, other: &K::Owned) -> bool {
+  fn is_before(&mut self, other: &K::Stored) -> bool {
     either!(self, key => key.is_before(other))
   }
 
-  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<K::Owned, A>, NoRoom> {
+  fn rest<A: SharedAllocator>(&mut self, alloc: &A) -> Result<Label<K::Stored, A>, NoRoom> {
     either!(self, key => key.rest(alloc))
   }
 }

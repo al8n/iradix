@@ -288,6 +288,93 @@ fn a_comparison_does_not_need_stack_for_the_depth() {
   });
 }
 
+#[test]
+fn each_side_kind_looks_up_only_its_own_beginnings() {
+  let n: u32 = if cfg!(miri) { 200 } else { 100_000 };
+  let mut marks = unsync::Radix::new();
+  marks.insert(&[Counted(0)], u32::MAX);
+  marks.insert(&[Counted(1)], u32::MAX - 1);
+  for i in 0..n {
+    marks.insert(&[Counted(0), Counted(i)], i);
+  }
+
+  fn build<V: Clone>(kind: usize, tag: u32, mk: impl Fn(u32) -> V) -> unsync::Radix<Counted, V> {
+    let mut trie = unsync::Radix::new();
+    // Keeps a root node with an unrelated edge so `[Counted(0)]` exercises
+    // nothing, a value, the inside of a label, and a node below the root.
+    trie.insert(&[Counted(2)], mk(0));
+    match kind {
+      0 => {} // nothing
+      1 => {
+        trie.insert(&[Counted(0)], mk(tag));
+      } // value
+      2 => {
+        trie.insert(&[Counted(0), Counted(42), Counted(7)], mk(tag));
+      } // inside of a label (first = 42)
+      3 => {
+        trie.insert(&[Counted(0), Counted(99), Counted(7)], mk(tag));
+      } // inside of a label (first = 99)
+      4 => {
+        trie.insert(&[Counted(0), Counted(42)], mk(tag));
+        trie.insert(&[Counted(0), Counted(43)], mk(tag));
+      } // node
+      _ => unreachable!(),
+    }
+    trie
+  }
+
+  fn run<V: Clone>(marks: &unsync::Radix<Counted, u32>, mk: impl Fn(u32) -> V) {
+    let candidates = [42u32, 43, 99];
+    for old_kind in 0..5 {
+      for new_kind in 0..5 {
+        let old = build(old_kind, 1, &mk);
+        let new = build(new_kind, 2, &mk);
+        let mut expected = vec![];
+        if !new.shares_prefix(&old, &[Counted(0)]) {
+          expected.push(u32::MAX);
+        }
+        if !new.shares_prefix(&old, &[Counted(1)]) {
+          expected.push(u32::MAX - 1);
+        }
+        for c in candidates {
+          if !new.shares_prefix(&old, &[Counted(0), Counted(c)]) {
+            expected.push(c);
+          }
+        }
+        expected.sort();
+
+        COMPARISONS.set(0);
+        let mut called = vec![];
+        new.for_each_changed(&old, marks, |&mark| called.push(mark));
+        let comparisons = COMPARISONS.get();
+        called.sort();
+        assert_eq!(called, expected, "old={old_kind}, new={new_kind}");
+        assert!(
+          comparisons < 200,
+          "old={old_kind}, new={new_kind}: {comparisons} comparisons"
+        );
+      }
+    }
+  }
+
+  run(&marks, |v| v);
+  run(&marks, Box::new);
+
+  // Also verify the fallback when a side has more beginnings than there are marks.
+  let mut few_marks = unsync::Radix::new();
+  few_marks.insert(&[Counted(0), Counted(3)], 3u32);
+  few_marks.insert(&[Counted(0), Counted(7)], 7u32);
+  let old = unsync::Radix::<Counted, u32>::new();
+  let mut new = unsync::Radix::new();
+  for i in 0..20 {
+    new.insert(&[Counted(0), Counted(i)], i);
+  }
+  let mut called = vec![];
+  new.for_each_changed(&old, &few_marks, |&m| called.push(m));
+  called.sort();
+  assert_eq!(called, [3, 7]);
+}
+
 /// The marks can be a transaction that is still open.
 #[test]
 fn a_transaction_can_hold_the_marks() {

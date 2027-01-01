@@ -2,13 +2,13 @@ use super::*;
 use std::{boxed::Box, string::String, vec, vec::Vec};
 
 /// Walks `key` and turns each borrowed component into its owned form via
-/// [`RadixKey::to_owned`] — the same shape the trie uses on `insert` — collecting the
+/// [`RadixKey::to_stored`] — the same shape the trie uses on `insert` — collecting the
 /// owned components in walk order.
-fn collect<K>(key: &K) -> Vec<K::Owned>
+fn collect<K>(key: &K) -> Vec<K::Stored>
 where
   K: RadixKey + ?Sized,
 {
-  key.components().map(K::to_owned).collect()
+  key.components().map(K::to_stored).collect()
 }
 
 #[test]
@@ -30,12 +30,12 @@ fn str_components_are_its_bytes() {
   assert_eq!(collect(key), Utf8::slice(key));
 }
 
-/// `as_owned` gives what `components` gives one by one.
+/// `as_stored` gives what `components` gives one by one.
 #[test]
 fn both_forms_of_a_key_are_the_same() {
   fn check<K: RadixKey + ?Sized>(key: &K) {
-    let components: Vec<K::Owned> = key.components().map(K::to_owned).collect();
-    assert!(key.as_owned().expect("side by side") == components);
+    let components: Vec<K::Stored> = key.components().map(K::to_stored).collect();
+    assert!(key.as_stored().expect("side by side") == components);
   }
   check(b"abc".as_slice());
   check(&b"abc".to_vec());
@@ -60,10 +60,10 @@ fn both_forms_of_a_key_are_the_same() {
   }
 
   // Components that do not lie side by side.
-  assert!(5u32.as_owned().is_none());
-  assert!(BorrowedKey::<_, String>::new(&["a"]).as_owned().is_none());
+  assert!(5u32.as_stored().is_none());
+  assert!(BorrowedKey::<_, String>::new(&["a"]).as_stored().is_none());
   #[cfg(feature = "std")]
-  assert!(std::path::Path::new("a/b").as_owned().is_none());
+  assert!(std::path::Path::new("a/b").as_stored().is_none());
 }
 
 #[test]
@@ -187,19 +187,19 @@ fn path_leading_dot_and_parent_dir_are_preserved() {
 
 #[test]
 fn walk_is_borrowed_and_to_owned_matches_compare() {
-  // The walk yields borrowed components; `to_owned` produces the stored form, and
-  // `compare(&to_owned(c), c)` must be `Equal` (the Consistency contract) for every
+  // The walk yields borrowed components; `to_stored` produces the stored form, and
+  // `compare(&to_stored(c), c)` must be `Equal` (the Consistency contract) for every
   // component. Check it component-by-component for a slice key (borrowed `&C`).
   let key: &[u8] = b"abc";
   for c in key.components() {
-    let owned = <[u8] as RadixKey>::to_owned(c);
+    let owned = <[u8] as RadixKey>::to_stored(c);
     assert_eq!(
       <[u8] as RadixKey>::compare(&owned, c),
       core::cmp::Ordering::Equal
     );
   }
   // `compare` orders a stored owned component against a walked one the same way
-  // `Owned: Ord` orders two stored components.
+  // `Stored: Ord` orders two stored components.
   assert_eq!(
     <[u8] as RadixKey>::compare(&1u8, &2u8),
     core::cmp::Ordering::Less
@@ -220,19 +220,19 @@ fn path_walk_yields_borrowed_components_and_compare_bridges_osstr() {
   };
 
   // `<Path as RadixKey>::Component<'_>` is a *borrowed* `std::path::Component` — the
-  // walk is allocation-free; nothing is turned into an `OsString` until `to_owned`.
+  // walk is allocation-free; nothing is turned into an `OsString` until `to_stored`.
   let path = Path::new("a/b");
   let walked: Vec<Component<'_>> = path.components().collect();
   assert_eq!(walked.len(), 2);
 
-  // `to_owned` is the sole allocation (the stored `OsString`), and `compare` bridges a
+  // `to_stored` is the sole allocation (the stored `OsString`), and `compare` bridges a
   // stored `OsString` against a walked `Component` through their common `OsStr`, so it
   // agrees with `OsString`'s `Ord` (stored-vs-stored) on the same components.
   for c in path.components() {
-    let owned: OsString = <Path as RadixKey>::to_owned(c);
+    let owned: OsString = <Path as RadixKey>::to_stored(c);
     assert_eq!(<Path as RadixKey>::compare(&owned, c), Ordering::Equal);
   }
-  let a: OsString = <Path as RadixKey>::to_owned(Path::new("a").components().next().unwrap());
+  let a: OsString = <Path as RadixKey>::to_stored(Path::new("a").components().next().unwrap());
   let b_component = Path::new("b").components().next().unwrap();
   assert_eq!(
     <Path as RadixKey>::compare(&a, b_component),
@@ -275,8 +275,8 @@ fn allocator_backed_sequences_are_keys() {
 
 /// Walks a sized key without auto-deref coercion so wrapper impls (`&K`, `&mut K`,
 /// `Cow`, `Box`, `Rc`, `Arc`) are exercised directly.
-fn collect_sized<K: RadixKey>(key: &K) -> Vec<K::Owned> {
-  key.components().map(K::to_owned).collect()
+fn collect_sized<K: RadixKey>(key: &K) -> Vec<K::Stored> {
+  key.components().map(K::to_stored).collect()
 }
 
 #[test]

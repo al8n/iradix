@@ -145,7 +145,7 @@ where
     let mut node = self;
     while let Some(found) = key.search(node) {
       let edge = &node.edges()[found.ok()?];
-      if key.follow(edge) < edge.label().len() {
+      if key.follow(edge) < edge.label_len() {
         return None;
       }
       match edge.target() {

@@ -103,6 +103,10 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     &self.label
   }
 
+  pub(crate) fn label_len(&self) -> usize {
+    self.label.len()
+  }
+
   /// Labels are compared one component after the other here.
   pub(crate) fn word(&self) -> Option<u128> {
     None
@@ -475,7 +479,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
 
   pub(crate) fn search<K>(self, first: K::Component<'_>) -> Result<usize, usize>
   where
-    K: RadixKey<Owned = C> + ?Sized,
+    K: RadixKey<Stored = C> + ?Sized,
   {
     self.search_by(|stored| K::compare(stored, first.clone()))
   }
