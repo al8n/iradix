@@ -25,7 +25,7 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
   `A: Allocator + ?Sized`).
 - `Utf8`, a byte of a string, and `Component`, which is every type that is `Ord + Clone`
   and `Utf8`.
-- `RadixKey::as_owned`: a key type whose components lie side by side can say so, and a
+- `RadixKey::as_stored`: a key type whose components lie side by side can say so, and a
   trie then compares whole labels at once. All built-in keys of that kind do.
 - `values_range`, a `range` without the keys, and `first_value` and `last_value`, which
   allocate nothing.
@@ -41,8 +41,10 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
   of strings is a `Radix<Utf8, V>` now. It is in the same order, and it gives its keys
   back as `String`s: `iter`, `keys`, `range`, `walk_prefix`, `walk_path`, `minimum` and
   `maximum` do. `[char]` and `Vec<char>` keys still have a `Radix<char, V>`.
-- **BREAKING:** `RadixKey::Owned` is bound by `Component` instead of `Ord + Clone`. An
-  implementation stays as it is.
+- **BREAKING:** `RadixKey::Owned` is renamed to `RadixKey::Stored` (and bound by
+  `Component` instead of `Ord + Clone`), `RadixKey::to_owned` is renamed to
+  `RadixKey::to_stored`, and contiguous slice access is `RadixKey::as_stored`, so
+  importing `RadixKey` does not collide with `ToOwned::to_owned` from the prelude.
 - **BREAKING:** `sync::Txn::allocator`, `len` and `is_empty` are no longer `const`: they
   are those of the `Radix` in it.
 - **BREAKING:** Every iterator goes from both ends, so there is none for the opposite
@@ -80,9 +82,10 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
   once, in a list of 16 or in a table of 256, and nothing else of the node is read on the
   way. An edge with a label of up to 16 bytes takes 32 bytes. A node keeps its room when
   it loses edges.
-- A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it,
-  and its entry needs no block of its own. `upsert_with` copies such a value for the
-  closure, so there a closure that panics changes nothing.
+- A value that is an integer or a float of at most 64 bits, a `bool`, a `char` or `()`
+  lies in the edge that leads to it, and its entry needs no block of its own.
+  `upsert_with` copies such a value for the closure, so there a closure that panics
+  changes nothing.
 - Everything that can fail in an edit comes before the first change, the allocator's
   calls too.
 - `sync::Radix::new` and `new_in` are `const` in every build, and `Txn::commit` asks for
@@ -92,6 +95,9 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
 
 ### Removed
 
+- **BREAKING:** `Ancestors::as_slice` and `PathEntries::as_slice` are removed so future
+  releases can yield ancestors lazily without breaking the API; use `.collect()` where a
+  slice is needed.
 - **BREAKING:** The feature `watch` is gone, and with it `future`, `tokio` and
   `smol`. Whether somebody has to be woken is known where versions are published,
   not in the trie: a node can be part of two published versions, or come back.

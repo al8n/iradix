@@ -15,9 +15,10 @@ its replacement.
    `maximum`.
 4. Replace the removed `watch` / `future` / `tokio` / `smol` features with `ptr_eq`,
    `shares_prefix`, and `for_each_changed`.
-5. Update any generic code assuming `RadixKey::Owned: Ord + Clone` to `Component` if it
-   should accept `Utf8`, and drop `const` expectations on `sync::Txn::{allocator, len,
-   is_empty}`.
+5. Rename `RadixKey::Owned` / `to_owned` to `RadixKey::Stored` / `to_stored`, update any
+   generic code assuming `RadixKey::Stored: Ord + Clone` to `Component` if it should
+   accept `Utf8`, replace `Ancestors::as_slice` / `PathEntries::as_slice` with
+   `.collect()`, and drop `const` expectations on `sync::Txn::{allocator, len, is_empty}`.
 
 ---
 
@@ -88,7 +89,9 @@ A>`. In 0.6, they return a dedicated `Iter<'_, C, V, A>` that implements
 `next_back_ref()`.
 
 If your code named the return type of `iter()`, change `Range<'a, C, V, A>` to
-`Iter<'a, C, V, A>`.
+`Iter<'a, C, V, A>`. `Ancestors::as_slice()` and `PathEntries::as_slice()` have also been
+removed so ancestor iterators can be made lazy later; use `.collect::<Vec<_>>()` if you
+need a slice.
 
 ### Zero-copy lending and reusable `Scratch` scans (new in 0.6)
 
@@ -235,14 +238,16 @@ In 0.6:
 
 ---
 
-## 6. `RadixKey` trait updates (`Component` and `as_owned`)
+## 6. `RadixKey` trait updates (`Stored`, `Component`, and `as_stored`)
 
-- `RadixKey::Owned` is now bound by [`Component`] instead of `Ord + Clone`. `Component` is
-  sealed and automatically implemented for every `T: Ord + Clone` as well as `Utf8`.
-  Existing concrete `RadixKey` implementations continue to compile unchanged; generic code
-  over `C: Ord + Clone` should widen its bound to `C: Component` if it wants to support
-  `Radix<Utf8, V>` as well.
-- `RadixKey::as_owned(&self) -> Option<&[Self::Owned]>` was added with a default
+- `RadixKey::Owned` is renamed to `RadixKey::Stored`, and `RadixKey::to_owned` is renamed
+  to `RadixKey::to_stored`, so importing `RadixKey` does not collide with
+  `ToOwned::to_owned` from the standard prelude (e.g. `.map(str::to_owned)`).
+- `RadixKey::Stored` is now bound by [`Component`] instead of `Ord + Clone`. `Component`
+  is sealed and automatically implemented for every `T: Ord + Clone` as well as `Utf8`.
+  Generic code over `C: Ord + Clone` should widen its bound to `C: Component` if it wants
+  to support `Radix<Utf8, V>` as well.
+- `RadixKey::as_stored(&self) -> Option<&[Self::Stored]>` was added with a default
   implementation returning `None`. Custom contiguous slice-backed keys can override it to
   enable whole-label comparisons during walks and inserts.
 

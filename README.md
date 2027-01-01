@@ -32,8 +32,8 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
 ## Highlights
 
 - **Bring-your-own-key.** [`RadixKey`] walks a key into components. A walk yields a
-  **borrowed** `Component<'a>` and the trie stores an **owned** `Owned` (the trie's
-  component type `C`); `to_owned` produces the owned form on `insert`, and `compare`
+  **borrowed** `Component<'a>` and the trie stores an **owned** `Stored` (the trie's
+  component type `C`); `to_stored` produces the stored form on `insert`, and `compare`
   orders a stored owned component against a walked borrowed one on descent. Each type
   keys on its natural element: sequences `[C]` / `Vec<C, A>` / `[C; N]` walk
   `&C` / store `C`; `str` / `String` → `Utf8`; byte-addressed `OsStr` / `OsString` /
@@ -50,7 +50,7 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
   borrows `&C` and a `Path` yields borrowed components). Storing components
   can allocate inside the component itself, as for an `OsString` in a path key. Every query accepts a key implementing
-  `RadixKey<Owned = C>`, and `C` can be any type that is `Ord + Clone`.
+  `RadixKey<Stored = C>`, and `C` can be any type that is `Ord + Clone`.
 - **Strings are strings.** A `Radix<Utf8, V>` takes `&str` keys, is sorted as `str` is,
   and gives its keys back as `String`s. [`Utf8`] is a byte of a string, so a trie of
   strings stays apart from one of other bytes.
@@ -64,8 +64,9 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
   `commit()` finishes it.
 - **Path-compressed, ordered.** A node is one block of memory with its edges in it, in
   the order of their first components. A byte is found at once, in a short list or in a
-  table, and another component by binary search. No hashing. A number, a `bool`, a `char`
-  or `()` as value lies in the edge that leads to it, and any other value in a node.
+  table, and another component by binary search. No hashing. An integer or a float of at
+  most 64 bits, a `bool`, a `char` or `()` as value lies in the edge that leads to it, and
+  any other value in a node.
 - **Prefix queries.** Inclusive [`get_ancestor`] (longest covered prefix),
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`
@@ -221,13 +222,17 @@ build with at least `alloc`.
 ## Limits
 
 - Keys can be nested to any depth. No operation takes more of the stack for a deep trie.
+- A label has at most 2³¹ − 1 components, and a key that needs a longer one panics, in
+  the `try_` functions too.
 - A node has its edges in one block. So an edit under a snapshot copies all edges of each
-  node on its way, 32 bytes for each, and counts one more link to each child. That is
-  little for most nodes, and about 8 KiB for one with an edge for every byte, such as the
-  root of a trie of random keys. A batch of edits pays it once.
+  node on its way, 32 bytes for each, and counts one more link to each child. A copy of a
+  node copies each label of more than 16 bytes as well. That is little for most nodes, and
+  about 8 KiB for one with an edge for every byte, such as the root of a trie of random
+  keys. A batch of edits pays it once.
 - A node does not give room back when it loses edges.
-- A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it.
-  Any other value, an `Arc` too, has a block of its own.
+- A value that is an integer or a float of at most 64 bits, a `bool`, a `char` or `()`
+  lies in the edge that leads to it. Any other value, an `Arc` too, has a block of its
+  own.
 
 ## Panic safety
 
