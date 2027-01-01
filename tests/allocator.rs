@@ -584,13 +584,15 @@ enum Removal {
   DeleteExact,
   Remove,
   Upsert,
+  TryUpsert,
   Unwind,
 }
 
-const REMOVALS: [Removal; 4] = [
+const REMOVALS: [Removal; 5] = [
   Removal::DeleteExact,
   Removal::Remove,
   Removal::Upsert,
+  Removal::TryUpsert,
   Removal::Unwind,
 ];
 
@@ -603,6 +605,13 @@ macro_rules! remove_entry {
         assert_eq!(old, Some($value));
         None
       }),
+      Removal::TryUpsert => {
+        let result = $tree.try_upsert_with($key, |old| {
+          assert_eq!(old, Some($value));
+          None
+        });
+        assert_eq!(result, Ok(()));
+      }
       Removal::Unwind => expect_panic(|| $tree.upsert_with($key, |_| panic!("callback"))),
     }
   };
@@ -1510,4 +1519,110 @@ fn removing_the_last_entry_under_a_snapshot_needs_no_room() {
   check!(unsync, Box<usize>, Box::new);
   check!(sync, usize, core::convert::identity);
   check!(sync, Box<usize>, Box::new);
+}
+
+/// What an [`Arena`] does when somebody asks for a block.
+#[derive(Clone, Copy)]
+enum Answer {
+  Block,
+  Error,
+  Panic,
+}
+
+/// Gives the same answer until there is another one in the cell.
+struct Arena<'a>(&'a Cell<Answer>);
+
+// SAFETY: It forwards to System, which knows nothing of the answer. It can unwind, which the
+// trait forbids: no trie may be left behind then that is not right.
+unsafe impl Allocator for Arena<'_> {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    match self.0.get() {
+      Answer::Block => System.allocate(layout),
+      Answer::Error => Err(AllocError),
+      Answer::Panic => panic!("allocation"),
+    }
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: The caller returns a live System allocation with its layout.
+    unsafe { System.deallocate(ptr, layout) }
+  }
+}
+
+/// Without the value at `users`, the edge to it takes over the one below. Their labels need a
+/// buffer then, for which a full arena has no room. An update needs none.
+#[test]
+fn a_value_can_change_in_a_full_arena() {
+  macro_rules! check {
+    ($mod:ident) => {{
+      let answer = Cell::new(Answer::Block);
+      let arena = Arena(&answer);
+      let mut trie = $mod::Radix::<u8, Box<usize>, _>::new_in(&arena);
+      trie.insert(b"users", Box::new(1));
+      trie.insert(b"users/alice/settings", Box::new(7));
+
+      answer.set(Answer::Error);
+      let next = |old: Option<Box<usize>>| old.map(|number| Box::new(*number + 1));
+      trie.upsert_with(b"users", next);
+      assert_eq!(trie.get(b"users"), Some(&Box::new(2)));
+      assert_eq!(trie.try_upsert_with(b"users", next), Ok(()));
+      assert_eq!(trie.get(b"users"), Some(&Box::new(3)));
+
+      let mut seen = None;
+      let result = trie.try_upsert_with(b"users", |old| {
+        seen = old;
+        None
+      });
+      assert_eq!((result, seen), (Err(AllocError), Some(Box::new(3))));
+      assert_eq!((trie.len(), trie.get(b"users")), (2, Some(&Box::new(3))));
+
+      answer.set(Answer::Block);
+      assert_eq!(trie.try_upsert_with(b"users", |_| None), Ok(()));
+      assert_eq!((trie.len(), trie.get(b"users")), (1, None));
+      assert_eq!(trie.get(b"users/alice/settings"), Some(&Box::new(7)));
+    }};
+  }
+
+  check!(unsync);
+  check!(sync);
+}
+
+/// The closure has had the value, and there is no room for the removal. No right trie could
+/// be left, not even for somebody who catches the panic.
+#[test]
+fn a_removal_that_cannot_be_finished_ends_the_process() {
+  const NAME: &str = "a_removal_that_cannot_be_finished_ends_the_process";
+  const ANSWER: &str = "IRADIX_TEST_ANSWER";
+  if cfg!(miri) {
+    // It cannot start a process.
+    return;
+  }
+
+  if let Ok(name) = std::env::var(ANSWER) {
+    // This is the process that ends.
+    let answer = Cell::new(Answer::Block);
+    let arena = Arena(&answer);
+    let mut trie = unsync::Radix::<u8, Box<usize>, _>::new_in(&arena);
+    trie.insert(b"users", Box::new(1));
+    trie.insert(b"users/alice/settings", Box::new(7));
+    answer.set(if name == "error" {
+      Answer::Error
+    } else {
+      Answer::Panic
+    });
+    let edit = AssertUnwindSafe(|| trie.upsert_with(b"users", |_| None));
+    let _ = catch_unwind(edit);
+    return;
+  }
+
+  for name in ["error", "panic"] {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+      .args([NAME, "--exact"])
+      .env(ANSWER, name)
+      .output()
+      .unwrap();
+    // It has not come to the end of this test, and the test has not failed there.
+    let code = child.status.code();
+    assert!(!matches!(code, Some(0 | 101)), "{name}: {child:?}");
+  }
 }

@@ -305,12 +305,15 @@ fn an_edge_is_split_and_joined_again() {
         }
         drop(copy);
 
-        // Back to what it was.
-        node.reserve_label(0, len - n).unwrap();
-        let allocations = alloc.allocations();
+        // Back to what it was. Perhaps the first half has kept the room for that.
         let below = usize::from(other == Some(0));
+        let edge = &node.node().edges()[0];
+        let low = &edge.child().unwrap().node().edges()[below];
+        let room = edge.room_for(low, &alloc).unwrap();
+        assert_eq!(room.is_some(), len > 16 && (n <= 16 || len > 2 * n));
+        let allocations = alloc.allocations();
         let low = node.child_mut(0).take_edge(below, &alloc);
-        drop(node.join_edge(0, low));
+        drop(node.join_edge(0, low, room));
         assert_eq!(alloc.allocations(), allocations);
         let edge = &node.node().edges()[0];
         assert_eq!(edge.label(), &key[..len]);
@@ -393,7 +396,6 @@ fn wrong_arguments_are_refused() {
   refuses(&|node| {
     let _ = node.child_mut(2);
   });
-  refuses(&|node| node.reserve_label(2, 1).unwrap());
   refuses(&|node| drop(node.split_edge(2, 1, None, 1, &alloc)));
   // There is a plain value behind each of the edges, and no node.
   for i in [0, 2] {
@@ -409,8 +411,12 @@ fn wrong_arguments_are_refused() {
   for n in [0, 3, 4] {
     refuses(&|node| drop(node.split_edge(1, n, None, 1, &alloc)));
   }
-  // There is room for 16 components, and no more has been made.
-  refuses(&|node| drop(node.join_edge(1, leaf(&[b'g'; 14]))));
+  // There is room for 16 components. No more has been made, or not enough.
+  refuses(&|node| drop(node.join_edge(1, leaf(&[b'g'; 14]), None)));
+  refuses(&|node| {
+    let room = Label::with_room(32, &alloc).unwrap();
+    drop(node.join_edge(1, leaf(&[b'g'; 30]), Some(room)));
+  });
   for change in [2, 3] {
     refuses(&|node| drop(node.copy(None, Change::Cut(change), &alloc)));
     refuses(&|node| drop(node.copy(None, Change::Put(change, leaf(b"x")), &alloc)));
@@ -430,9 +436,8 @@ fn wrong_arguments_are_refused() {
   refuses(&|node| {
     let _ = node.replace_value(Some(1));
   });
-  refuses(&|node| node.reserve_label(0, 1).unwrap());
   refuses(&|node| drop(node.split_edge(1, 1, None, 1, &alloc)));
-  refuses(&|node| drop(node.join_edge(1, leaf(b"g"))));
+  refuses(&|node| drop(node.join_edge(1, leaf(b"g"), None)));
   refuses(&|node| {
     let _ = node.replace_leaf(0, 1);
   });

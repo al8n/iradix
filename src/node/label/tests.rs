@@ -50,33 +50,74 @@ fn components_are_in_the_edge_or_in_a_buffer() {
   assert_eq!(Parts::<[u64; 5]>::INLINE, 1);
 }
 
+/// Joins a label of `len` components, which has room for `room` of them, and one of `more`.
+/// If this needs an allocation, that fails once, and nothing has changed then.
+fn check_join<C>(
+  (len, room, more): (usize, usize, usize),
+  make: &impl Fn(usize) -> C,
+  id: &impl Fn(&C) -> usize,
+) {
+  let alloc = BigAlloc::default();
+  let parts = |range: Range<usize>, room| {
+    let mut label = Label::with_room(room, &alloc).unwrap();
+    label.fill(&mut range.map(make));
+    label.into_parts().0
+  };
+  let (mut up, mut low) = (parts(0..len, room), parts(len..len + more, more));
+  up.set_mark(true);
+  let (start, live) = (up.start(), alloc.live());
+
+  let grows = len + more > room;
+  alloc.set_room(Some(0));
+  assert_eq!(Label::room_for(&up, &low, &alloc).is_err(), grows);
+  alloc.set_room(None);
+  let mut new = Label::room_for(&up, &low, &alloc).unwrap();
+  assert_eq!(new.is_some(), grows);
+  assert_eq!((up.start(), up.len(), low.len()), (start, len, more));
+
+  // SAFETY: All of them have come from this allocator.
+  unsafe { Label::join(&mut up, &mut low, new.as_mut()) };
+  assert!(up.as_slice().iter().map(id).eq(0..len + more));
+  assert!(up.mark(), "it belongs to the edge");
+  assert!(up.suits(len + more));
+  assert_eq!(up.room(), if grows { len + more } else { room });
+  // Nothing has been freed yet.
+  assert_eq!(alloc.live(), live + usize::from(grows));
+  assert!(low.as_slice().is_empty());
+  assert!(new.as_ref().is_none_or(|old| old.is_empty()));
+  // SAFETY: The labels have come from this allocator.
+  let labels = unsafe { [up, low].map(|parts| Label::from_parts(parts, &alloc)) };
+  drop((labels, new));
+  alloc.assert_empty();
+}
+
+fn check_joins<C>(make: impl Fn(usize) -> C, id: impl Fn(&C) -> usize) {
+  let inline = Parts::<C>::INLINE;
+  let long = inline + 1;
+  for (len, room) in [
+    (0, inline),
+    (1, inline),
+    (inline, inline),
+    (long, long),
+    (long, 2 * long),
+  ] {
+    for more in [1, room - len, room - len + 1, 40] {
+      check_join((len, room, more), &make, &id);
+    }
+  }
+}
+
 #[test]
 fn only_a_label_that_grows_needs_a_buffer() {
-  for (len, more) in [(0, 1), (0, 2), (1, 1), (4, 3)] {
-    let alloc = BigAlloc::default();
-    let drops = Cell::new(0);
-    let parts = |range: Range<usize>| {
-      let components = range.map(|i| Tracked::new(i, &drops, None));
-      Label::collect(components, &alloc).unwrap()
-    };
-    let mut label = parts(0..len);
-    let (mut tail, _) = parts(len..len + more).into_parts();
-    let blocks = alloc.live();
-    for _ in 0..2 {
-      // SAFETY: The label has come from this allocator.
-      unsafe { label.parts.reserve(more, &alloc) }.unwrap();
-    }
-    let grew = len + more > Parts::<Tracked<'_>>::INLINE;
-    assert_eq!(alloc.live(), blocks + usize::from(grew && len <= 1));
-    label.parts.append(&mut tail, 0);
-    assert!(label.iter().map(|item| item.id).eq(0..len + more));
-    assert!(tail.as_slice().is_empty());
-    assert_eq!(drops.get(), 0);
-    // SAFETY: The parts have come from a label with this allocator.
-    drop((label, unsafe { Label::from_parts(tail, &alloc) }));
-    assert_eq!(drops.get(), len + more);
-    alloc.assert_empty();
-  }
+  check_joins(|i| i as u8, |byte| usize::from(*byte));
+  check_joins(|i| i as u32, |number| *number as usize);
+  let (made, drops) = (Cell::new(0), Cell::new(0));
+  let make = |id| {
+    made.set(made.get() + 1);
+    Tracked::new(id, &drops, None)
+  };
+  check_joins(make, |item| item.id);
+  assert_eq!(drops.get(), made.get());
 }
 
 /// Cuts a label of `len` components at `at`, which has room for `room` of them. Every

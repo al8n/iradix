@@ -29,7 +29,8 @@ thread_local! {
   /// The steps left until the action runs. 0: there is none.
   static STEPS: Cell<usize> = const { Cell::new(0) };
   static ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-  /// The allocations left until one finds no room. 0: there is room.
+  /// The allocations left until one finds no room, and no later one either. 0: there is
+  /// room. [`FULL`]: one has found none.
   static ROOM: Cell<usize> = const { Cell::new(0) };
   /// The deallocations left until one unwinds, when it has freed its memory. 0: none does.
   static FREES: Cell<usize> = const { Cell::new(0) };
@@ -37,6 +38,8 @@ thread_local! {
   /// The values, and the components with a destructor.
   static LIVE_ITEMS: Cell<usize> = const { Cell::new(0) };
 }
+
+const FULL: usize = usize::MAX;
 
 /// Runs `action` at the `at`-th step from here.
 fn arm(at: usize, action: impl FnOnce() + 'static) {
@@ -208,10 +211,13 @@ impl Clone for Alloc {
 unsafe impl Allocator for Alloc {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     step();
-    let left = ROOM.get();
-    ROOM.set(left.saturating_sub(1));
-    if left == 1 {
-      return Err(AllocError);
+    match ROOM.get() {
+      0 => {}
+      1 | FULL => {
+        ROOM.set(FULL);
+        return Err(AllocError);
+      }
+      left => ROOM.set(left - 1),
     }
     let block = Global.allocate(layout)?;
     LIVE_BLOCKS.set(LIVE_BLOCKS.get() + 1);
@@ -298,18 +304,23 @@ enum Op {
   Replace,
   /// An upsert that gives nothing back.
   TakeOut,
+  /// The same two with `try_upsert_with`.
+  TryReplace,
+  TryTakeOut,
   RemoveDescendants,
   DeletePrefix,
   DrainDescendants,
   DrainPrefix,
 }
 
-const OPS: [Op; 9] = [
+const OPS: [Op; 11] = [
   Op::Insert,
   Op::Remove,
   Op::DeleteExact,
   Op::Replace,
   Op::TakeOut,
+  Op::TryReplace,
+  Op::TryTakeOut,
   Op::RemoveDescendants,
   Op::DeletePrefix,
   Op::DrainDescendants,
@@ -345,15 +356,26 @@ fn edit<P: Counter, C: Letter, V: Stored>(
     Op::Insert => one(trie.insert(key, V::new(NEW))?),
     Op::Remove => one(trie.remove(key)?),
     Op::DeleteExact => some(usize::from(trie.delete_exact(key)?)),
-    Op::Replace | Op::TakeOut => {
+    Op::Replace | Op::TakeOut | Op::TryReplace | Op::TryTakeOut => {
+      let keeps = matches!(op, Op::Replace | Op::TryReplace);
+      let tries = matches!(op, Op::TryReplace | Op::TryTakeOut);
       let mut seen = None;
-      trie.upsert_with(key, |old| {
+      let f = |old: Option<V>| {
         step();
         seen = old.as_ref().map(V::get);
         drop(old);
         step();
-        (op == Op::Replace).then(|| V::new(NEW))
-      })?;
+        if !tries {
+          // A removal that fails from here on can end the process.
+          STEPS.set(0);
+        }
+        keeps.then(|| V::new(NEW))
+      };
+      if tries {
+        trie.try_upsert_with(key, f)?;
+      } else {
+        trie.upsert_with(key, f)?;
+      }
       (usize::from(seen.is_some()), seen.into_iter().collect())
     }
     Op::RemoveDescendants => some(trie.remove_descendants(key)?),
@@ -366,8 +388,8 @@ fn edit<P: Counter, C: Letter, V: Stored>(
 fn expected(op: Op, model: &mut Model, key: &[u8]) -> Outcome {
   let one = |value: Option<u32>| (usize::from(value.is_some()), value.into_iter().collect());
   match op {
-    Op::Insert | Op::Replace => one(model.insert(key.to_vec(), NEW)),
-    Op::Remove | Op::TakeOut => one(model.remove(key)),
+    Op::Insert | Op::Replace | Op::TryReplace => one(model.insert(key.to_vec(), NEW)),
+    Op::Remove | Op::TakeOut | Op::TryTakeOut => one(model.remove(key)),
     Op::DeleteExact => (usize::from(model.remove(key).is_some()), vec![]),
     _ => {
       let with_key = matches!(op, Op::DeletePrefix | Op::DrainPrefix);
@@ -392,6 +414,15 @@ enum Sharing {
   All,
   /// A snapshot shares all nodes but those on the way to this entry.
   AllBut(usize),
+}
+
+/// Whether the closure of this edit can get the value itself, and not a copy.
+fn can_lend<V>(op: Op, sharing: Sharing) -> bool {
+  let has_closure = matches!(
+    op,
+    Op::Replace | Op::TakeOut | Op::TryReplace | Op::TryTakeOut
+  );
+  has_closure && sharing != Sharing::All && !is_plain::<V>()
 }
 
 /// A trie, a snapshot of it, and its entries.
@@ -524,14 +555,11 @@ fn check_unwinding<C: Letter, V: Stored>() {
           assert_eq!(now, model);
         }
         Err(_) => {
-          // A value of the trie's own that the closure has had is gone. Of a plain one it
-          // has a copy.
+          // A value of the trie's own that the closure has had is gone.
           let mut without = before.clone();
           without.remove(place);
-          let is_lent =
-            matches!(op, Op::Replace | Op::TakeOut) && sharing != Sharing::All && !is_plain::<V>();
           assert!(
-            now == before || (is_lent && now == without),
+            now == before || (can_lend::<V>(op, sharing) && now == without),
             "{op:?} at {place:?} in {keys:?}, {sharing:?}, step {at}: {now:?}"
           );
         }
@@ -554,16 +582,21 @@ fn an_edit_that_unwinds_changes_nothing() {
 
 fn check_a_full_allocator<C: Letter, V: Stored>() {
   for_each_case(|keys, op, place, sharing| {
+    if op == Op::TakeOut {
+      // This can end the process. `TryTakeOut` is the same edit and does not.
+      return;
+    }
     let key = comps::<C>(place);
     for at in steps() {
       let (mut trie, snapshot, mut model) = world::<RcKind, C, V>(keys, sharing);
       let before = entries(&trie);
       ROOM.set(at);
       let result = edit(op, &mut trie, &key);
-      let was_full = ROOM.replace(0) == 0;
+      let was_full = ROOM.replace(0) == FULL;
       match result {
         Ok(outcome) => {
-          assert!(!was_full);
+          // A value that comes back needs no room, although that for a removal was asked for.
+          assert!(!was_full || (op == Op::TryReplace && can_lend::<V>(op, sharing)));
           assert_eq!(outcome, expected(op, &mut model, place));
           assert_eq!(entries(&trie), model);
         }
@@ -768,7 +801,12 @@ fn check_a_key_type_that_lies<C: Letter, V: Stored>() {
         6 => trie.delete_exact(walk).map(|_| ()),
         7 => {
           let keeps = random(2) == 0;
-          trie.upsert_with(walk, |_| keeps.then(|| V::new(2)))
+          let f = |_: Option<V>| keeps.then(|| V::new(2));
+          if random(2) == 0 {
+            trie.upsert_with(walk, f)
+          } else {
+            trie.try_upsert_with(walk, f)
+          }
         }
         8 => trie.remove_descendants(walk).map(|_| ()),
         _ => trie.drain_prefix(walk).map(|_| ()),
