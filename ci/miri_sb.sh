@@ -29,15 +29,16 @@ if [ "$(uname)" = "Linux" ]; then
   esac
 fi
 
-rustup toolchain install nightly --component miri
+rustup toolchain install nightly --no-self-update --component miri --component rust-src
 rustup override set nightly
-cargo miri setup
+cargo miri setup --target "$TARGET"
 
 # A backtrace for each panic that a test expects would take most of the time here.
 export RUST_BACKTRACE=0
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check"
 
-cargo miri test --all-targets --target "$TARGET"
+python3 -B ci/miri_run.py --selftest
+python3 -B ci/miri_run.py --package iradix --target "$TARGET"
 
 # Two threads that let go of the same nodes, in many orders.
 if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
