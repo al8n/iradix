@@ -18,8 +18,8 @@ on:
       - '**.md'
       - '**.txt'
   workflow_dispatch:
-  schedule: 
-    - cron: "0 1 1 * *"
+  schedule:
+    - cron: "0 5 5 * *"
 
 # A newer push to a pull request replaces the runs of the older one.
 concurrency:
@@ -57,10 +57,11 @@ jobs:
     - name: Package
       run: cargo package --list && cargo package
 
-  # Apply clippy lints
-  clippy:
-    name: clippy
+  # Lint and test every feature combination on each host OS.
+  host:
+    name: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os:
           - ubuntu-latest
@@ -72,8 +73,19 @@ jobs:
     - name: Install Rust
       # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
       run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+    - name: Cache cargo build and registry
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: host
+        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Install cargo-hack
-      run: cargo install cargo-hack
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-hack
+    - name: Run test
+      # `alloc` is mandatory; force it on so the powerset skips the
+      # uncompilable bare no-default-features combo.
+      run: cargo hack test --feature-powerset --features alloc
     - name: Apply clippy lints
       # `alloc` is mandatory (the trie's core types need the heap), so force it
       # on — otherwise cargo-hack tries the bare no-default-features combo, which
@@ -83,128 +95,58 @@ jobs:
       # Covers the tests, examples and benches, which `cargo hack` above does not check.
       run: cargo clippy --all-features --all-targets -- -D warnings
 
-  # Run tests on some extra platforms
+  # Build for extra cross-compilation targets in two packed groups.
   cross:
-    name: cross
+    name: cross-${{ matrix.group }}
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - aarch64-linux-android
-          - aarch64-unknown-linux-musl
-          - i686-linux-android
-          - x86_64-linux-android
-          - i686-pc-windows-gnu
-          - x86_64-pc-windows-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          - riscv64gc-unknown-linux-gnu
-          - wasm32-unknown-unknown
-          - wasm32-unknown-emscripten
-          - wasm32-wasip1
-          - wasm32-wasip1-threads
-          - wasm32-wasip2
+        include:
+          - group: native
+            targets: >-
+              aarch64-unknown-linux-gnu
+              aarch64-linux-android
+              aarch64-unknown-linux-musl
+              i686-linux-android
+              x86_64-linux-android
+              i686-unknown-linux-gnu
+              powerpc64-unknown-linux-gnu
+              riscv64gc-unknown-linux-gnu
+          - group: windows-wasm
+            targets: >-
+              i686-pc-windows-gnu
+              x86_64-pc-windows-gnu
+              wasm32-unknown-unknown
+              wasm32-unknown-emscripten
+              wasm32-wasip1
+              wasm32-wasip1-threads
+              wasm32-wasip2
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cross-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cross-
       - name: Install Rust
-        run: rustup update stable && rustup default stable
-      - name: cargo build --target ${{ matrix.target }}
-        run: |
-          rustup target add ${{ matrix.target }}
-          cargo build --target ${{ matrix.target }}
-
-  build:
-    name: build
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-    - uses: actions/checkout@v7
-    - name: Cache cargo build and registry
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-build-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - name: Install cargo-hack
-      run: cargo install cargo-hack
-    - name: Run build
-      # `alloc` is mandatory; force it on so the powerset skips the
-      # uncompilable bare no-default-features combo.
-      run: cargo hack build --feature-powerset --features alloc
-  
-  test:
-    name: test
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-    - uses: actions/checkout@v7
-    - name: Cache cargo build and registry
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-test-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - name: Install cargo-hack
-      run: cargo install cargo-hack
-    - name: Run test
-      # `alloc` is mandatory; force it on so the powerset skips the
-      # uncompilable bare no-default-features combo.
-      run: cargo hack test --feature-powerset --features alloc
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build cross targets (${{ matrix.group }})
+        shell: bash
+        run: bash ci/cross.sh ${{ matrix.targets }}
   
   sanitizer:
     name: sanitizer
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-sanitizer-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-sanitizer-
       - name: Install Rust
-        run: rustup update nightly && rustup default nightly
-      - name: Install rust-src
-        run: rustup component add rust-src
+        run: rustup update nightly --no-self-update && rustup default nightly && rustup component add rust-src
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ASAN / LSAN / MSAN / TSAN
         run: bash ci/sanitizer.sh
 
@@ -213,18 +155,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-loom-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-loom-
       - name: Install Rust
-        run: rustup update stable && rustup default stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: loom
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Every order of two threads
         env:
           RUSTFLAGS: --cfg loom
@@ -245,18 +182,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-valgrind-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-valgrind-
       - name: Install Rust
-        run: rustup update stable && rustup default stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: valgrind-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Valgrind
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
       # Invalid accesses, double frees and leaks, but no values that are not initialised.
@@ -324,16 +256,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install nightly --no-self-update --component miri --component rust-src && rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-
+          key: miri-tb-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Miri
         run: |
           bash ci/miri_tb.sh "${{ matrix.target }}"
@@ -360,62 +289,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install nightly --no-self-update --component miri --component rust-src && rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-
+          key: miri-sb-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Miri
         run: |
           bash ci/miri_sb.sh "${{ matrix.target }}"
-
-  coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-    needs:
-      - rustfmt
-      - clippy
-      - build
-      - cross
-      - test
-      - sanitizer
-      - loom
-      - valgrind
-      - miri-tb
-      - miri-sb
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup update nightly && rustup default nightly
-      - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-coverage-
-      - name: Run tarpaulin
-        env:
-          RUSTFLAGS: "--cfg tarpaulin"
-        run: cargo tarpaulin --all-features --engine llvm --run-types lib --run-types tests --run-types doctests --workspace --out xml
-      - name: Upload to codecov.io
-        # Skip when no token is configured so the job still passes; uploads
-        # resume automatically once CODECOV_TOKEN is set.
-        if: ${{ env.CODECOV_TOKEN != '' }}
-        uses: codecov/codecov-action@v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: ${{ github.repository }}
-          fail_ci_if_error: true
