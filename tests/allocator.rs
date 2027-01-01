@@ -1144,19 +1144,18 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(rvals.clone().count(), 4);
     assert_eq!(rvals.fold(0u32, |a, &v| a * 10 + v), 5321);
 
-    // `Ancestors` and `PathEntries`: `as_slice`, `Clone`, `DoubleEnded`, `ExactSize`, `nth`/`nth_back`.
+    // `Ancestors` and `PathEntries`: `Clone`, `DoubleEnded`, `ExactSize`, `nth`/`nth_back`.
     let mut anc = $tree.ancestors(LONG);
-    assert_eq!(anc.as_slice(), &[&1, &2, &3, &5]);
+    assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&1, &2, &3, &5]);
     let anc_clone = anc.clone();
     assert_eq!(anc.next(), Some(&1));
     assert_eq!(anc.next_back(), Some(&5));
-    assert_eq!(anc.as_slice(), &[&2, &3]);
+    assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&2, &3]);
     assert_eq!(anc.len(), 2);
     assert_eq!(anc_clone.len(), 4);
 
     let mut path = $tree.walk_path(LONG);
     assert_eq!(path.len(), 4);
-    assert_eq!(path.as_slice().len(), 4);
     let mut path_clone = path.clone();
     let (pk0, pv0) = path.next().unwrap();
     assert_eq!((pk0.as_slice(), *pv0), (b"a".as_slice(), 1));
@@ -1184,7 +1183,9 @@ macro_rules! check_iterators_in_custom_alloc {
     assert_eq!(pref.clone().rfold(0u32, |a, (_, &v)| a * 10 + v), 53);
     assert_eq!(pref.fold(0u32, |a, (_, &v)| a * 10 + v), 35);
 
-    let rrng = $tree.range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice()))).rev();
+    let rrng = $tree
+      .range::<[u8], _>((Included(b"ab".as_slice()), Excluded(b"abd".as_slice())))
+      .rev();
     assert_eq!(rrng.clone().count(), 3);
     assert_eq!(rrng.fold(0u32, |a, (_, &v)| a * 10 + v), 532);
 

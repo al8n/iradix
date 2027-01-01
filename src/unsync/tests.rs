@@ -2662,12 +2662,12 @@ fn iterator_trait_bounds_are_minimal() {
 }
 
 #[test]
-fn ancestors_and_path_entries_supertraits_and_as_slice() {
+fn ancestors_and_path_entries_supertraits() {
   let empty: Trie = Radix::new();
   let mut ea = empty.ancestors(b"abc".as_slice());
   assert_eq!(ea.len(), 0);
   assert_eq!(ea.size_hint(), (0, Some(0)));
-  assert!(ea.as_slice().is_empty());
+  assert!(ea.clone().collect::<Vec<_>>().is_empty());
   assert_eq!(ea.next(), None);
   assert_eq!(ea.next_back(), None);
   let zero = 0usize;
@@ -2683,7 +2683,7 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   let mut ep = empty.walk_path(b"abc".as_slice());
   assert_eq!(ep.len(), 0);
   assert_eq!(ep.size_hint(), (0, Some(0)));
-  assert!(ep.as_slice().is_empty());
+  assert!(ep.clone().collect::<Vec<_>>().is_empty());
   assert_eq!(ep.next(), None);
   assert_eq!(ep.next_back(), None);
   assert_eq!(ep.nth(usize::MAX), None);
@@ -2700,14 +2700,17 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   let mut anc = t.ancestors(b"abcdef".as_slice());
   assert_eq!(anc.len(), 6);
   assert_eq!(anc.size_hint(), (6, Some(6)));
-  assert_eq!(anc.as_slice(), &[&0, &1, &2, &3, &4, &5]);
+  assert_eq!(
+    anc.clone().collect::<Vec<_>>(),
+    vec![&0, &1, &2, &3, &4, &5]
+  );
   assert!(std::format!("{anc:?}").contains("Ancestors"));
 
   let mut anc_clone = anc.clone();
   assert_eq!(anc.next(), Some(&0));
-  assert_eq!(anc.as_slice(), &[&1, &2, &3, &4, &5]);
+  assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&1, &2, &3, &4, &5]);
   assert_eq!(anc.next_back(), Some(&5));
-  assert_eq!(anc.as_slice(), &[&1, &2, &3, &4]);
+  assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&1, &2, &3, &4]);
   assert_eq!(anc.len(), 4);
   assert_eq!(
     anc.clone().fold(Vec::new(), |mut a, &v| {
@@ -2726,9 +2729,9 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   assert_eq!(anc.clone().count(), 4);
   assert_eq!(anc.clone().last(), Some(&4));
   assert_eq!(anc.nth(1), Some(&2));
-  assert_eq!(anc.as_slice(), &[&3, &4]);
+  assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&3, &4]);
   assert_eq!(anc.nth_back(1), Some(&3));
-  assert!(anc.as_slice().is_empty());
+  assert!(anc.clone().collect::<Vec<_>>().is_empty());
   assert_eq!(anc.len(), 0);
   assert_eq!(anc.next(), None);
   assert_eq!(anc.next_back(), None);
@@ -2745,18 +2748,14 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   assert_eq!(path.len(), 6);
   assert_eq!(path.size_hint(), (6, Some(6)));
   assert_eq!(
-    path
-      .as_slice()
-      .iter()
-      .map(|(k, v)| (k.as_slice(), **v))
-      .collect::<Vec<_>>(),
+    path.clone().map(|(k, v)| (k, *v)).collect::<Vec<_>>(),
     vec![
-      (b"".as_slice(), 0),
-      (b"a".as_slice(), 1),
-      (b"ab".as_slice(), 2),
-      (b"abc".as_slice(), 3),
-      (b"abcd".as_slice(), 4),
-      (b"abcde".as_slice(), 5),
+      (bytes(b""), 0),
+      (bytes(b"a"), 1),
+      (bytes(b"ab"), 2),
+      (bytes(b"abc"), 3),
+      (bytes(b"abcd"), 4),
+      (bytes(b"abcde"), 5),
     ]
   );
   assert!(std::format!("{path:?}").contains("PathEntries"));
@@ -2766,7 +2765,7 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   assert_eq!(path.next_back(), Some((bytes(b"abcde"), &5)));
   assert_eq!(path.len(), 4);
   assert_eq!(
-    path.as_slice().iter().map(|(_, v)| **v).collect::<Vec<_>>(),
+    path.clone().map(|(_, v)| *v).collect::<Vec<_>>(),
     vec![1, 2, 3, 4]
   );
   assert_eq!(
@@ -2788,7 +2787,7 @@ fn ancestors_and_path_entries_supertraits_and_as_slice() {
   assert_eq!(path.nth(1), Some((bytes(b"ab"), &2)));
   assert_eq!(path.nth_back(1), Some((bytes(b"abc"), &3)));
   assert_eq!(path.len(), 0);
-  assert!(path.as_slice().is_empty());
+  assert!(path.clone().collect::<Vec<_>>().is_empty());
   assert_eq!(path.next(), None);
   assert_eq!(path.next_back(), None);
 

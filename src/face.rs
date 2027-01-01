@@ -1057,15 +1057,6 @@ impl<C, V, A: Allocator, B: Allocator> Drop for Scan<'_, '_, C, V, A, B> {
 /// An iterator over a list that was made at once.
 macro_rules! list {
   ($name:ident<$($parameter:ident $(: $bound:path)?),+>, $item:ty) => {
-    impl<'a, $($parameter $(: $bound)?),+> $name<'a, $($parameter),+> {
-      /// Returns what is left, in the order in which it comes.
-      #[inline]
-      #[must_use]
-      pub fn as_slice(&self) -> &[$item] {
-        self.inner.as_slice()
-      }
-    }
-
     impl<'a, $($parameter $(: $bound)?),+> Clone for $name<'a, $($parameter),+>
     where
       $item: Clone,
@@ -1084,7 +1075,7 @@ macro_rules! list {
     {
       fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple(stringify!($name))
-          .field(&self.as_slice())
+          .field(&self.inner.as_slice())
           .finish()
       }
     }

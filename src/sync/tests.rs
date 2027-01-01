@@ -1862,7 +1862,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
 
   // `Ancestors` & `PathEntries` (on both `Radix` and `Txn`).
   let mut anc = tree.ancestors(b"abcd".as_slice());
-  assert_eq!(anc.as_slice(), &[&0, &1, &2, &3]);
+  assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&0, &1, &2, &3]);
   assert_eq!(anc.len(), 4);
   assert_eq!(anc.size_hint(), (4, Some(4)));
   assert_eq!(anc.clone().count(), 4);
@@ -1884,7 +1884,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
   assert_eq!(anc.clone().nth_back(1), Some(&2));
   assert_eq!(anc.next(), Some(&0));
   assert_eq!(anc.next_back(), Some(&3));
-  assert_eq!(anc.as_slice(), &[&1, &2]);
+  assert_eq!(anc.clone().collect::<Vec<_>>(), vec![&1, &2]);
   assert_eq!(anc.len(), 2);
   assert_eq!(anc.nth(1), Some(&2));
   assert_eq!(anc.next(), None);
@@ -1892,7 +1892,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
 
   let mut path = tree.walk_path(b"abcd".as_slice());
   assert_eq!(
-    path.as_slice().iter().map(|(_, v)| **v).collect::<Vec<_>>(),
+    path.clone().map(|(_, v)| *v).collect::<Vec<_>>(),
     vec![0, 1, 2, 3]
   );
   assert_eq!(path.len(), 4);
@@ -1919,7 +1919,7 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
   assert_eq!(path.next_back(), Some((bytes(b"abc"), &3)));
   assert_eq!(path.len(), 2);
   assert_eq!(
-    path.as_slice().iter().map(|(_, v)| **v).collect::<Vec<_>>(),
+    path.clone().map(|(_, v)| *v).collect::<Vec<_>>(),
     vec![1, 2]
   );
 
@@ -1934,15 +1934,13 @@ fn sync_iterators_complete_supertraits_and_txn_parity() {
   assert_eq!(txn.values().len(), 8);
   assert_eq!(txn.values().next_back(), Some(&6));
   assert_eq!(
-    txn.ancestors(b"abcd".as_slice()).as_slice(),
-    &[&0, &1, &2, &3, &7]
+    txn.ancestors(b"abcd".as_slice()).collect::<Vec<_>>(),
+    vec![&0, &1, &2, &3, &7]
   );
   assert_eq!(
     txn
       .walk_path(b"abcd".as_slice())
-      .as_slice()
-      .iter()
-      .map(|(_, v)| **v)
+      .map(|(_, v)| *v)
       .collect::<Vec<_>>(),
     vec![0, 1, 2, 3, 7]
   );
