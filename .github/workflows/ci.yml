@@ -82,6 +82,10 @@ jobs:
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-hack
+    - name: Run test
+      # `alloc` is mandatory; force it on so the powerset skips the
+      # uncompilable bare no-default-features combo.
+      run: cargo hack test --feature-powerset --features alloc
     - name: Apply clippy lints
       # `alloc` is mandatory (the trie's core types need the heap), so force it
       # on — otherwise cargo-hack tries the bare no-default-features combo, which
@@ -90,10 +94,6 @@ jobs:
     - name: Clippy all features and targets
       # Covers the tests, examples and benches, which `cargo hack` above does not check.
       run: cargo clippy --all-features --all-targets -- -D warnings
-    - name: Run test
-      # `alloc` is mandatory; force it on so the powerset skips the
-      # uncompilable bare no-default-features combo.
-      run: cargo hack test --feature-powerset --features alloc
 
   # Build for extra cross-compilation targets in two packed groups.
   cross:
