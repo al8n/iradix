@@ -80,31 +80,90 @@ impl<P: Counter, C: Component, V, A: Allocator> Place<'_, P, C, V, A> {
   }
 }
 
-/// Goes through the edges of two nodes side by side. Calls `each` for every first
+/// The beginnings that a [`Place`] has at the current key, in ascending order.
+enum Side<'a, P: Counter, C, V, A: Allocator> {
+  None,
+  One(&'a C, Place<'a, P, C, V, A>),
+  Many(&'a [Edge<P, C, V, A>]),
+}
+
+impl<'a, P: Counter, C, V, A: Allocator> Side<'a, P, C, V, A> {
+  #[inline]
+  fn from_place(place: Place<'a, P, C, V, A>) -> Self {
+    match place.0 {
+      None | Some(([], Target::Value(_))) => Self::None,
+      Some(([], Target::Node(node))) => Self::Many(node.edges()),
+      Some(([first, ..], _)) => Self::One(first, place),
+    }
+  }
+
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::None => 0,
+      Self::One(..) => 1,
+      Self::Many(edges) => edges.len(),
+    }
+  }
+
+  #[inline]
+  fn peek(&self) -> Option<(&'a C, Place<'a, P, C, V, A>)> {
+    match *self {
+      Self::None => None,
+      Self::One(first, place) => Some((first, place)),
+      Self::Many(edges) => edges
+        .first()
+        .map(|edge| (&edge.label()[0], Place(Some(along(edge))))),
+    }
+  }
+
+  #[inline]
+  fn pop(&mut self) {
+    match self {
+      Self::None => {}
+      Self::One(..) => *self = Self::None,
+      Self::Many(edges) => *edges = &edges[1..],
+    }
+  }
+}
+
+/// Goes through the beginnings of two sides in order. Calls `each` once for every first
 /// component at which they do not lead to the same.
 fn each_difference<'a, P: Counter, C: Component, V, A: Allocator>(
-  mut old: &'a [Edge<P, C, V, A>],
-  mut new: &'a [Edge<P, C, V, A>],
+  mut old: Side<'a, P, C, V, A>,
+  mut new: Side<'a, P, C, V, A>,
   mut each: impl FnMut(&C, Place<'a, P, C, V, A>, Place<'a, P, C, V, A>),
 ) {
   loop {
-    let (x, y) = (old.first(), new.first());
-    let order = match (x, y) {
-      (Some(x), Some(y)) if Place(Some(along(x))).is_same(Place(Some(along(y)))) => {
-        (old, new) = (&old[1..], &new[1..]);
-        continue;
+    match (old.peek(), new.peek()) {
+      (Some((_, x)), Some((_, y))) if x.is_same(y) => {
+        old.pop();
+        new.pop();
       }
-      (Some(x), Some(y)) => x.label()[0].order(&y.label()[0]),
-      (Some(_), None) => Ordering::Less,
-      (None, Some(_)) => Ordering::Greater,
+      (Some((xc, x)), Some((yc, y))) => match xc.order(yc) {
+        Ordering::Less => {
+          old.pop();
+          each(xc, x, Place(None));
+        }
+        Ordering::Greater => {
+          new.pop();
+          each(yc, Place(None), y);
+        }
+        Ordering::Equal => {
+          old.pop();
+          new.pop();
+          each(xc, x, y);
+        }
+      },
+      (Some((xc, x)), None) => {
+        old.pop();
+        each(xc, x, Place(None));
+      }
+      (None, Some((yc, y))) => {
+        new.pop();
+        each(yc, Place(None), y);
+      }
       (None, None) => return,
-    };
-    let x = x.filter(|_| order.is_le());
-    let y = y.filter(|_| order.is_ge());
-    old = &old[usize::from(x.is_some())..];
-    new = &new[usize::from(y.is_some())..];
-    if let Some(edge) = x.or(y) {
-      each(&edge.label()[0], Place(x.map(along)), Place(y.map(along)));
     }
   }
 }
@@ -168,18 +227,23 @@ impl<P: Counter, C: Component, V, A: Allocator> Root<P, C, V, A> {
         continue;
       };
       let marks = node.edges();
-      match (old.0, new.0) {
-        // One look at each edge, unless there are far more of them than of marks.
-        (Some(([], Target::Node(old))), Some(([], Target::Node(new))))
-          if old.len() + new.len() < 16 * marks.len() =>
-        {
-          each_difference(old.edges(), new.edges(), |first, old, new| {
-            if let Ok(i) = node.search_owned(first) {
-              waiting.push((old, new, along(&marks[i])));
-            }
-          });
-        }
-        _ => waiting.extend(marks.iter().map(|edge| (old, new, along(edge)))),
+      if marks.is_empty() {
+        continue;
+      }
+      let (old_side, new_side) = (Side::from_place(old), Side::from_place(new));
+      let limit = if matches!((&old_side, &new_side), (Side::Many(_), Side::Many(_))) {
+        16usize.saturating_mul(marks.len())
+      } else {
+        marks.len().saturating_add(1)
+      };
+      if old_side.len().saturating_add(new_side.len()) < limit {
+        each_difference(old_side, new_side, |first, old, new| {
+          if let Ok(i) = node.search_owned(first) {
+            waiting.push((old, new, along(&marks[i])));
+          }
+        });
+      } else {
+        waiting.extend(marks.iter().map(|edge| (old, new, along(edge))));
       }
     }
   }
