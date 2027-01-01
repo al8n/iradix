@@ -193,6 +193,12 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     self.parts.len()
   }
 
+  /// Whether the label lies where it should, in the edge or in a buffer.
+  #[cfg(any(test, fuzzing))]
+  pub(crate) const fn label_is_in_place(&self) -> bool {
+    self.parts.suits(self.parts.len())
+  }
+
   /// The first 16 bytes of the label, and more bytes behind it if it is shorter. Only for
   /// a label of bytes that lies in the edge.
   #[inline]
@@ -1260,29 +1266,30 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   }
 
   /// Puts a new node into edge `i`, after `n` components. That node gets `value`,
-  /// or a leaf with `value` behind `rest`. Both halves of the label are moved.
-  pub(crate) fn split_edge(
+  /// or a leaf with `value` behind `rest`. Both halves of the label are moved. Gives back
+  /// what [`Label::cut_off`] leaves over, to be dropped last.
+  pub(crate) fn split_edge<'a>(
     &mut self,
     i: usize,
     n: usize,
     rest: Option<Label<C, A>>,
     value: V,
-    alloc: &A,
-  ) -> Result<(), NoRoom>
+    alloc: &'a A,
+  ) -> Result<Option<Label<C, &'a A>>, NoRoom>
   where
     C: Component,
     A: SharedAllocator,
   {
     let edge = self.edge_mut(i);
     let Middle { link, edges } = Middle::new(edge, n, rest, value, alloc)?;
-    let mut tail = Label::with_room(edge.label().len() - n, alloc)?;
+    // SAFETY: I5.
+    let (tail, left_over) = unsafe { Label::cut_off(&mut edge.parts, n, alloc) }?;
 
     // From here on it only moves.
-    tail.append(&mut edge.parts, n);
     let old = edge.replace_end(End::Node(link));
     let middle = edge.child_mut().expect("it was put there");
     edges.fill(middle, Loose::new(tail, old));
-    Ok(())
+    Ok(left_over)
   }
 
   /// Puts a node behind edge `i`, which leads to a value. The node gets that value, and

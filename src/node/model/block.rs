@@ -107,6 +107,10 @@ impl<P: Counter, C, V, A: Allocator> Edge<P, C, V, A> {
     self.label.len()
   }
 
+  pub(crate) fn label_is_in_place(&self) -> bool {
+    true
+  }
+
   /// Labels are compared one component after the other here.
   pub(crate) fn word(&self) -> Option<u128> {
     None
@@ -339,14 +343,14 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     Ok(())
   }
 
-  pub(crate) fn split_edge(
+  pub(crate) fn split_edge<'a>(
     &mut self,
     i: usize,
     n: usize,
     rest: Option<Label<C, A>>,
     value: V,
-    alloc: &A,
-  ) -> Result<(), NoRoom>
+    alloc: &'a A,
+  ) -> Result<Option<Label<C, &'a A>>, NoRoom>
   where
     C: Component,
     A: Clone,
@@ -366,7 +370,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
     let at = usize::from(below.edges.first().is_some_and(is_behind));
     below.edges.insert(at, low);
     edge.end = End::Node(middle);
-    Ok(())
+    Ok(None)
   }
 
   pub(crate) fn split_leaf(

@@ -164,19 +164,20 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
     })
   }
 
-  /// Puts `value` into a node of ours.
-  fn fill<P: Counter, V>(
+  /// Puts `value` into a node of ours. Gives back what is left over, to be dropped last.
+  fn fill<'a, P: Counter, V>(
     self,
     link: &mut Link<P, C, V, A>,
     value: V,
-    alloc: &A,
-  ) -> Result<(), NoRoom> {
+    alloc: &'a A,
+  ) -> Result<Option<Label<C, &'a A>>, NoRoom> {
     match self {
-      Self::New(at, rest) => link.insert_edge(at, Loose::leaf(rest, value, alloc)?),
-      Self::Below(i, rest) => link.split_leaf(i, rest, value, alloc),
-      Self::Inside(i, n) => link.split_edge(i, n, None, value, alloc),
-      Self::Split(i, n, rest) => link.split_edge(i, n, Some(rest), value, alloc),
+      Self::New(at, rest) => link.insert_edge(at, Loose::leaf(rest, value, alloc)?)?,
+      Self::Below(i, rest) => link.split_leaf(i, rest, value, alloc)?,
+      Self::Inside(i, n) => return link.split_edge(i, n, None, value, alloc),
+      Self::Split(i, n, rest) => return link.split_edge(i, n, Some(rest), value, alloc),
     }
+    Ok(None)
   }
 
   /// Puts `value` into a copy of `node`.
@@ -701,8 +702,9 @@ where
           return Ok(old);
         }
         Step::Off(off) => {
-          Gap::new(off, &mut key, alloc)?.fill(link, value, alloc)?;
+          let left_over = Gap::new(off, &mut key, alloc)?.fill(link, value, alloc)?;
           self.len += 1;
+          drop(left_over);
           return Ok(None);
         }
       }
@@ -879,8 +881,9 @@ where
         if let Some(value) = f(None) {
           let link = at.link();
           gap.assert_order(link.node());
-          gap.fill(link, value, alloc)?;
+          let left_over = gap.fill(link, value, alloc)?;
           *len += 1;
+          drop(left_over);
         }
       }
       Spot::Deep(mut place, path, None) => {
