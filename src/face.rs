@@ -87,8 +87,8 @@ macro_rules! with_new_key {
 /// Keys can be nested to any depth: no operation takes more of the stack for a deep trie.
 /// A node has its edges in one block of memory, so an edit under a snapshot copies all
 /// edges of each node on its way, and a node does not give room back when it loses edges.
-/// A value that is a number, a `bool`, a `char` or `()` lies in the edge that leads to it,
-/// and any other value has a block of its own.
+/// A value that is an integer or a float of at most 64 bits, a `bool`, a `char` or `()`
+/// lies in the edge that leads to it, and any other value has a block of its own.
 ///
 /// # Bounds
 ///
@@ -580,7 +580,8 @@ where
   }
 
   /// [`remove`](Self::remove) for an allocator that can be full. A removal
-  /// allocates to copy what a snapshot shares, and to join two long labels.
+  /// allocates to copy what a snapshot shares, to join two long labels, and to
+  /// walk a shared path deeper than 16 levels.
   ///
   /// # Errors
   ///
@@ -608,6 +609,8 @@ where
   }
 
   /// [`delete_exact`](Self::delete_exact) for an allocator that can be full.
+  /// Below a snapshot deeper than 16 levels, walking the path also takes space
+  /// from the trie's allocator and can fail when it is full.
   ///
   /// # Errors
   ///
@@ -636,8 +639,9 @@ where
   /// uniquely owned target node (refcount 1), `old` is moved into `f(Some(old))`
   /// without cloning so in-place copy-on-write values preserve refcount 1; if `f` panics
   /// after taking `old`, the entry is cleanly removed and the trie remains canonical
-  /// with an accurate `len` (basic exception guarantee). A number, a `bool`, a `char` or
-  /// `()` is always copied, so there nothing has changed. Panics before mutating the
+  /// with an accurate `len` (basic exception guarantee). An integer or a float of at most
+  /// 64 bits, a `bool`, a `char` or `()` is always copied, so there nothing has changed.
+  /// Panics before mutating the
   /// trie if `f(None)` mutates an aliased interior-mutable key component in a way that
   /// invalidates the insertion or split order.
   pub fn upsert_with<K, F>(&mut self, key: &K, f: F)
@@ -673,6 +677,8 @@ where
   }
 
   /// [`remove_descendants`](Self::remove_descendants) for an allocator that can be full.
+  /// Deeper than 16 levels, walking a shared path or counting the removed values takes
+  /// space from the trie's allocator and can fail when it is full.
   ///
   /// # Errors
   ///
@@ -720,6 +726,8 @@ where
   }
 
   /// [`delete_prefix`](Self::delete_prefix) for an allocator that can be full.
+  /// Deeper than 16 levels, walking a shared path or counting the removed values takes
+  /// space from the trie's allocator and can fail when it is full.
   ///
   /// # Errors
   ///

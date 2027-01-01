@@ -64,8 +64,9 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
   `commit()` finishes it.
 - **Path-compressed, ordered.** A node is one block of memory with its edges in it, in
   the order of their first components. A byte is found at once, in a short list or in a
-  table, and another component by binary search. No hashing. A number, a `bool`, a `char`
-  or `()` as value lies in the edge that leads to it, and any other value in a node.
+  table, and another component by binary search. No hashing. An integer or a float of at
+  most 64 bits, a `bool`, a `char` or `()` as value lies in the edge that leads to it, and
+  any other value in a node.
 - **Prefix queries.** Inclusive [`get_ancestor`] (longest covered prefix),
   [`strict_ancestor`], `ancestors`, `descendants`, and bulk `remove_descendants`
   / `drain_descendants` (strict) or `delete_prefix` / `drain_prefix`

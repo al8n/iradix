@@ -8,7 +8,7 @@
 //! `Tree` / `Txn` split.
 //!
 //! For a trie that never shares a snapshot across threads, prefer the cheaper non-atomic
-//! [`crate::unsync`], which has the same functions.
+//! [`crate::unsync`], which has the same functions, but no [`txn`](Radix::txn).
 //!
 //! # Examples
 //!
