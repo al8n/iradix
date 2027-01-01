@@ -753,7 +753,9 @@ where
     let Some(top) = root.as_mut() else {
       return Ok(None);
     };
-    let (value, junk) = match locate(top, &mut key, alloc)? {
+    // A long path has memory of its own. It stays in here, to be freed behind the length.
+    let spot = locate(top, &mut key, alloc)?;
+    let (value, junk) = match spot {
       Spot::Here(mut place) => {
         // The one question to this node.
         let mine = place.is_ours();
@@ -776,7 +778,7 @@ where
         let value = if mine { removal.take_value() } else { copy };
         (value, removal.commit(alloc))
       }
-      Spot::Deep(mut place, path, None) => {
+      Spot::Deep(mut place, ref path, None) => {
         let Some(value) = follow(place.link().node(), path.as_slice()).value() else {
           return Ok(None);
         };
@@ -952,6 +954,7 @@ where
     let Some(top) = root.as_mut() else {
       return Ok(0);
     };
+    // As in `take`, a long path is freed last.
     let mut spot = locate(top, &mut key, alloc)?;
 
     // The top of what goes, and whether its value stays.
@@ -995,7 +998,7 @@ where
       Spot::Here(Place::Below(at, i)) if keeps && is_plain::<V>() => {
         Junk::Edge(at.into_link().fold_node(i, alloc))
       }
-      Spot::Deep(mut place, path, None) if keeps && is_plain::<V>() => {
+      Spot::Deep(mut place, ref path, None) if keeps && is_plain::<V>() => {
         let path = path.as_slice();
         let value = follow(place.link().node(), path).value().cloned();
         let value = value.expect("it stays");
@@ -1014,7 +1017,7 @@ where
         let bare = bare_copy(link, alloc)?;
         Junk::Link(mem::replace(link, bare))
       }
-      Spot::Deep(mut place, path, None) if keeps => {
+      Spot::Deep(mut place, ref path, None) if keeps => {
         let old = carry(place.link(), path.as_slice(), alloc, |link| {
           bare_copy(link, alloc)
         })?;
@@ -1024,10 +1027,10 @@ where
         let cut = at.plan_cut(i)?;
         Junk::Edge(at.cut(i, cut, alloc))
       }
-      Spot::Deep(place, path, Some(Off::Inside(i, _))) => {
+      Spot::Deep(place, ref path, Some(Off::Inside(i, _))) => {
         place.cut_below(path.as_slice(), i, alloc)?
       }
-      Spot::Deep(place, path, None) => {
+      Spot::Deep(place, ref path, None) => {
         let (&i, above) = path.as_slice().split_last().expect("the key goes on");
         place.cut_below(above, i as usize, alloc)?
       }

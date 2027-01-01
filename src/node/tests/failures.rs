@@ -590,43 +590,63 @@ fn an_edit_without_room_changes_nothing() {
   for_all_kinds!(check_a_full_allocator);
 }
 
-fn check_a_deallocation_that_unwinds<C: Letter, V: Stored>() {
-  for_each_case(|keys, op, place, sharing| {
-    let key = comps::<C>(place);
-    for at in steps() {
-      let (mut trie, snapshot, before) = world::<RcKind, C, V>(keys, sharing);
-      let mut after = before.clone();
-      let outcome = expected(op, &mut after, place);
-      let kept = snapshot.as_ref().map(entries);
+/// Every deallocation of an edit unwinds once.
+fn check_deallocations<C: Letter, V: Stored>(
+  keys: &[&[u8]],
+  op: Op,
+  place: &[u8],
+  sharing: Sharing,
+) {
+  let key = comps::<C>(place);
+  for at in steps() {
+    let (mut trie, snapshot, before) = world::<RcKind, C, V>(keys, sharing);
+    let mut after = before.clone();
+    let outcome = expected(op, &mut after, place);
+    let kept = snapshot.as_ref().map(entries);
 
-      FREES.set(at);
-      let result = catch_unwind(AssertUnwindSafe(|| edit(op, &mut trie, &key)));
-      let unwound = FREES.replace(0) == 0;
+    FREES.set(at);
+    let result = catch_unwind(AssertUnwindSafe(|| edit(op, &mut trie, &key)));
+    let unwound = FREES.replace(0) == 0;
 
-      let now = entries(&trie);
-      assert_eq!(result.is_err(), unwound);
-      match result {
-        Ok(result) => assert_eq!((result.unwrap(), now), (outcome, after)),
-        Err(_) => assert!(
-          now == before || now == after,
-          "{op:?} at {place:?} in {keys:?}, {sharing:?}, deallocation {at}: {now:?}"
-        ),
-      }
-      assert_eq!(snapshot.as_ref().map(entries), kept);
-      drop((trie, snapshot));
-      if !unwound {
-        break;
-      }
+    let now = entries(&trie);
+    assert_eq!(result.is_err(), unwound);
+    match result {
+      Ok(result) => assert_eq!((result.unwrap(), now), (outcome, after)),
+      Err(_) => assert!(
+        now == before || now == after,
+        "{op:?} at {place:?} in {keys:?}, {sharing:?}, deallocation {at}: {now:?}"
+      ),
     }
-    drop(key);
-    assert_nothing_lives();
-  });
+    assert_eq!(snapshot.as_ref().map(entries), kept);
+    drop((trie, snapshot));
+    if !unwound {
+      break;
+    }
+  }
+  drop(key);
+  assert_nothing_lives();
+}
+
+fn check_all_deallocations<C: Letter, V: Stored>() {
+  for_each_case(check_deallocations::<C, V>);
 }
 
 /// The allocator frees what is left over when the entries and the length are right.
 #[test]
 fn an_edit_is_whole_when_a_deallocation_unwinds() {
-  for_all_kinds!(check_a_deallocation_that_unwinds);
+  for_all_kinds!(check_all_deallocations);
+}
+
+/// The way to these places has more levels below the snapshot than are kept without memory.
+#[test]
+fn an_edit_far_below_a_snapshot_is_whole_when_a_deallocation_unwinds() {
+  let mut keys: Vec<_> = (1..=18).map(|len| &LONG[..len]).collect();
+  keys.push(LONG);
+  for op in OPS {
+    for place in [&LONG[..18], &LONG[..20], LONG] {
+      check_deallocations::<u8, u32>(&keys, op, place, Sharing::All);
+    }
+  }
 }
 
 /// A node can turn from shared to ours at every step of an edit.
