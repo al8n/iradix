@@ -113,6 +113,12 @@ impl<C> Parts<C> {
     (self.room & !MARK) as usize
   }
 
+  /// Whether the components lie in the edge itself, with no buffer.
+  #[inline]
+  pub(super) const fn is_inline(&self) -> bool {
+    self.buffer_room() == 0
+  }
+
   #[inline]
   fn room(&self) -> usize {
     match self.buffer_room() {
@@ -262,6 +268,7 @@ impl<C> Parts<C> {
 
   /// Moves the components of `from` from index `at` on behind the own ones. There must
   /// be room for them. `from` keeps its buffer.
+  #[inline]
   fn append(&mut self, from: &mut Self, at: usize) {
     let (len, end) = (self.len as usize, from.len as usize);
     let count = end.checked_sub(at).expect("an index in the label");
@@ -278,6 +285,7 @@ impl<C> Parts<C> {
 
   /// Moves the first `at` components of `from` behind the own ones, for which there must be
   /// room, and the others to the front of their place.
+  #[inline]
   fn append_first(&mut self, from: &mut Self, at: usize) {
     let (len, end) = (self.len as usize, from.len as usize);
     let others = end.checked_sub(at).expect("an index in the label");
@@ -316,6 +324,8 @@ impl<C, A: Allocator> Label<C, A> {
   }
 
   /// Goes on in a place with room for so many components. The old one is freed last.
+  #[cold]
+  #[inline(never)]
   fn resize(&mut self, room: usize) -> Result<(), NoRoom> {
     let mut other = Label::with_room(room, &self.alloc)?;
     other.parts.append(&mut self.parts, 0);
@@ -323,23 +333,42 @@ impl<C, A: Allocator> Label<C, A> {
     Ok(())
   }
 
+  /// Shrinks a heap buffer whose iterator promised far more than it gave.
+  #[cold]
+  #[inline(never)]
+  fn shrink(&mut self) -> Result<(), NoRoom> {
+    let len = self.parts.len();
+    if !self.parts.suits(len) {
+      self.resize(len)?;
+    }
+    Ok(())
+  }
+
+  /// Grows the label to make room for `first` and stores it.
+  #[cold]
+  #[inline(never)]
+  fn grow(&mut self, room: usize, first: C) -> Result<(), NoRoom> {
+    self.resize(2 * room)?;
+    self.fill(&mut iter::once(first));
+    Ok(())
+  }
+
   pub(super) fn collect(mut components: impl Iterator<Item = C>, alloc: A) -> Result<Self, NoRoom> {
     let mut label = Self::with_room(components.size_hint().0, alloc)?;
     loop {
       label.fill(&mut components);
-      let (len, room) = (label.parts.len(), label.parts.room());
-      if len == room
-        && let Some(component) = components.next()
-      {
-        label.resize(2 * room)?;
-        label.fill(&mut iter::once(component));
-        continue;
+      let room = label.parts.room();
+      if (label.parts.len as usize) < room {
+        // The iterator can have promised more than it has given.
+        if !label.parts.is_inline() {
+          label.shrink()?;
+        }
+        return Ok(label);
       }
-      // The iterator can have promised more than it has given.
-      if !label.parts.suits(len) {
-        label.resize(len)?;
-      }
-      return Ok(label);
+      let Some(component) = components.next() else {
+        return Ok(label);
+      };
+      label.grow(room, component)?;
     }
   }
 
@@ -435,6 +464,18 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
     }
   }
 
+  /// Moves the components from index `at` on into a new label, leaving `parts` in its place.
+  #[inline]
+  pub(super) fn take_tail(parts: &mut Parts<C>, at: usize, alloc: &'a A) -> Result<Self, NoRoom> {
+    let behind = parts.len().checked_sub(at).expect("an index in the label");
+    let mut tail = Self {
+      parts: Parts::with_room(behind, alloc)?,
+      alloc,
+    };
+    tail.parts.append(parts, at);
+    Ok(tail)
+  }
+
   /// Cuts the components from index `at` on off the label of an edge. Each half lies in the
   /// edge if it fits there. Else the longer one keeps the buffer if that
   /// [`suits`](Parts::suits) it, and who does not keep it gets one of its own size.
@@ -445,6 +486,7 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
   /// # Safety
   ///
   /// `alloc` is an allocator of the trie (L2).
+  #[inline(never)]
   pub(super) unsafe fn cut_off(
     parts: &mut Parts<C>,
     at: usize,
@@ -452,18 +494,22 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
   ) -> Result<(Self, Option<Self>), NoRoom> {
     let behind = parts.len().checked_sub(at).expect("an index in the label");
     if parts.suits(at) {
-      let mut tail = Self::with_room(behind, alloc)?;
-      tail.parts.append(parts, at);
-      return Ok((tail, None));
+      return Ok((Self::take_tail(parts, at, alloc)?, None));
     }
     // The first half moves out. A buffer that holds both suits the longer one at most.
-    let mut other = Self::with_room(at, alloc)?;
+    let mut other = Self {
+      parts: Parts::with_room(at, alloc)?,
+      alloc,
+    };
     if parts.suits(behind) {
       other.parts.append_first(parts, at);
       parts.swap_places(&mut other.parts);
       return Ok((other, None));
     }
-    let mut tail = Self::with_room(behind, alloc)?;
+    let mut tail = Self {
+      parts: Parts::with_room(behind, alloc)?,
+      alloc,
+    };
     tail.parts.append(parts, at);
     other.parts.append(parts, 0);
     parts.swap_places(&mut other.parts);

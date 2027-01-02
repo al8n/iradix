@@ -164,20 +164,29 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
     })
   }
 
-  /// Puts `value` into a node of ours. Gives back what is left over, to be dropped last.
-  fn fill<'a, P: Counter, V>(
+  /// Puts `value` into a node of ours and counts it. Drops any leftover label last.
+  fn fill<P: Counter, V>(
     self,
     link: &mut Link<P, C, V, A>,
     value: V,
-    alloc: &'a A,
-  ) -> Result<Room<'a, C, A>, NoRoom> {
-    match self {
-      Self::New(at, rest) => link.insert_edge(at, Loose::leaf(rest, value, alloc)?)?,
-      Self::Below(i, rest) => link.split_leaf(i, rest, value, alloc)?,
-      Self::Inside(i, n) => return link.split_edge(i, n, None, value, alloc),
-      Self::Split(i, n, rest) => return link.split_edge(i, n, Some(rest), value, alloc),
-    }
-    Ok(None)
+    len: &mut usize,
+    alloc: &A,
+  ) -> Result<(), NoRoom> {
+    let (i, n, rest) = match self {
+      Self::New(at, rest) => {
+        link.insert_edge(at, Loose::leaf(rest, value, alloc)?)?;
+        *len += 1;
+        return Ok(());
+      }
+      Self::Below(i, rest) => {
+        link.split_leaf(i, rest, value, alloc)?;
+        *len += 1;
+        return Ok(());
+      }
+      Self::Inside(i, n) => (i, n, None),
+      Self::Split(i, n, rest) => (i, n, Some(rest)),
+    };
+    fill_split(link, i, n, rest, value, len, alloc)
   }
 
   /// Puts `value` into a copy of `node`.
@@ -222,6 +231,22 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
       "key component ordering changed during upsert_with callback"
     );
   }
+}
+
+/// Splits an edge of a node of ours, counts the new entry, and drops any leftover label last.
+fn fill_split<P: Counter, C: Component, V, A: SharedAllocator>(
+  link: &mut Link<P, C, V, A>,
+  i: usize,
+  n: usize,
+  rest: Option<Label<C, A>>,
+  value: V,
+  len: &mut usize,
+  alloc: &A,
+) -> Result<(), NoRoom> {
+  let left_over = link.split_edge(i, n, rest, value, alloc)?;
+  *len += 1;
+  drop(left_over);
+  Ok(())
 }
 
 /// The first node of a trie, for the key whose components are `rest`.
@@ -679,9 +704,23 @@ where
           return Ok(old);
         }
         Step::Off(off) => {
-          let left_over = Gap::new(off, &mut key, alloc)?.fill(link, value, alloc)?;
-          self.len += 1;
-          drop(left_over);
+          match off {
+            Off::New(at) => {
+              let rest = key.rest(alloc)?;
+              link.insert_edge(at, Loose::leaf(rest, value, alloc)?)?;
+              self.len += 1;
+            }
+            Off::Below(i) => {
+              let rest = key.rest(alloc)?;
+              link.split_leaf(i, rest, value, alloc)?;
+              self.len += 1;
+            }
+            Off::Inside(i, n) => fill_split(link, i, n, None, value, &mut self.len, alloc)?,
+            Off::Split(i, n) => {
+              let rest = key.rest(alloc)?;
+              fill_split(link, i, n, Some(rest), value, &mut self.len, alloc)?;
+            }
+          }
           return Ok(None);
         }
       }
@@ -885,9 +924,7 @@ where
         if let Some(value) = f(None) {
           let link = at.link();
           gap.assert_order(link.node());
-          let left_over = gap.fill(link, value, alloc)?;
-          *len += 1;
-          drop(left_over);
+          gap.fill(link, value, len, alloc)?;
         }
       }
       Spot::Deep(mut place, path, None) => {
