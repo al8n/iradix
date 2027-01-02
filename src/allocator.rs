@@ -11,7 +11,8 @@ use std::{alloc::Global, rc::Rc};
 ///
 /// **Every allocator can still be used:** `&A` is such an allocator for each `A: Allocator`,
 /// and so are `Rc<A>` and `Arc<A>`. It does not matter whether `A` can be cloned, or what a
-/// clone of it is.
+/// clone of it is. Some types are allocators only by reference, as the `Bump` of bumpalo is:
+/// `&A` is such an allocator for them too.
 ///
 /// # Safety
 ///
@@ -111,9 +112,10 @@ unsafe impl SharedAllocator for Global {}
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 unsafe impl SharedAllocator for std::alloc::System {}
 
-// SAFETY: "A reference to an allocator (either `&` or `&mut`) is equivalent to the
-// allocator being referenced." Copies refer to the same one, and it stays while they do.
-unsafe impl<A: Allocator + ?Sized> SharedAllocator for &A {}
+// SAFETY: A clone of a shared reference is a copy, which nobody can tell from the reference
+// itself after a move, and "Moving [...] an allocator does not change what the allocator is
+// equivalent to." This asks nothing of `A`, which need not be an allocator.
+unsafe impl<'a, A: ?Sized> SharedAllocator for &'a A where &'a A: Allocator {}
 
 // SAFETY: "A `Box`, `Rc`, or `Arc` containing an allocator is equivalent to the allocator
 // inside." Clones have the same one inside, and it stays until the last of them goes.

@@ -91,6 +91,22 @@ unsafe impl Allocator for Arena {
   }
 }
 
+/// An arena that is an allocator only by reference: the type itself is none.
+#[derive(Default)]
+struct ByReference(Arena);
+
+// SAFETY: The blocks are those of the arena inside.
+unsafe impl Allocator for &ByReference {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    self.0.allocate(layout)
+  }
+
+  unsafe fn deallocate(&self, block: NonNull<u8>, layout: Layout) {
+    // SAFETY: By the contract of this function, and the block is one of the arena inside.
+    unsafe { self.0.deallocate(block, layout) };
+  }
+}
+
 // A satisfied bound selects the inherent constant in preference to that of the trait.
 struct Is<T>(PhantomData<T>);
 
@@ -110,6 +126,7 @@ const _: () = {
   assert!(Is::<std::alloc::System>::SHARED);
   assert!(Is::<&Arena>::SHARED && Is::<Rc<Arena>>::SHARED && Is::<Arc<Arena>>::SHARED);
   assert!(Is::<&dyn Allocator>::SHARED);
+  assert!(Is::<&ByReference>::SHARED && !Is::<ByReference>::SHARED);
   // These have clones too, but in other arenas.
   assert!(!Is::<Arena>::SHARED && !Is::<Box<Arena>>::SHARED);
 };
@@ -223,6 +240,20 @@ fn a_trie_keeps_its_arena() {
   drop(other);
   assert!(log.is_closed());
   log.assert_balanced();
+}
+
+#[test]
+fn a_type_can_be_an_allocator_only_by_reference() {
+  let arena = ByReference::default();
+  let mut trie = Trie::<Box<usize>, _>::new_in(&arena);
+  for shares in [false, true] {
+    fill(&mut trie, [3, 1, 4, 0, 2], shares);
+    let mut other = trie.clone();
+    empty(&mut trie, [0, 1, 2, 3, 4], shares);
+    empty(&mut other, [4, 2, 0, 3, 1], shares);
+  }
+  drop(trie);
+  arena.0.log.assert_balanced();
 }
 
 /// Two versions in two threads. Each of them copies and frees what they have in common.

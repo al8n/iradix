@@ -149,8 +149,14 @@ impl<C: Component, V: Value> Twins<C, V> {
           *model = old;
           keeps.then(value)
         };
-        self.real.upsert_with(SliceWalk::new(key), real).unwrap();
-        self.model.upsert_with(IterWalk::new(key), model).unwrap();
+        let walks = (SliceWalk::new(key), IterWalk::new(key));
+        if op < 38 {
+          self.real.upsert_with(walks.0, real).unwrap();
+          self.model.upsert_with(walks.1, model).unwrap();
+        } else {
+          self.real.try_upsert_with(walks.0, real).unwrap();
+          self.model.try_upsert_with(walks.1, model).unwrap();
+        }
         assert_eq!(seen[0], seen[1]);
       }
       42..46 => {

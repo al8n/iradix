@@ -100,9 +100,9 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
   }
 
   /// Checks the canonical (path-compressed) invariants for a subtree rooted here:
-  /// no edge label is empty, the index is right, and every non-root node without a
-  /// value has two edges or more. A node with a plain value has one at least. `is_root`
-  /// exempts the root, which is never merged.
+  /// no edge label is empty, each lies where it should, the index is right, and every
+  /// non-root node without a value has two edges or more. A node with a plain value has one
+  /// at least. `is_root` exempts the root, which is never merged.
   #[cfg(any(test, fuzzing))]
   pub(crate) fn is_canonical(self, is_root: bool) -> bool
   where
@@ -121,7 +121,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Node<'a, P, C, V, A> {
         return false;
       }
       for edge in node.edges() {
-        if edge.label().is_empty() {
+        if edge.label().is_empty() || !edge.label_is_in_place() {
           return false;
         }
         if let Target::Node(child) = edge.target() {

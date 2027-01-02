@@ -644,6 +644,11 @@ where
   /// Panics before mutating the
   /// trie if `f(None)` mutates an aliased interior-mutable key component in a way that
   /// invalidates the insertion or split order.
+  ///
+  /// Replacing the value of a uniquely owned node allocates nothing, so it also works when
+  /// the allocator is full. Removing its entry can take room for a longer label. That is
+  /// allocated when `f` has returned `None` or has panicked, and if there is no room then,
+  /// the process aborts: `old` is gone, so the entry could not stay either.
   pub fn upsert_with<K, F>(&mut self, key: &K, f: F)
   where
     K: RadixKey<Stored = C> + ?Sized,
@@ -658,12 +663,18 @@ where
   ///
   /// The allocator had no room. The trie is as it was. If `f` has run, what it gave
   /// back has been dropped.
+  ///
+  /// To keep this promise, the room for a removal is allocated before `f` gets the value of
+  /// a uniquely owned node. If there is none, `f` gets a clone, as it does for a shared node.
+  /// A value that it returns replaces the old one without any room, so only `None` is an
+  /// error then.
   pub fn try_upsert_with<K, F>(&mut self, key: &K, f: F) -> Result<(), AllocError>
   where
     K: RadixKey<Stored = C> + ?Sized,
     F: FnOnce(Option<V>) -> Option<V>,
   {
-    Ok(with_new_key!(key, |walk| self.inner.upsert_with(walk, f))?)
+    with_new_key!(key, |walk| self.inner.try_upsert_with(walk, f))?;
+    Ok(())
   }
 
   /// Removes every *strict* descendant of `key` (the value at `key`, if any, is
