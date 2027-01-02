@@ -333,23 +333,42 @@ impl<C, A: Allocator> Label<C, A> {
     Ok(())
   }
 
+  /// Shrinks a heap buffer whose iterator promised far more than it gave.
+  #[cold]
+  #[inline(never)]
+  fn shrink(&mut self) -> Result<(), NoRoom> {
+    let len = self.parts.len();
+    if !self.parts.suits(len) {
+      self.resize(len)?;
+    }
+    Ok(())
+  }
+
+  /// Grows the label to make room for `first` and stores it.
+  #[cold]
+  #[inline(never)]
+  fn grow(&mut self, room: usize, first: C) -> Result<(), NoRoom> {
+    self.resize(2 * room)?;
+    self.fill(&mut iter::once(first));
+    Ok(())
+  }
+
   pub(super) fn collect(mut components: impl Iterator<Item = C>, alloc: A) -> Result<Self, NoRoom> {
     let mut label = Self::with_room(components.size_hint().0, alloc)?;
     loop {
       label.fill(&mut components);
-      let (len, room) = (label.parts.len(), label.parts.room());
-      if len < room {
+      let room = label.parts.room();
+      if (label.parts.len as usize) < room {
         // The iterator can have promised more than it has given.
-        if !label.parts.is_inline() && !label.parts.suits(len) {
-          label.resize(len)?;
+        if !label.parts.is_inline() {
+          label.shrink()?;
         }
         return Ok(label);
       }
       let Some(component) = components.next() else {
         return Ok(label);
       };
-      label.resize(2 * room)?;
-      label.fill(&mut iter::once(component));
+      label.grow(room, component)?;
     }
   }
 
@@ -475,18 +494,22 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
   ) -> Result<(Self, Option<Self>), NoRoom> {
     let behind = parts.len().checked_sub(at).expect("an index in the label");
     if parts.suits(at) {
-      let mut tail = Self::with_room(behind, alloc)?;
-      tail.parts.append(parts, at);
-      return Ok((tail, None));
+      return Ok((Self::take_tail(parts, at, alloc)?, None));
     }
     // The first half moves out. A buffer that holds both suits the longer one at most.
-    let mut other = Self::with_room(at, alloc)?;
+    let mut other = Self {
+      parts: Parts::with_room(at, alloc)?,
+      alloc,
+    };
     if parts.suits(behind) {
       other.parts.append_first(parts, at);
       parts.swap_places(&mut other.parts);
       return Ok((other, None));
     }
-    let mut tail = Self::with_room(behind, alloc)?;
+    let mut tail = Self {
+      parts: Parts::with_room(behind, alloc)?,
+      alloc,
+    };
     tail.parts.append(parts, at);
     other.parts.append(parts, 0);
     parts.swap_places(&mut other.parts);

@@ -155,7 +155,6 @@ enum Gap<C, A: Allocator> {
 }
 
 impl<C: Component, A: SharedAllocator> Gap<C, A> {
-  #[inline]
   fn new(off: Off, key: &mut impl Walk<C>, alloc: &A) -> Result<Self, NoRoom> {
     Ok(match off {
       Off::New(at) => Self::New(at, key.rest(alloc)?),
@@ -166,7 +165,6 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
   }
 
   /// Puts `value` into a node of ours and counts it. Drops any leftover label last.
-  #[inline]
   fn fill<P: Counter, V>(
     self,
     link: &mut Link<P, C, V, A>,
@@ -236,7 +234,6 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
 }
 
 /// Splits an edge of a node of ours, counts the new entry, and drops any leftover label last.
-#[inline(never)]
 fn fill_split<P: Counter, C: Component, V, A: SharedAllocator>(
   link: &mut Link<P, C, V, A>,
   i: usize,
@@ -857,7 +854,23 @@ where
           return Ok(old);
         }
         Step::Off(off) => {
-          Gap::new(off, &mut key, alloc)?.fill(link, value, &mut self.len, alloc)?;
+          match off {
+            Off::New(at) => {
+              let rest = key.rest(alloc)?;
+              link.insert_edge(at, Loose::leaf(rest, value, alloc)?)?;
+              self.len += 1;
+            }
+            Off::Below(i) => {
+              let rest = key.rest(alloc)?;
+              link.split_leaf(i, rest, value, alloc)?;
+              self.len += 1;
+            }
+            Off::Inside(i, n) => fill_split(link, i, n, None, value, &mut self.len, alloc)?,
+            Off::Split(i, n) => {
+              let rest = key.rest(alloc)?;
+              fill_split(link, i, n, Some(rest), value, &mut self.len, alloc)?;
+            }
+          }
           return Ok(None);
         }
       }
