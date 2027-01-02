@@ -1626,3 +1626,574 @@ fn a_removal_that_cannot_be_finished_ends_the_process() {
     assert!(!matches!(code, Some(0 | 101)), "{name}: {child:?}");
   }
 }
+
+/// Drop-counted value used to verify that `try_insert` and `try_upsert_with` drop
+/// unstored values on `Err(AllocError)` without leaking.
+#[derive(Debug, PartialEq, Eq)]
+struct TrackedVal<'a>(u32, &'a Cell<usize>);
+
+impl<'a> TrackedVal<'a> {
+  fn new(v: u32, live: &'a Cell<usize>) -> Self {
+    live.set(live.get() + 1);
+    Self(v, live)
+  }
+}
+
+impl Clone for TrackedVal<'_> {
+  fn clone(&self) -> Self {
+    Self::new(self.0, self.1)
+  }
+}
+
+impl Drop for TrackedVal<'_> {
+  fn drop(&mut self) {
+    self.1.set(self.1.get() - 1);
+  }
+}
+
+macro_rules! check_try_mutators {
+  ($radix:ident) => {{
+    let left = Cell::new(0usize);
+    let full = Full(&left);
+    let live = Cell::new(0usize);
+
+    // 1. Positive (Ok) smoke check for every `try_*` method.
+    {
+      let mut t = $radix::<u8, TrackedVal<'_>, _>::new_in(&full);
+      assert_eq!(t.try_insert(LONG, TrackedVal::new(1, &live)), Ok(None));
+      assert_eq!(t.try_insert(SIBLING, TrackedVal::new(2, &live)), Ok(None));
+      assert_eq!(
+        t.try_insert(b"xy".as_slice(), TrackedVal::new(3, &live)),
+        Ok(None)
+      );
+      assert_eq!(
+        t.try_insert(b"xyc".as_slice(), TrackedVal::new(4, &live)),
+        Ok(None)
+      );
+      assert_eq!(
+        t.try_insert(b"xyd".as_slice(), TrackedVal::new(5, &live)),
+        Ok(None)
+      );
+      assert_eq!(
+        t.try_upsert_with(b"xy".as_slice(), |old| {
+          assert_eq!(old.as_ref().map(|v| v.0), Some(3));
+          Some(TrackedVal::new(30, &live))
+        }),
+        Ok(())
+      );
+      assert_eq!(t.try_delete_exact(b"xyd".as_slice()), Ok(true));
+      assert_eq!(t.try_delete_exact(b"missing".as_slice()), Ok(false));
+      assert_eq!(
+        t.try_remove(b"xyc".as_slice()).map(|o| o.map(|v| v.0)),
+        Ok(Some(4))
+      );
+      assert_eq!(
+        t.try_insert(b"xy/1".as_slice(), TrackedVal::new(6, &live)),
+        Ok(None)
+      );
+      assert_eq!(
+        t.try_insert(b"xy/2".as_slice(), TrackedVal::new(7, &live)),
+        Ok(None)
+      );
+      assert_eq!(
+        t.try_drain_descendants(b"xy".as_slice())
+          .map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()),
+        Ok(vec![6, 7])
+      );
+      assert_eq!(
+        t.try_insert(b"xy/3".as_slice(), TrackedVal::new(8, &live)),
+        Ok(None)
+      );
+      assert_eq!(t.try_remove_descendants(b"xy".as_slice()), Ok(1));
+      assert_eq!(t.try_delete_prefix(b"xy".as_slice()), Ok(1));
+      let drained = t.try_drain_prefix(b"abc".as_slice()).unwrap();
+      assert_eq!(drained.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 2]);
+      assert!(t.is_empty());
+      drop(drained);
+      drop(t);
+      assert_eq!(live.get(), 0);
+    }
+
+    // 2. Step-by-step `AllocError` injection across all 8 `try_*` methods on a shared
+    // trie with long labels (> 16 bytes) and wide nodes (> 16 edges).
+    for op in 0..10 {
+      for at in 1.. {
+        left.set(0);
+        let mut t = $radix::<u8, TrackedVal<'_>, _>::new_in(&full);
+        t.try_insert(&LONG[..12], TrackedVal::new(1, &live))
+          .unwrap();
+        t.try_insert(LONG, TrackedVal::new(2, &live)).unwrap();
+        t.try_insert(SIBLING, TrackedVal::new(3, &live)).unwrap();
+        for i in 0u8..17 {
+          t.try_insert(&[i], TrackedVal::new(10 + u32::from(i), &live))
+            .unwrap();
+        }
+        let snap = t.clone();
+        let before: Vec<(Vec<u8>, u32)> = t.iter().map(|(k, v)| (k, v.0)).collect();
+        let before_live = live.get();
+
+        left.set(at);
+        let res: Result<(), AllocError> = match op {
+          // try_insert: new long key on shared wide node
+          0 => t
+            .try_insert(
+              b"zzzzzzzzzzzzzzzzzzzzzz".as_slice(),
+              TrackedVal::new(99, &live),
+            )
+            .map(|_| ()),
+          // try_remove: shared node + joining two long labels
+          1 => t.try_remove(&LONG[..12]).map(|_| ()),
+          // try_delete_exact: shared node + joining two long labels
+          2 => t.try_delete_exact(&LONG[..12]).map(|_| ()),
+          // try_upsert_with None -> Some on shared node
+          3 => t.try_upsert_with(b"yyyyyyyyyyyyyyyyyyyyyy".as_slice(), |_| {
+            Some(TrackedVal::new(88, &live))
+          }),
+          // try_upsert_with Some -> Some on shared node
+          4 => t.try_upsert_with(LONG, |old| {
+            assert_eq!(old.as_ref().map(|v| v.0), Some(2));
+            Some(TrackedVal::new(22, &live))
+          }),
+          // try_upsert_with Some -> None on shared node
+          5 => t.try_upsert_with(&LONG[..12], |_| None),
+          // try_remove_descendants on shared node
+          6 => t.try_remove_descendants(&LONG[..12]).map(|_| ()),
+          // try_drain_descendants on shared node
+          7 => t.try_drain_descendants(&LONG[..12]).map(|_| ()),
+          // try_delete_prefix on shared node
+          8 => t.try_delete_prefix(&LONG[..12]).map(|_| ()),
+          // try_drain_prefix on shared node
+          _ => t.try_drain_prefix(&LONG[..12]).map(|_| ()),
+        };
+        let failed = left.replace(0) == 0;
+
+        // Snapshot MUST be untouched whether the op succeeded or failed.
+        assert!(
+          snap
+            .iter()
+            .map(|(k, v)| (k, v.0))
+            .eq(before.iter().cloned())
+        );
+        match res {
+          Err(AllocError) => {
+            assert!(failed);
+            assert!(t.iter().map(|(k, v)| (k, v.0)).eq(before.iter().cloned()));
+            assert_eq!(live.get(), before_live);
+          }
+          Ok(()) => {
+            assert!(!failed);
+          }
+        }
+        drop((t, snap));
+        assert_eq!(live.get(), 0);
+        if !failed {
+          assert!(at > 1, "op {op} should allocate at least once");
+          break;
+        }
+      }
+    }
+
+    // 3. `Path::push` spill (> 16 shared levels) and `SmallStack::push` spill (> 16
+    // branching levels in `values_below`) returning `Err(AllocError)` cleanly.
+    let depth = 20usize;
+    let mut deep = $radix::<u8, u64, _>::new_in(&full);
+    let mut prefix = Vec::with_capacity(depth + 1);
+    for d in 0..depth {
+      prefix.push(0u8);
+      deep.try_insert(&prefix, d as u64).unwrap();
+      let mut branch = prefix.clone();
+      branch.push(1u8);
+      deep.try_insert(&branch, 100 + d as u64).unwrap();
+    }
+    deep.try_insert(b"\x02".as_slice(), 9999).unwrap();
+    let deep_snap = deep.clone();
+    let deep_before: Vec<(Vec<u8>, u64)> = deep.iter().map(|(k, &v)| (k, v)).collect();
+
+    // Failing at allocation #1 on a deep shared key hits `Path::push` spill (level 17).
+    left.set(1);
+    let mut deep_key = vec![0u8; depth];
+    deep_key.push(2u8);
+    assert_eq!(deep.try_insert(&deep_key, 999), Err(AllocError));
+    left.set(0);
+    assert!(
+      deep
+        .iter()
+        .map(|(k, &v)| (k, v))
+        .eq(deep_before.iter().cloned())
+    );
+    assert!(
+      deep_snap
+        .iter()
+        .map(|(k, &v)| (k, v))
+        .eq(deep_before.iter().cloned())
+    );
+
+    // Failing at allocation #1 on bushy `try_delete_prefix` / `try_drain_descendants`
+    // hits `SmallStack::push` spill (17th branching level in `values_below`).
+    for at in 1..=3 {
+      left.set(at);
+      let res = deep.try_delete_prefix(b"\x00".as_slice());
+      left.set(0);
+      if res.is_err() {
+        assert!(
+          deep
+            .iter()
+            .map(|(k, &v)| (k, v))
+            .eq(deep_before.iter().cloned())
+        );
+        assert!(
+          deep_snap
+            .iter()
+            .map(|(k, &v)| (k, v))
+            .eq(deep_before.iter().cloned())
+        );
+      } else {
+        break;
+      }
+    }
+    drop((deep, deep_snap));
+  }};
+}
+
+#[test]
+fn all_try_mutators_preserve_trie_and_snapshots_on_alloc_error() {
+  use iradix::{sync::Radix as SyncRadix, unsync::Radix as UnsyncRadix};
+
+  check_try_mutators!(UnsyncRadix);
+  check_try_mutators!(SyncRadix);
+
+  // Also verify `sync::Txn` forwards every `try_*` method cleanly on OOM.
+  let left = Cell::new(0usize);
+  let full = Full(&left);
+  let mut base = SyncRadix::<u8, u64, _>::new_in(&full);
+  base.try_insert(LONG, 1).unwrap();
+  base.try_insert(SIBLING, 2).unwrap();
+  base.try_insert(b"z".as_slice(), 3).unwrap();
+  let mut txn = base.txn();
+  left.set(1);
+  assert_eq!(txn.try_insert(b"x".as_slice(), 4), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_remove(LONG), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_delete_exact(LONG), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_upsert_with(LONG, |_| Some(9)), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_remove_descendants(b"a".as_slice()), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_drain_descendants(b"a".as_slice()), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_delete_prefix(LONG), Err(AllocError));
+  left.set(1);
+  assert_eq!(txn.try_drain_prefix(LONG), Err(AllocError));
+  left.set(0);
+  let committed = txn.commit();
+  assert_eq!(committed.len(), 3);
+  assert_eq!(committed.get(LONG), Some(&1));
+  assert_eq!(base.get(LONG), Some(&1));
+}
+
+#[test]
+fn scan_prefix_upper_bounds_and_scratch_reuse_contracts() {
+  // 1. `scan_prefix` under `Full` allocator: plain-value edge (`Target::Value`) hit +
+  // multi-level `Target::Node` hit, alternating `try_next` and `try_next_back`.
+  let mut single_plain = unsync::Radix::<u8, u64>::new();
+  single_plain.insert(b"abcdefgh", 42);
+  for at in 1.. {
+    let left = Cell::new(at);
+    let mut scratch = Scratch::new_in(Full(&left));
+    let mut failures = 0usize;
+    let mut scan = match single_plain.scan_prefix(b"abc", &mut scratch) {
+      Ok(s) => s,
+      Err(AllocError) => {
+        failures += 1;
+        single_plain.scan_prefix(b"abc", &mut scratch).unwrap()
+      }
+    };
+    loop {
+      match scan.try_next_back() {
+        Ok(entry) => {
+          assert_eq!(entry, Some((b"abcdefgh".as_slice(), &42)));
+          break;
+        }
+        Err(AllocError) => failures += 1,
+      }
+    }
+    assert_eq!(scan.try_next(), Ok(None));
+    assert_eq!(scan.try_next_back(), Ok(None));
+    if failures == 0 {
+      assert!(at > 1);
+      break;
+    }
+  }
+
+  let mut trie = unsync::Radix::<u8, usize>::new();
+  let key: Vec<u8> = (0..26).collect();
+  for len in 0..=key.len() {
+    trie.insert(&key[..len], len);
+  }
+  for at in 1.. {
+    let left = Cell::new(at);
+    let mut scratch = Scratch::new_in(Full(&left));
+    let mut failures = 0usize;
+    let mut scan = match trie.scan_prefix(&key[..10], &mut scratch) {
+      Ok(s) => s,
+      Err(AllocError) => {
+        failures += 1;
+        trie.scan_prefix(&key[..10], &mut scratch).unwrap()
+      }
+    };
+    let mut expected = 10..=key.len();
+    while !expected.is_empty() {
+      match scan.try_next() {
+        Ok(entry) => {
+          let len = expected.next().unwrap();
+          assert_eq!(entry, Some((&key[..len], &len)));
+        }
+        Err(AllocError) => failures += 1,
+      }
+      match scan.try_next_back() {
+        Ok(entry) => {
+          let len = expected.next_back();
+          assert_eq!(entry.map(|(k, &v)| (k.len(), v)), len.map(|len| (len, len)));
+        }
+        Err(AllocError) => failures += 1,
+      }
+    }
+    assert_eq!(scan.try_next(), Ok(None));
+    if failures == 0 {
+      assert!(at > 4);
+      break;
+    }
+  }
+
+  // 2. Bounded upper-bound `scan` failing inside `back.put_at` under `Full`.
+  for at in 1.. {
+    let left = Cell::new(at);
+    let mut scratch = Scratch::new_in(Full(&left));
+    let bounds = (Included(&key[..8]), Excluded(&key[..22]));
+    let mut failures = 0usize;
+    let mut scan = match trie.scan::<[u8], _, _>(bounds, &mut scratch) {
+      Ok(s) => s,
+      Err(AllocError) => {
+        failures += 1;
+        trie.scan::<[u8], _, _>(bounds, &mut scratch).unwrap()
+      }
+    };
+    let mut got = Vec::new();
+    loop {
+      match scan.try_next_back() {
+        Ok(Some((k, &v))) => got.push((k.len(), v)),
+        Ok(None) => break,
+        Err(AllocError) => failures += 1,
+      }
+    }
+    let want: Vec<(usize, usize)> = (8..22).rev().map(|n| (n, n)).collect();
+    assert_eq!(got, want);
+    if failures == 0 {
+      assert!(at > 4);
+      break;
+    }
+  }
+
+  // 3. Reuse ONE `Scratch<u8, CountingAlloc>` across different value types (`u64`,
+  // `String`, `[u64; 5]`) and across `sync::Radix` and `unsync::Radix` (`room::reuse`).
+  let mem = CountingAlloc::default();
+  let mut scratch = Scratch::<u8, _>::new_in(mem.clone());
+  let mut t_u64 = sync::Radix::<u8, u64>::new();
+  let mut t_str = unsync::Radix::<u8, String>::new();
+  let mut t_big = sync::Radix::<u8, [u64; 5]>::new();
+  for i in 0u8..12 {
+    let k = [b'k', i, i.wrapping_add(1)];
+    t_u64.insert(&k, u64::from(i));
+    t_str.insert(&k, format!("v{i}"));
+    t_big.insert(&k, [u64::from(i); 5]);
+  }
+  for round in 0..3 {
+    let calls_before = mem.counts.alloc_calls.load(Relaxed);
+    {
+      let mut s = t_u64.scan::<[u8], _, _>(.., &mut scratch).unwrap();
+      let mut n = 0usize;
+      while let Some((k, &v)) = s.try_next().unwrap() {
+        assert_eq!(k, &[b'k', n as u8, (n as u8).wrapping_add(1)]);
+        assert_eq!(v, n as u64);
+        n += 1;
+      }
+      assert_eq!(n, 12);
+    }
+    {
+      let mut s = t_str.scan::<[u8], _, _>(.., &mut scratch).unwrap();
+      let mut n = 12usize;
+      while let Some((_, v)) = s.try_next_back().unwrap() {
+        n -= 1;
+        assert_eq!(v, &format!("v{n}"));
+      }
+      assert_eq!(n, 0);
+    }
+    {
+      let mut s = t_big.scan_prefix(b"k", &mut scratch).unwrap();
+      assert_eq!(s.try_next().unwrap().unwrap().1, &[0u64; 5]);
+      assert_eq!(s.try_next_back().unwrap().unwrap().1, &[11u64; 5]);
+    }
+    if round > 0 {
+      assert_eq!(mem.counts.alloc_calls.load(Relaxed), calls_before);
+    }
+  }
+  drop(scratch);
+  mem.assert_empty();
+
+  // 4. `Scratch` with `C: Drop` (`String`) and `C = Utf8` (split inside multi-byte char).
+  let drop_mem = CountingAlloc::default();
+  let mut drop_scratch = Scratch::<String, _>::new_in(drop_mem.clone());
+  let mut seg = unsync::Radix::<String, u32>::new();
+  seg.insert(BorrowedKey::new(&["a", "b", "c"]), 1);
+  seg.insert(BorrowedKey::new(&["a", "b", "d"]), 2);
+  seg.insert(BorrowedKey::new(&["a", "e"]), 3);
+  for _ in 0..2 {
+    let mut s = seg
+      .scan_prefix(BorrowedKey::new(&["a"]), &mut drop_scratch)
+      .unwrap();
+    let mut got = Vec::new();
+    while let Some((k, &v)) = s.try_next().unwrap() {
+      got.push((k.to_vec(), v));
+    }
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].1, 1);
+    assert_eq!(got[2].1, 3);
+  }
+  drop(drop_scratch);
+  drop_mem.assert_empty();
+
+  let utf8_mem = CountingAlloc::default();
+  let mut utf8_scratch = Scratch::<Utf8, _>::new_in(utf8_mem.clone());
+  let mut text = unsync::Radix::<Utf8, u32>::new();
+  for (k, v) in [("a", 1), ("aè", 2), ("aé", 3), ("漢", 4), ("漢字", 5)] {
+    text.insert(k, v);
+  }
+  {
+    let mut s = text.scan_prefix("a", &mut utf8_scratch).unwrap();
+    assert_eq!(s.try_next().unwrap(), Some(("a", &1)));
+    assert_eq!(s.try_next_back().unwrap(), Some(("aé", &3)));
+    assert_eq!(s.try_next().unwrap(), Some(("aè", &2)));
+    assert_eq!(s.try_next().unwrap(), None);
+  }
+  drop(utf8_scratch);
+  utf8_mem.assert_empty();
+
+  // 5. `Scratch` stays usable after `mem::forget(scan)` and after a panicking `Ord`.
+  let mut forget_scratch = Scratch::<u8>::new();
+  let scan = trie.scan::<[u8], _, _>(.., &mut forget_scratch).unwrap();
+  core::mem::forget(scan);
+  let mut scan = trie.scan::<[u8], _, _>(.., &mut forget_scratch).unwrap();
+  assert_eq!(scan.try_next().unwrap(), Some((b"".as_slice(), &0)));
+  drop(scan);
+
+  let panic_mem = CountingAlloc::default();
+  let mut panic_scratch = Scratch::<Component, _>::new_in(panic_mem.clone());
+  let mut cmp_trie = unsync::Radix::<Component, u32>::new();
+  cmp_trie.insert(&[Component(1), Component(2)], 1);
+  cmp_trie.insert(&[Component(3), Component(4)], 2);
+  // Warm up `panic_scratch` so memory is populated before the panicking scan takes it.
+  {
+    let mut warm = cmp_trie
+      .scan::<[Component], _, _>(.., &mut panic_scratch)
+      .unwrap();
+    assert_eq!(warm.try_next().unwrap().unwrap().1, &1);
+  }
+  let bad = [Component(99)];
+  expect_panic(|| {
+    let _ =
+      cmp_trie.scan::<[Component], _, _>((Included(bad.as_slice()), Unbounded), &mut panic_scratch);
+  });
+  {
+    let mut scan = cmp_trie
+      .scan::<[Component], _, _>(.., &mut panic_scratch)
+      .unwrap();
+    assert_eq!(scan.try_next().unwrap().unwrap().1, &1);
+    assert_eq!(scan.try_next_back().unwrap().unwrap().1, &2);
+    assert_eq!(scan.try_next().unwrap(), None);
+  }
+  drop(panic_scratch);
+  panic_mem.assert_empty();
+}
+
+#[test]
+fn shares_prefix_ptr_eq_and_first_last_value_allocate_nothing() {
+  let alloc = CountingAlloc::default();
+
+  // Empty, root-only, single-leaf, and populated tries on both faces.
+  let empty_u = unsync::Radix::<u8, u64, _>::new_in(alloc.clone());
+  let empty_s = sync::Radix::<u8, u64, _>::new_in(alloc.clone());
+  let mut u = unsync::Radix::<u8, u64, _>::new_in(alloc.clone());
+  u.insert(b"a/1", 1);
+  u.insert(b"a/2", 2);
+  u.insert(b"b/1", 3);
+  let u_snap = u.clone();
+  u.insert(b"a/3", 4);
+
+  let mut s_root = sync::Radix::<u8, String, _>::new_in(alloc.clone());
+  s_root.insert(b"", String::from("root"));
+  let s_root_snap = s_root.clone();
+
+  let mut s = sync::Radix::<u8, String, _>::new_in(alloc.clone());
+  s.insert(b"a/1", String::from("v1"));
+  s.insert(b"b/1", String::from("v2"));
+  let s_snap = s.clone();
+  s.insert(b"a/2", String::from("v3"));
+
+  let calls = alloc.counts.alloc_calls.load(Relaxed);
+  assert_zero_global_allocs(|| {
+    assert_eq!((empty_u.first_value(), empty_u.last_value()), (None, None));
+    assert_eq!((empty_s.first_value(), empty_s.last_value()), (None, None));
+    assert_eq!(
+      (
+        s_root.first_value().map(String::as_str),
+        s_root.last_value().map(String::as_str),
+      ),
+      (Some("root"), Some("root"))
+    );
+    assert_eq!((u.first_value(), u.last_value()), (Some(&1), Some(&3)));
+    assert_eq!(
+      (
+        s.first_value().map(String::as_str),
+        s.last_value().map(String::as_str),
+      ),
+      (Some("v1"), Some("v2"))
+    );
+
+    assert!(empty_u.ptr_eq(&empty_u));
+    assert!(s_root.ptr_eq(&s_root_snap));
+    assert!(!u.ptr_eq(&u_snap));
+    assert!(!s.ptr_eq(&s_snap));
+
+    assert!(u.shares_prefix(&u_snap, b"b/"));
+    assert!(!u.shares_prefix(&u_snap, b"a/"));
+    assert!(u.shares_prefix(&u_snap, b"a/1"));
+    assert!(s.shares_prefix(&s_snap, b"b/"));
+    assert!(!s.shares_prefix(&s_snap, b"a/"));
+    assert!(s.shares_prefix(&s_snap, b"a/1"));
+  });
+  assert_eq!(alloc.counts.alloc_calls.load(Relaxed), calls);
+
+  // `for_each_changed` with a distinct mark allocator (`&NoCloneAlloc`) asks nothing of `alloc`.
+  let mut marks = sync::Radix::<u8, &str, _>::new_in(&NoCloneAlloc);
+  marks.insert(b"a/", "a");
+  marks.insert(b"b/", "b");
+  let mut hit = Vec::new();
+  s.for_each_changed(&s_snap, &marks, |m| hit.push(*m));
+  assert_eq!(hit, ["a"]);
+  assert_eq!(alloc.counts.alloc_calls.load(Relaxed), calls);
+
+  drop((
+    empty_u,
+    empty_s,
+    u,
+    u_snap,
+    s_root,
+    s_root_snap,
+    s,
+    s_snap,
+    marks,
+  ));
+  alloc.assert_empty();
+}
