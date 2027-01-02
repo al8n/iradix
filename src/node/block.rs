@@ -1432,6 +1432,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   /// Edge `i` takes over the components of `low` and leads to where that has led. `room` is
   /// what [`Edge::room_for`] has made for the two. Gives back what is left: an empty label
   /// with where the edge has led, and the old place of its own label if that has moved.
+  #[inline]
   pub(crate) fn join_edge<'a>(
     &mut self,
     i: usize,
