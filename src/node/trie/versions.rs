@@ -80,6 +80,9 @@ impl<P: Counter, C: Component, V, A: Allocator> Place<'_, P, C, V, A> {
   }
 }
 
+/// The first component of a [`Side`]'s next edge, and what lies there.
+type Head<'a, P, C, V, A> = (&'a C, Place<'a, P, C, V, A>);
+
 /// The beginnings that a [`Place`] has at the current key, in ascending order.
 enum Side<'a, P: Counter, C, V, A: Allocator> {
   None,
@@ -107,7 +110,7 @@ impl<'a, P: Counter, C, V, A: Allocator> Side<'a, P, C, V, A> {
   }
 
   #[inline]
-  fn peek(&self) -> Option<(&'a C, Place<'a, P, C, V, A>)> {
+  fn peek(&self) -> Option<Head<'a, P, C, V, A>> {
     match *self {
       Self::None => None,
       Self::One(first, place) => Some((first, place)),
