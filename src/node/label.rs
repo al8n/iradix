@@ -518,6 +518,7 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
 
   /// Exactly the room that [`join`](Self::join) needs for both labels, or none if `up` has
   /// it already.
+  #[inline]
   pub(super) fn room_for(
     up: &Parts<C>,
     low: &Parts<C>,
@@ -536,6 +537,7 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
   /// # Safety
   ///
   /// The allocator of `room` is one of the trie (L2).
+  #[inline]
   pub(super) unsafe fn join(up: &mut Parts<C>, low: &mut Parts<C>, room: Option<&mut Self>) {
     if let Some(room) = room {
       room.parts.append(up, 0);
