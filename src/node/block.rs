@@ -1270,6 +1270,7 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   /// Puts a new node into edge `i`, after `n` components. That node gets `value`,
   /// or a leaf with `value` behind `rest`. Both halves of the label are moved. Gives back
   /// what [`Label::cut_off`] leaves over, to be dropped last.
+  #[inline]
   pub(crate) fn split_edge<'a>(
     &mut self,
     i: usize,
@@ -1284,8 +1285,12 @@ impl<P: Counter, C, V, A: Allocator> Link<P, C, V, A> {
   {
     let edge = self.edge_mut(i);
     let Middle { link, edges } = Middle::new(edge, n, rest, value, alloc)?;
-    // SAFETY: I5.
-    let (tail, left_over) = unsafe { Label::cut_off(&mut edge.parts, n, alloc) }?;
+    let (tail, left_over) = if edge.parts.is_inline() || edge.parts.suits(n) {
+      (Label::take_tail(&mut edge.parts, n, alloc)?, None)
+    } else {
+      // SAFETY: I5.
+      unsafe { Label::cut_off(&mut edge.parts, n, alloc) }?
+    };
 
     // From here on it only moves.
     let old = edge.replace_end(End::Node(link));
