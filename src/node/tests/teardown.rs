@@ -359,3 +359,143 @@ fn two_threads_let_go_at_the_same_time() {
     assert_eq!(Arc::strong_count(&value), 1);
   }
 }
+
+#[test]
+fn cleared_drop_with_unwinding_component_labels_and_large_values_leaks_nothing() {
+  use core::cmp::Ordering;
+
+  #[derive(Clone)]
+  struct OrdNoted<'a> {
+    order: usize,
+    _note: Noted<'a>,
+  }
+
+  impl PartialEq for OrdNoted<'_> {
+    fn eq(&self, other: &Self) -> bool {
+      self.order == other.order
+    }
+  }
+
+  impl Eq for OrdNoted<'_> {}
+
+  impl PartialOrd for OrdNoted<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+      Some(self.cmp(other))
+    }
+  }
+
+  impl Ord for OrdNoted<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+      self.order.cmp(&other.order)
+    }
+  }
+
+  #[derive(Clone)]
+  struct LargeNoted<'a> {
+    _pad: [u64; 5],
+    _note: Noted<'a>,
+  }
+
+  fn check_component_clear<P: Counter>() {
+    for at in 1..=8 {
+      let (log, alloc) = (Log::default(), BigAlloc::default());
+      let mut trie = Root::<P, OrdNoted<'_>, u32, BigAlloc>::new_in(alloc.clone());
+      trie.insert(walk(&[]), 0).unwrap();
+      for i in 0..6 {
+        let key: Vec<_> = (0..4)
+          .map(|_| OrdNoted {
+            order: i,
+            _note: log.note(),
+          })
+          .collect();
+        trie.insert(walk(&key), i as u32 + 1).unwrap();
+      }
+      log.unwind_at.set(Some(log.dropped.get() + at));
+      let unwound = catch_unwind(AssertUnwindSafe(|| {
+        trie.remove_descendants(walk(&[])).unwrap();
+      }))
+      .is_err();
+      assert!(unwound);
+      assert_eq!(trie.len(), 1);
+      assert_eq!(trie.count_values(), 1);
+      assert!(trie.is_canonical());
+      log.unwind_at.set(None);
+      drop(trie);
+      log.assert_each_dropped_once();
+      alloc.assert_empty();
+    }
+  }
+
+  fn check_large_value_unwind<P: Counter>() {
+    // 1. Unwinding during `Rest::run()` teardown on a wide node with VALUE_IN_FRONT == false.
+    let (log, alloc) = (Log::default(), BigAlloc::default());
+    let mut trie = Root::<P, u8, LargeNoted<'_>, BigAlloc>::new_in(alloc.clone());
+    trie
+      .insert(
+        walk(b""),
+        LargeNoted {
+          _pad: [0; 5],
+          _note: log.note(),
+        },
+      )
+      .unwrap();
+    for i in 0u8..20 {
+      trie
+        .insert(
+          walk(&[i]),
+          LargeNoted {
+            _pad: [u64::from(i); 5],
+            _note: log.note(),
+          },
+        )
+        .unwrap();
+    }
+    log.unwind_at.set(Some(log.dropped.get() + 5));
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(trie))).is_err());
+    log.assert_each_dropped_once();
+    alloc.assert_empty();
+
+    // 2. Unwinding during `Cleared::drop()` (`remove_descendants`) on a wide node.
+    let (log, alloc) = (Log::default(), BigAlloc::default());
+    let mut trie = Root::<P, u8, LargeNoted<'_>, BigAlloc>::new_in(alloc.clone());
+    trie
+      .insert(
+        walk(b""),
+        LargeNoted {
+          _pad: [0; 5],
+          _note: log.note(),
+        },
+      )
+      .unwrap();
+    for i in 0u8..20 {
+      trie
+        .insert(
+          walk(&[i]),
+          LargeNoted {
+            _pad: [u64::from(i); 5],
+            _note: log.note(),
+          },
+        )
+        .unwrap();
+    }
+    log.unwind_at.set(Some(log.dropped.get() + 3));
+    assert!(
+      catch_unwind(AssertUnwindSafe(|| {
+        trie.remove_descendants(walk(b"")).unwrap();
+      }))
+      .is_err()
+    );
+    assert_eq!(trie.len(), 1);
+    assert_eq!(trie.count_values(), 1);
+    assert!(trie.is_canonical());
+    log.unwind_at.set(None);
+    drop(trie);
+    log.assert_each_dropped_once();
+    alloc.assert_empty();
+  }
+
+  check_component_clear::<RcKind>();
+  check_component_clear::<ArcKind>();
+  check_large_value_unwind::<RcKind>();
+  check_large_value_unwind::<ArcKind>();
+}
