@@ -5,7 +5,7 @@ use super::walk;
 use crate::{
   Component, RadixKey, SharedAllocator,
   node::{
-    Cursor, IterWalk, Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter,
+    ArcKind, Cursor, IterWalk, Link, RcKind, Root, block::Edge, bytes::is_plain, count::Counter,
     room::NoRoom,
   },
 };
@@ -870,4 +870,93 @@ fn a_node_has_no_more_edges_than_there_are_bytes() {
   assert_eq!(trie.root_child_count(), 256);
   drop(trie);
   assert_nothing_lives();
+}
+
+/// Targeted OOM and unwind sweep that runs even under Miri for shapes that `for_each_case`
+/// trims under `cfg!(miri)`: long heap labels (> 16), wide byte tables (> 16 edges),
+/// empty key / empty trie, and `ArcKind`.
+fn check_targeted_oom_and_unwind<P: Counter, C: Letter, V: Stored>() {
+  let cases: &[(&[&[u8]], Op, &[u8], Sharing)] = &[
+    (
+      &[&LONG[..9], &LONG[..18], b"abcdefghiX", b"b"],
+      Op::Insert,
+      &LONG[..12],
+      Sharing::All,
+    ),
+    (
+      &[&LONG[..9], &LONG[..18], b"abcdefghiX", b"b"],
+      Op::Remove,
+      &LONG[..9],
+      Sharing::AllBut(0),
+    ),
+    (
+      &[&LONG[..9], &LONG[..18], b"abcdefghiX", b"b"],
+      Op::DrainPrefix,
+      &LONG[..9],
+      Sharing::All,
+    ),
+    (&WIDE, Op::Insert, b"9", Sharing::All),
+    (&WIDE, Op::Remove, b"3", Sharing::All),
+    (&WIDE, Op::DeletePrefix, b"3", Sharing::Own),
+    (&[b"", b"a"], Op::Remove, b"", Sharing::All),
+    (&[], Op::Insert, b"", Sharing::Own),
+  ];
+
+  for &(keys, op, place, sharing) in cases {
+    let key = comps::<C>(place);
+    // OOM sweep.
+    for at in steps() {
+      let (mut trie, snapshot, mut model) = world::<P, C, V>(keys, sharing);
+      let before = entries(&trie);
+      let kept = snapshot.as_ref().map(entries);
+      ROOM.set(at);
+      let result = edit(op, &mut trie, &key);
+      let was_full = ROOM.replace(0) == 0;
+      match result {
+        Ok(outcome) => {
+          assert!(!was_full);
+          assert_eq!(outcome, expected(op, &mut model, place));
+          assert_eq!(entries(&trie), model);
+        }
+        Err(_) => assert_eq!(entries(&trie), before),
+      }
+      assert_eq!(snapshot.as_ref().map(entries), kept);
+      drop((trie, snapshot));
+      if !was_full {
+        break;
+      }
+    }
+    // Unwind sweep.
+    for at in steps() {
+      let (mut trie, snapshot, mut model) = world::<P, C, V>(keys, sharing);
+      let before = entries(&trie);
+      let kept = snapshot.as_ref().map(entries);
+      arm(at, unwind);
+      let result = catch_unwind(AssertUnwindSafe(|| edit(op, &mut trie, &key)));
+      let unwound = disarm();
+      match result {
+        Ok(outcome) => {
+          assert_eq!(outcome.unwrap(), expected(op, &mut model, place));
+          assert_eq!(entries(&trie), model);
+        }
+        Err(_) => {
+          assert_eq!(entries(&trie), before);
+        }
+      }
+      assert_eq!(snapshot.as_ref().map(entries), kept);
+      drop((trie, snapshot));
+      if !unwound {
+        break;
+      }
+    }
+    drop(key);
+    assert_nothing_lives();
+  }
+}
+
+#[test]
+fn miri_long_labels_wide_table_and_arc_kind_oom_and_unwind() {
+  check_targeted_oom_and_unwind::<ArcKind, u8, Val>();
+  check_targeted_oom_and_unwind::<ArcKind, Comp<Item>, Val>();
+  check_targeted_oom_and_unwind::<RcKind, u8, u32>();
 }

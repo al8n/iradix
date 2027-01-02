@@ -160,3 +160,68 @@ fn a_subtree_is_removed() {
     &[(b"a", 1), (b"b", 5)],
   );
 }
+
+/// Thread 1 reads the shared subtree from the old snapshot before dropping it, while
+/// Thread 2 mutates the derived transaction in place across the 2 -> 1 count drop.
+#[test]
+fn a_snapshot_is_read_before_drop_while_writer_mutates() {
+  loom::model(|| {
+    let live = Live::default();
+    let snapshot = sample(&live);
+    let mut txn = snapshot.txn();
+    txn.insert(b"b".as_slice(), 5);
+    let thread = loom::thread::spawn(move || {
+      assert_eq!(snapshot.get(b"a".as_slice()), Some(&1));
+      assert_eq!(snapshot.get(b"ab".as_slice()), Some(&2));
+      assert_eq!(snapshot.get(b"ac".as_slice()), Some(&3));
+      drop(snapshot);
+    });
+    assert_eq!(txn.insert(b"a".as_slice(), 11), Some(1));
+    assert_eq!(txn.remove(b"ab".as_slice()), Some(2));
+    thread.join().unwrap();
+
+    let trie = txn.commit();
+    assert_eq!(trie.get(b"a".as_slice()), Some(&11));
+    assert_eq!(trie.get(b"ab".as_slice()), None);
+    assert_eq!(trie.get(b"ac".as_slice()), Some(&3));
+    assert_eq!(trie.get(b"b".as_slice()), Some(&5));
+    drop(trie);
+    live.assert_none();
+  });
+}
+
+/// Boxed values and heap labels (> 16 bytes) read from an old snapshot while a writer
+/// mutates and joins labels in the derived transaction.
+#[test]
+fn a_boxed_long_label_is_read_and_mutated() {
+  use std::boxed::Box;
+
+  const P: &[u8] = b"0123456789abcdef_p";
+  const Q: &[u8] = b"0123456789abcdef_p/0123456789abcdef_q";
+
+  loom::model(|| {
+    let live = Live::default();
+    let mut txn = Radix::<u8, Box<u32>, Live>::new_in(live.clone()).txn();
+    txn.insert(P, Box::new(1));
+    txn.insert(Q, Box::new(2));
+    txn.insert(b"z".as_slice(), Box::new(9));
+    let snapshot = txn.commit();
+
+    let mut txn = snapshot.txn();
+    txn.insert(b"z".as_slice(), Box::new(10));
+    let thread = loom::thread::spawn(move || {
+      assert_eq!(snapshot.get(P), Some(&Box::new(1)));
+      assert_eq!(snapshot.get(Q), Some(&Box::new(2)));
+      drop(snapshot);
+    });
+    assert_eq!(txn.remove(P), Some(Box::new(1)));
+    thread.join().unwrap();
+
+    let trie = txn.commit();
+    assert_eq!(trie.get(P), None);
+    assert_eq!(trie.get(Q), Some(&Box::new(2)));
+    assert_eq!(trie.get(b"z".as_slice()), Some(&Box::new(10)));
+    drop(trie);
+    live.assert_none();
+  });
+}

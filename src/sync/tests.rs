@@ -2154,3 +2154,339 @@ fn a_transaction_can_take_a_trie_over() {
   assert_eq!(same.strong_count(), 2);
   assert_eq!(txn.commit().len(), 2);
 }
+
+// ----- snapshot isolation across all mutators, layouts, and threads -------
+
+#[derive(Clone, Debug)]
+enum FullOp {
+  Insert(Vec<u8>, u32),
+  Remove(Vec<u8>),
+  DeleteExact(Vec<u8>),
+  Upsert(Vec<u8>, Option<u32>),
+  RemoveDescendants(Vec<u8>),
+  DeletePrefix(Vec<u8>),
+  DrainDescendants(Vec<u8>),
+  DrainPrefix(Vec<u8>),
+  Clear,
+  Snapshot,
+  Forget(usize),
+}
+
+fn full_op_strategy() -> impl Strategy<Value = FullOp> {
+  prop_oneof![
+    4 => (key_strategy(), 0u32..1000).prop_map(|(k, v)| FullOp::Insert(k, v)),
+    2 => key_strategy().prop_map(FullOp::Remove),
+    1 => key_strategy().prop_map(FullOp::DeleteExact),
+    2 => (key_strategy(), prop::option::of(0u32..1000)).prop_map(|(k, v)| FullOp::Upsert(k, v)),
+    1 => key_strategy().prop_map(FullOp::RemoveDescendants),
+    1 => key_strategy().prop_map(FullOp::DeletePrefix),
+    1 => key_strategy().prop_map(FullOp::DrainDescendants),
+    1 => key_strategy().prop_map(FullOp::DrainPrefix),
+    1 => Just(FullOp::Clear),
+    2 => Just(FullOp::Snapshot),
+    1 => (0usize..3).prop_map(FullOp::Forget),
+  ]
+}
+
+fn model_drain_sync(model: &mut BTreeMap<Vec<u8>, u32>, prefix: &[u8], with_key: bool) -> Vec<u32> {
+  let goes = |k: &[u8]| k.starts_with(prefix) && (with_key || k.len() > prefix.len());
+  let values = model
+    .iter()
+    .filter(|(k, _)| goes(k))
+    .map(|(_, v)| *v)
+    .collect();
+  model.retain(|k, _| !goes(k));
+  values
+}
+
+proptest! {
+  #![proptest_config(proptest_cfg())]
+  #[test]
+  fn sync_model_with_snapshots_matches_reference(
+    ops in prop::collection::vec(full_op_strategy(), 0..if cfg!(miri) { 14 } else { 60 }),
+    via_txn in any::<bool>(),
+  ) {
+    let mut trie: Trie = Radix::new();
+    let mut model: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut snapshots: Vec<(Trie, BTreeMap<Vec<u8>, u32>)> = Vec::new();
+    for op in ops {
+      let mut txn = if via_txn { Some(trie.txn()) } else { None };
+      let target: &mut Trie = match txn.as_mut() {
+        Some(t) => t,
+        None => &mut trie,
+      };
+      match op {
+        FullOp::Snapshot => {
+          snapshots.truncate(2);
+          snapshots.push((target.clone(), model.clone()));
+        }
+        FullOp::Forget(i) => {
+          if i < snapshots.len() {
+            snapshots.remove(i);
+          }
+        }
+        FullOp::Insert(k, v) => {
+          prop_assert_eq!(target.insert(&k, v), model.insert(k, v));
+        }
+        FullOp::Remove(k) => {
+          prop_assert_eq!(target.remove(k.as_slice()), model.remove(&k));
+        }
+        FullOp::DeleteExact(k) => {
+          prop_assert_eq!(target.delete_exact(k.as_slice()), model.remove(&k).is_some());
+        }
+        FullOp::Upsert(k, v) => {
+          let mut got = None;
+          target.upsert_with(k.as_slice(), |old| {
+            got = old;
+            v
+          });
+          let want = match v {
+            Some(v) => model.insert(k, v),
+            None => model.remove(&k),
+          };
+          prop_assert_eq!(got, want);
+        }
+        FullOp::RemoveDescendants(k) => {
+          let want = model_drain_sync(&mut model, &k, false).len();
+          prop_assert_eq!(target.remove_descendants(k.as_slice()), want);
+        }
+        FullOp::DeletePrefix(k) => {
+          let want = model_drain_sync(&mut model, &k, true).len();
+          prop_assert_eq!(target.delete_prefix(k.as_slice()), want);
+        }
+        FullOp::DrainDescendants(k) => {
+          let want = model_drain_sync(&mut model, &k, false);
+          prop_assert_eq!(target.drain_descendants(k.as_slice()), want);
+        }
+        FullOp::DrainPrefix(k) => {
+          let want = model_drain_sync(&mut model, &k, true);
+          prop_assert_eq!(target.drain_prefix(k.as_slice()), want);
+        }
+        FullOp::Clear => {
+          target.clear();
+          model.clear();
+        }
+      }
+      if let Some(t) = txn {
+        trie = t.commit();
+      }
+      prop_assert_eq!(trie.len(), model.len());
+      prop_assert_eq!(trie.count_values(), trie.len());
+      prop_assert!(trie.is_canonical());
+      prop_assert!(trie.iter().eq(model.iter().map(|(k, v)| (k.clone(), v))));
+      for (snap, snap_model) in &snapshots {
+        prop_assert_eq!(snap.len(), snap_model.len());
+        prop_assert_eq!(snap.count_values(), snap.len());
+        prop_assert!(snap.is_canonical());
+        prop_assert!(snap.iter().eq(snap_model.iter().map(|(k, v)| (k.clone(), v))));
+      }
+    }
+  }
+}
+
+#[test]
+fn sync_snapshot_isolation_wide_table_long_labels_and_boxed_values() {
+  use std::{boxed::Box, format, string::String};
+
+  // Wide node (> 16 edges: crosses LIST -> 256-byte table) + long heap labels (> 16 bytes)
+  // + boxed values, mutating across 16 <-> 17 boundary and clear_edges + reinsert.
+  let mut trie: Radix<u8, Box<u64>> = Radix::new();
+  let mut expected: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+  trie.insert(b"".as_slice(), Box::new(999));
+  expected.insert(Vec::new(), 999);
+  for i in 0u8..22 {
+    let mut k = vec![i; 20];
+    k.push(b'x');
+    trie.insert(&k, Box::new(u64::from(i)));
+    expected.insert(k, u64::from(i));
+  }
+  let mut long_child = vec![5u8; 20];
+  long_child.extend_from_slice(b"extra-long-suffix-for-join");
+  trie.insert(&long_child, Box::new(500));
+  expected.insert(long_child.clone(), 500);
+
+  let snap_wide = trie.clone();
+  let mut txn = trie.txn();
+  // Shrink across 22 -> 17 -> 16 -> 15 on a shared wide table.
+  for i in 15u8..22 {
+    let mut k = vec![i; 20];
+    k.push(b'x');
+    assert_eq!(txn.remove(&k), Some(Box::new(u64::from(i))));
+  }
+  // Remove intermediate node so long labels join under a shared parent.
+  let mut k5 = vec![5u8; 20];
+  k5.push(b'x');
+  assert!(txn.delete_exact(&k5));
+  txn.upsert_with(&long_child, |old| {
+    assert_eq!(old, Some(Box::new(500)));
+    Some(Box::new(501))
+  });
+  let snap_mid = txn.commit();
+
+  // Clear all edges of a wide owned node (> 16 edges), then reinsert into the same node.
+  let mut wide_own: Radix<u8, Box<u64>> = Radix::new();
+  wide_own.insert(b"".as_slice(), Box::new(0));
+  for i in 0u8..20 {
+    wide_own.insert(&[i], Box::new(u64::from(i) + 1));
+  }
+  assert_eq!(wide_own.remove_descendants(b"".as_slice()), 20);
+  assert_eq!(wide_own.len(), 1);
+  assert!(wide_own.is_canonical());
+  for i in (0u8..20).rev() {
+    assert_eq!(wide_own.insert(&[i], Box::new(u64::from(i) + 100)), None);
+  }
+  assert_eq!(wide_own.len(), 21);
+  assert!(wide_own.is_canonical());
+  for i in 0u8..20 {
+    assert_eq!(wide_own.get(&[i]), Some(&Box::new(u64::from(i) + 100)));
+  }
+
+  // Mixed-ownership Cut::Join and Cut::Fold: owned parent over shared child.
+  let mut plain_base: Radix<u8, u64> = Radix::new();
+  plain_base.insert(b"a".as_slice(), 1);
+  plain_base.insert(b"ab".as_slice(), 2);
+  plain_base.insert(b"z".as_slice(), 9);
+  let mut plain_work = plain_base.clone();
+  plain_work.insert(b"z".as_slice(), 10); // root is ours; "a" child is still shared
+  assert_eq!(plain_work.remove(b"ab".as_slice()), Some(2)); // Cut::Fold on shared child
+  assert_eq!(plain_work.get(b"a".as_slice()), Some(&1));
+  assert_eq!(plain_work.get(b"ab".as_slice()), None);
+  assert_eq!(plain_base.get(b"ab".as_slice()), Some(&2));
+  assert!(plain_work.is_canonical() && plain_base.is_canonical());
+
+  let mut join_base: Radix<u8, Box<u64>> = Radix::new();
+  join_base.insert(b"px/1".as_slice(), Box::new(1));
+  join_base.insert(b"px/2".as_slice(), Box::new(2));
+  join_base.insert(b"z".as_slice(), Box::new(9));
+  let mut join_work = join_base.clone();
+  join_work.insert(b"z".as_slice(), Box::new(10)); // root is ours; "px/" child is shared
+  assert_eq!(join_work.remove(b"px/1".as_slice()), Some(Box::new(1))); // Cut::Join on shared child
+  assert_eq!(join_work.get(b"px/2".as_slice()), Some(&Box::new(2)));
+  assert_eq!(join_base.get(b"px/1".as_slice()), Some(&Box::new(1)));
+  assert!(join_work.is_canonical() && join_base.is_canonical());
+
+  // UTF-8 wide table (> 16 edges) + multi-byte split + long labels (> 16 bytes).
+  let mut text: Radix<Utf8, String> = Radix::new();
+  let mut text_model: BTreeMap<String, String> = BTreeMap::new();
+  for ch in 'a'..='u' {
+    let k = format!("{ch}é/long-segment-over-sixteen-bytes");
+    let v = format!("val-{ch}");
+    text.insert(&k, v.clone());
+    text_model.insert(k, v);
+  }
+  text.insert("aè/long-segment-over-sixteen-bytes", String::from("grave"));
+  text_model.insert(
+    String::from("aè/long-segment-over-sixteen-bytes"),
+    String::from("grave"),
+  );
+  let text_snap = text.clone();
+  assert_eq!(text.delete_prefix("a"), 2);
+  assert_eq!(
+    text.remove("bé/long-segment-over-sixteen-bytes"),
+    Some(String::from("val-b"))
+  );
+  assert!(text.is_canonical());
+  assert!(text_snap.is_canonical());
+  assert!(
+    text_snap
+      .iter()
+      .eq(text_model.iter().map(|(k, v)| (k.clone(), v)))
+  );
+
+  // Verify original wide snapshot stayed 100% untouched.
+  assert!(snap_wide.is_canonical());
+  assert!(snap_mid.is_canonical());
+  assert!(
+    snap_wide
+      .iter()
+      .map(|(k, v)| (k, **v))
+      .eq(expected.into_iter())
+  );
+}
+
+/// Thread 1 reads shared nodes (plain + boxed values, long heap labels, wide table) from
+/// an old snapshot and then drops it while Thread 2 mutates a derived trie in place across
+/// the `strong_count` 2 -> 1 transition (`ArcKind::get` `Acquire` ordering).
+///
+/// The `two_threads` name ensures Miri CI runs this under `-Zmiri-many-seeds=0..64`.
+#[test]
+fn two_threads_read_snapshot_while_writer_mutates_in_place() {
+  use std::{
+    boxed::Box,
+    sync::{Arc, Barrier},
+    thread,
+  };
+
+  let rounds = if cfg!(miri) { 1 } else { 32 };
+  for round in 0..rounds {
+    let mut base: Radix<u8, Box<u64>> = Radix::new();
+    let long_a = b"a/abcdefghijklmnopqrstuvwxyz";
+    let long_b = b"a/abcdefghijklmnopqrstuvwx_2";
+    base.insert(b"a".as_slice(), Box::new(1));
+    base.insert(long_a.as_slice(), Box::new(2));
+    base.insert(long_b.as_slice(), Box::new(3));
+    for i in 0u8..18 {
+      base.insert(&[b'a', b'/', i], Box::new(10 + u64::from(i)));
+    }
+    base.insert(b"other".as_slice(), Box::new(99));
+
+    let mut work = base.clone();
+    // Copy root so root is owned by `work`, while the "a" subtree is shared (count == 2).
+    work.insert(b"other".as_slice(), Box::new(100));
+
+    let expected_a: Vec<(Vec<u8>, u64)> = base
+      .walk_prefix(b"a".as_slice())
+      .map(|(k, v)| (k, **v))
+      .collect();
+    let barrier = Arc::new(Barrier::new(2));
+
+    let final_work = thread::scope(|scope| {
+      let b1 = Arc::clone(&barrier);
+      let reader = scope.spawn(move || {
+        b1.wait();
+        assert_eq!(base.get(b"a".as_slice()), Some(&Box::new(1)));
+        assert_eq!(base.get(long_a.as_slice()), Some(&Box::new(2)));
+        assert_eq!(base.get(long_b.as_slice()), Some(&Box::new(3)));
+        assert_eq!(base.get(b"other".as_slice()), Some(&Box::new(99)));
+        let got: Vec<(Vec<u8>, u64)> = base
+          .walk_prefix(b"a".as_slice())
+          .map(|(k, v)| (k, **v))
+          .collect();
+        assert_eq!(got, expected_a);
+        drop(base);
+      });
+
+      let b2 = Arc::clone(&barrier);
+      let writer = scope.spawn(move || {
+        b2.wait();
+        match round % 4 {
+          0 => {
+            assert_eq!(
+              work.insert(long_a.as_slice(), Box::new(20)),
+              Some(Box::new(2))
+            );
+            assert_eq!(work.remove(long_b.as_slice()), Some(Box::new(3)));
+          }
+          1 => {
+            work.upsert_with(b"a".as_slice(), |old| old.map(|v| Box::new(*v + 10)));
+            assert!(work.delete_exact(&[b'a', b'/', 17]));
+            assert!(work.delete_exact(&[b'a', b'/', 16]));
+          }
+          2 => {
+            assert_eq!(work.remove_descendants(b"a".as_slice()), 20);
+          }
+          _ => {
+            assert_eq!(work.delete_prefix(b"a".as_slice()), 21);
+          }
+        }
+        work
+      });
+
+      reader.join().unwrap();
+      writer.join().unwrap()
+    });
+
+    assert!(final_work.is_canonical());
+    assert_eq!(final_work.count_values(), final_work.len());
+  }
+}

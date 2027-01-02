@@ -28,3 +28,10 @@ path = "fuzz_targets/ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "model"
+path = "fuzz_targets/model.rs"
+test = false
+doc = false
+bench = false
