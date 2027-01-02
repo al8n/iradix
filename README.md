@@ -50,7 +50,7 @@ Version 0.6 requires **Rust 1.100**. Both the default `std` build and the
   allocates nothing for every built-in key, `Path` / `PathBuf` included** (a slice key
   borrows `&C` and a `Path` yields borrowed components). Storing components
   can allocate inside the component itself, as for an `OsString` in a path key. Every query accepts a key implementing
-  `RadixKey<Stored = C>`, and `C` can be any type that is `Ord + Clone`.
+  `RadixKey<Stored = C>`, and `C` can be any type that is `Ord + Clone` (or [`Utf8`] for string tries).
 - **Strings are strings.** A `Radix<Utf8, V>` takes `&str` keys, is sorted as `str` is,
   and gives its keys back as `String`s. [`Utf8`] is a byte of a string, so a trie of
   strings stays apart from one of other bytes.
@@ -161,8 +161,8 @@ allocator and `allocator()` to borrow it from a trie or transaction.
 
 `new_in` takes a [`SharedAllocator`]: one whose clones are the same allocator, because
 a trie frees with one clone what another one has given. `Global` is one, and so is
-`System` with the feature `std`. Every other allocator can be used by reference, or in
-an `Rc` or an `Arc`:
+`System` with the feature `std`. Every other allocator can be used by reference (including
+arenas that implement `Allocator` only by reference), or in an `Rc` or an `Arc`:
 
 ```rust
 use iradix::unsync::Radix;
@@ -229,7 +229,9 @@ build with at least `alloc`.
   node copies each label of more than 16 bytes as well. That is little for most nodes, and
   about 8 KiB for one with an edge for every byte, such as the root of a trie of random
   keys. A batch of edits pays it once.
-- A node does not give room back when it loses edges.
+- A node does not give room back when it loses edges. Edge labels do: when a label is
+  split or collected, any half that fits in the edge moves back into it, and no label
+  buffer stays more than twice as large as its label needs.
 - A value that is an integer or a float of at most 64 bits, a `bool`, a `char` or `()`
   lies in the edge that leads to it. Any other value, an `Arc` too, has a block of its
   own.
@@ -240,11 +242,23 @@ An edit does everything that can fail before it changes anything: it compares an
 clones components, clones values, and allocates. If user code panics on the way, or
 the allocator has no room, the entries, `len` and every snapshot are as they were.
 This holds for `insert`, `remove`, `delete_exact`, `delete_prefix`,
-`remove_descendants` and the `drain_` functions.
+`remove_descendants`, the `drain_` functions, and their `try_` forms.
 
-`upsert_with` has one exception. If no snapshot shares the entry, the closure gets the
-value itself, without a clone. If the closure panics then, that one entry is gone, and
-the rest of the trie is right.
+`upsert_with` has one exception for values that do not lie in the edge (anything other
+than an integer or float of at most 64 bits, `bool`, `char` or `()`). If no snapshot
+shares the entry, the closure gets the value itself without a clone, and no room is
+allocated ahead of the closure, so an in-place replacement works even in a full
+allocator. If the closure panics then, that one entry is gone and the rest of the trie
+is right. Removing that entry (when the closure returns `None` or panics) can need room
+to join two edge labels; that room is allocated after the closure, and if the allocator
+has no room or unwinds then, the process aborts because the old value is already gone
+and no valid trie could be left behind. For a value that lies in the edge, the closure
+always gets a copy, so a panic changes nothing.
+
+`try_upsert_with` keeps the strong guarantee on allocation failure: it allocates any
+removal room before moving a uniquely owned value into the closure, and if the
+allocator is full it lends a clone instead (so an in-place replacement still succeeds,
+and returning `None` returns `AllocError` with the trie unchanged).
 
 What leaves the trie is dropped last. So a destructor that panics finds the trie
 right, without the entries that were removed. Dropping a trie takes a constant part of

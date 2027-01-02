@@ -21,8 +21,9 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
 - `FromIterator<(Vec<C>, V)>` for `unsync::Radix` (both faces now implement it for every
   `C: Component`, checking UTF-8 validity for `Utf8`).
 - `SharedAllocator` (`unsafe trait SharedAllocator: Allocator + Clone`), implemented for
-  `Global`, `System` (with `std`), `&A`, `Rc<A>` and `Arc<A>` (for any
-  `A: Allocator + ?Sized`).
+  `Global`, `System` (with `std`), `&'a A` (whenever `&'a A: Allocator`, including
+  arenas that implement `Allocator` only by reference), and `Rc<A>` / `Arc<A>` (for any
+  `A: Allocator + ?Sized`, with `target_has_atomic = "ptr"` for `Arc`).
 - `Utf8`, a byte of a string, and `Component`, which is every type that is `Ord + Clone`
   and `Utf8`.
 - `RadixKey::as_stored`: a key type whose components lie side by side can say so, and a
@@ -37,16 +38,24 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
 
 ### Changed
 
-- **BREAKING:** `str` and `String` keys have `Utf8` components instead of `char`s. A trie
-  of strings is a `Radix<Utf8, V>` now. It is in the same order, and it gives its keys
+- **BREAKING:** `str` and `String` keys have `Utf8` components instead of `char`s: their
+  `RadixKey` impls now yield `Component<'a> = &'a Utf8` via `core::slice::Iter<'a, Utf8>`
+  (instead of `char` via `core::str::Chars<'a>`) and store `Stored = Utf8`. A trie of
+  strings is a `Radix<Utf8, V>` now. It is in the same order, and it gives its keys
   back as `String`s: `iter`, `keys`, `range`, `walk_prefix`, `walk_path`, `minimum` and
   `maximum` do. `[char]` and `Vec<char>` keys still have a `Radix<char, V>`.
 - **BREAKING:** `RadixKey::Owned` is renamed to `RadixKey::Stored` (and bound by
   `Component` instead of `Ord + Clone`), `RadixKey::to_owned` is renamed to
-  `RadixKey::to_stored`, and contiguous slice access is `RadixKey::as_stored`, so
-  importing `RadixKey` does not collide with `ToOwned::to_owned` from the prelude.
-- **BREAKING:** `sync::Txn::allocator`, `len` and `is_empty` are no longer `const`: they
-  are those of the `Radix` in it.
+  `RadixKey::to_stored`, `RadixKey::compare` takes `&Self::Stored`, and contiguous slice
+  access is `RadixKey::as_stored`, so importing `RadixKey` does not collide with
+  `ToOwned::to_owned` from the prelude. Read methods, `FromIterator`, `PathEntries`, and
+  cursor iterator trait impls now bound on `C: Component` (requiring `Ord + Clone` for
+  non-`Utf8` components; `Clone` on `Values` and `Descendants` requires `C: Clone`
+  instead of `A: Clone`).
+- **BREAKING:** `sync::Txn` exposes all methods except `commit` through `Deref` /
+  `DerefMut` to `sync::Radix` rather than as inherent methods: `allocator`, `len` and
+  `is_empty` are no longer `const`, and fully-qualified `Txn::*` calls move to
+  `sync::Radix::*` or method syntax.
 - **BREAKING:** Every iterator goes from both ends, so there is none for the opposite
   order any more. `RevValues`, `RevDescendants` and `RevRange` are gone, and the
   functions that made them:
@@ -77,7 +86,8 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
   the way, and keeps no copy of a bound.
 - An edit copies each node that a snapshot shares once, with the change already in the
   copy. A removal under a snapshot allocates between a third and an eighth of what it
-  did, and an insertion moves the halves of a label that it splits.
+  did, and an insertion moves the halves of a label that it splits, keeping any short
+  label in the edge and every label buffer at most twice as large as its label needs.
 - A node is one block of memory with its edges in it. The edge for a byte is found at
   once, in a list of 16 or in a table of 256, and nothing else of the node is read on the
   way. An edge with a label of up to 16 bytes takes 32 bytes. A node keeps its room when
@@ -87,7 +97,12 @@ See [MIGRATING.md](MIGRATING.md) for a step-by-step guide from 0.5 to 0.6.
   `upsert_with` copies such a value for the closure, so there a closure that panics
   changes nothing.
 - Everything that can fail in an edit comes before the first change, the allocator's
-  calls too.
+  calls too — except in `upsert_with` on a uniquely owned value that does not lie in the
+  edge, which allocates no removal room ahead of the closure (so in-place updates work in
+  a full allocator) and aborts if joining labels fails or unwinds after the closure
+  returns `None` or panics. `try_upsert_with` still reserves ahead of the closure
+  (falling back to lending a clone when full) and leaves the trie unchanged on
+  `AllocError`.
 - `sync::Radix::new` and `new_in` are `const` in every build, and `Txn::commit` asks for
   nothing more than `A: Allocator`.
 - No feature brings a dependency any more: `std` and `alloc` are left.

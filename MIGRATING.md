@@ -16,9 +16,11 @@ its replacement.
 4. Replace the removed `watch` / `future` / `tokio` / `smol` features with `ptr_eq`,
    `shares_prefix`, and `for_each_changed`.
 5. Rename `RadixKey::Owned` / `to_owned` to `RadixKey::Stored` / `to_stored`, update any
-   generic code assuming `RadixKey::Stored: Ord + Clone` to `Component` if it should
-   accept `Utf8`, replace `Ancestors::as_slice` / `PathEntries::as_slice` with
-   `.collect()`, and drop `const` expectations on `sync::Txn::{allocator, len, is_empty}`.
+   generic code assuming `C: Ord` or `C: Ord + Clone` to `Component` (note `Component`
+   requires `Clone` for non-`Utf8` types, affecting read methods, `PathEntries`,
+   `Values`, and `Descendants`), replace `Ancestors::as_slice` / `PathEntries::as_slice`
+   with `.collect()`, and drop `const` / inherent-UFCS expectations on
+   `sync::Txn` methods other than `commit`.
 
 ---
 
@@ -58,6 +60,9 @@ Notes:
 
 - `[char]`, `Vec<char>`, and `[char; N]` keys still use `Radix<char, V>` and still yield
   `Vec<char>`.
+- On `<str as RadixKey>` and `<String as RadixKey>`, the associated types changed from
+  `Component<'a> = char`, `Iter<'a> = core::str::Chars<'a>`, `Owned = char` to
+  `Component<'a> = &'a Utf8`, `Iter<'a> = core::slice::Iter<'a, Utf8>`, `Stored = Utf8`.
 - `Utf8` intentionally does not implement `Ord` so string tries cannot be queried with raw
   `&[u8]`, integers, or `OsStr` keys.
 - `FromIterator<(Vec<Utf8>, V)>` is supported on `Radix<Utf8, V>` and panics if any key is
@@ -93,6 +98,21 @@ If your code named the return type of `iter()`, change `Range<'a, C, V, A>` to
 removed so ancestor iterators can be made lazy later; use `.collect::<Vec<_>>()` if you
 need a slice.
 
+### Changed iterator struct and trait bounds
+
+- `Ancestors<'a, V, A>` and `PathEntries<'a, C, V, A>` dropped their `A` parameter, and
+  `PathEntries<'a, C: Component, V>` now requires `C: Component` on the struct itself.
+- `Values` and `Descendants` previously implemented `Iterator`, `DoubleEndedIterator`,
+  `ExactSizeIterator` (`Values`), `FusedIterator`, and `Debug` with no bound on `C`, and
+  `Clone` with `A: Allocator + Clone` and no bound on `C`. In 0.6, those iterator and
+  `Debug` impls require `C: Component` (with `A: Allocator`), and `Clone` requires
+  `C: Clone` (without `A: Clone`).
+- `Keys`, `Range`, and `PathEntries` replaced `C: Ord + Clone` / `A: Allocator + Clone`
+  with `C: Component` and `A: Allocator` (`Debug` now bounds on `C::Key: Debug`, and
+  `Keys::Item` / `Range::Item` / `PathEntries::Item` yield `C::Key` instead of
+  `Vec<C, A>`). `Keys` also gained `ExactSizeIterator`, and `Descendants` gained
+  `DoubleEndedIterator`.
+
 ### Zero-copy lending and reusable `Scratch` scans (new in 0.6)
 
 - Call `next_ref()` / `next_back_ref()` on `Iter` or `Range` to borrow `(&C::View, &V)`
@@ -121,7 +141,8 @@ implementations are provided for:
 
 - `std::alloc::Global`
 - `std::alloc::System` (when the `std` feature is enabled)
-- `&A` for any `A: Allocator + ?Sized`
+- `&'a A` for any `&'a A: Allocator` (covering both `A: Allocator + ?Sized` and arenas
+  that implement `Allocator` only by reference, such as `bumpalo::Bump`)
 - `Rc<A>` for any `A: Allocator + ?Sized`
 - `Arc<A>` for any `A: Allocator + ?Sized` (when `target_has_atomic = "ptr"`)
 
@@ -154,13 +175,22 @@ trie's allocator `A` and required `A: Allocator + Clone`.
 
 In 0.6:
 
-- Read methods (`get`, `iter`, `keys`, `values`, `range`, `walk_prefix`, `walk_path`,
-  `ancestors`, `minimum`, `maximum`, `clear`, `Txn::commit`) require only `A: Allocator`.
+- Read methods (`get`, `contains`, `get_ancestor`, `strict_ancestor`, `has_ancestor`,
+  `iter`, `keys`, `values`, `range`, `seek_lower_bound`, `walk_prefix`,
+  `walk_prefix_strict`, `walk_path`, `ancestors`, `descendants`,
+  `descendants_inclusive`, `minimum`, `maximum`, `clear`, `Txn::commit`) require only
+  `A: Allocator` (down from `A: Allocator + Clone` on iterators, `minimum`, `maximum`,
+  and `watch`-feature `Txn::commit`).
+- Key-bearing read methods (`get`, `contains`, `get_ancestor`, `strict_ancestor`,
+  `has_ancestor`, `ancestors`, `descendants`, `descendants_inclusive`, `values`) changed
+  their component bound from `C: Ord` to `C: Component`, so custom component types must
+  implement `Clone` in addition to `Ord` even for read-only tries.
 - A trie in a full arena can always be read without touching the arena.
-- `minimum`, `maximum`, `iter`, `keys`, `range`, `walk_prefix`, `walk_prefix_strict`, and
-  `walk_path` return `C::Key` (`Vec<C>` in `Global`, or `String` for `Utf8`) instead of
-  `Vec<C, A>`.
-- `Ancestors<'a, V>` and `PathEntries<'a, C, V>` no longer take an `A` type parameter.
+- `minimum`, `maximum`, `iter`, `keys`, `range`, `seek_lower_bound`, `walk_prefix`,
+  `walk_prefix_strict`, and `walk_path` return `C::Key` (`Vec<C>` in `Global`, or
+  `String` for `Utf8`) instead of `Vec<C, A>`.
+- `Ancestors<'a, V>` and `PathEntries<'a, C: Component, V>` no longer take an `A` type
+  parameter.
 - `drain_descendants`, `drain_prefix`, `try_drain_descendants`, and `try_drain_prefix`
   still return `Vec<V, A>` in the trie's allocator `A`.
 - To allocate scan buffers from a custom allocator `B`, pass `&mut Scratch::new_in(b)` to
@@ -171,10 +201,11 @@ In 0.6:
 ## 4. Watches removed: use `shares_prefix` and `for_each_changed`
 
 The optional `watch`, `future`, `tokio`, and `smol` Cargo features (along with `Watch`,
-`Changed`, `ChangedTimeout`, `RuntimeLite`, `TokioRuntime`, `SmolRuntime`, `watch`,
-`watch_prefix`, `get_watch`, `notify_changes_since`, and `publish_to`) have been removed.
-All builds of `iradix` 0.6 now have zero external dependencies, and `sync::Radix::new` /
-`new_in` are unconditionally `const fn`.
+`Watch::{block_wait, block_wait_timeout, changed, changed_timeout}`, `Changed`,
+`ChangedTimeout`, `RuntimeLite`, `TokioRuntime`, `SmolRuntime`, and `sync::Radix`'s
+`watch`, `watch_prefix`, `get_watch`, `notify_changes_since`, and `publish_to`) have been
+removed. All builds of `iradix` 0.6 now have zero external dependencies, and
+`sync::Radix::new` / `new_in` are unconditionally `const fn`.
 
 Version publication happens outside the trie (for example behind a `Mutex` or `ArcSwap`).
 0.6 gives both `sync::Radix` and `unsync::Radix` three allocation-free version-comparison
@@ -233,20 +264,32 @@ In 0.6:
   works on `Txn` directly.
 - `sync::Txn` also implements `Clone` (mid-transaction snapshot) and
   `From<sync::Radix<C, V, A>>` (moves an owned trie into a `Txn` without cloning).
-- **Breaking:** `sync::Txn::allocator`, `len`, and `is_empty` are now called through
-  `Deref` and are no longer `const fn`.
+- **Breaking:** Only `commit` remains an inherent method on `sync::Txn`; all other
+  previously inherent methods (`allocator`, `len`, `is_empty`, `clear`, `get`,
+  `contains`, `get_ancestor`, `strict_ancestor`, `has_ancestor`, `ancestors`,
+  `descendants`, `descendants_inclusive`, `values`, `walk_path`, `walk_prefix`,
+  `walk_prefix_strict`, `insert`, `remove`, `delete_exact`, `upsert_with`,
+  `remove_descendants`, `delete_prefix`, `drain_descendants`, `drain_prefix`) are now
+  called through `Deref` / `DerefMut` to `sync::Radix`. As a result, `allocator`, `len`,
+  and `is_empty` are no longer `const fn`, and fully-qualified inherent calls such as
+  `Txn::insert(&mut txn, ...)` must switch to method syntax (`txn.insert(...)`) or
+  `sync::Radix::insert(&mut txn, ...)`.
 
 ---
 
 ## 6. `RadixKey` trait updates (`Stored`, `Component`, and `as_stored`)
 
-- `RadixKey::Owned` is renamed to `RadixKey::Stored`, and `RadixKey::to_owned` is renamed
-  to `RadixKey::to_stored`, so importing `RadixKey` does not collide with
-  `ToOwned::to_owned` from the standard prelude (e.g. `.map(str::to_owned)`).
+- `RadixKey::Owned` is renamed to `RadixKey::Stored`, `RadixKey::to_owned` is renamed to
+  `RadixKey::to_stored`, and `RadixKey::compare` takes `&Self::Stored` instead of
+  `&Self::Owned`, so importing `RadixKey` does not collide with `ToOwned::to_owned` from
+  the standard prelude (e.g. `.map(str::to_owned)`).
 - `RadixKey::Stored` is now bound by [`Component`] instead of `Ord + Clone`. `Component`
   is sealed and automatically implemented for every `T: Ord + Clone` as well as `Utf8`.
-  Generic code over `C: Ord + Clone` should widen its bound to `C: Component` if it wants
-  to support `Radix<Utf8, V>` as well.
+  `RadixKey` impls for `[C]`, `Vec<C, A>`, and `[C; N]` as well as
+  `FromIterator<(Vec<C>, V)>` (now on both `sync::Radix` and `unsync::Radix`) likewise
+  use `C: Component` instead of `C: Ord + Clone`. Generic code over `C: Ord + Clone`
+  should widen its bound to `C: Component` if it wants to support `Radix<Utf8, V>` as
+  well.
 - `RadixKey::as_stored(&self) -> Option<&[Self::Stored]>` was added with a default
   implementation returning `None`. Custom contiguous slice-backed keys can override it to
   enable whole-label comparisons during walks and inserts.
@@ -268,6 +311,13 @@ counterpart returning `Result<_, core::alloc::AllocError>`:
 - `try_drain_prefix`
 
 On `Err(AllocError)`, the trie, `len`, and every existing snapshot remain unchanged.
+
+For `upsert_with` on a uniquely owned entry whose value does not lie in the edge
+(anything other than an integer or float of at most 64 bits, `bool`, `char`, or `()`),
+no removal room is allocated ahead of the closure so in-place updates work in a full
+allocator; if the closure returns `None` or panics and joining two edge labels requires
+memory that the allocator cannot provide (or if the allocator unwinds), the process
+aborts. Use `try_upsert_with` in bounded arenas to keep `Err(AllocError)` instead.
 
 [`Utf8`]: https://docs.rs/iradix/latest/iradix/struct.Utf8.html
 [`Component`]: https://docs.rs/iradix/latest/iradix/trait.Component.html
