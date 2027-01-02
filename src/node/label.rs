@@ -285,8 +285,7 @@ impl<C> Parts<C> {
 
   /// Moves the first `at` components of `from` behind the own ones, for which there must be
   /// room, and the others to the front of their place.
-  #[cold]
-  #[inline(never)]
+  #[inline]
   fn append_first(&mut self, from: &mut Self, at: usize) {
     let (len, end) = (self.len as usize, from.len as usize);
     let others = end.checked_sub(at).expect("an index in the label");
@@ -319,7 +318,6 @@ pub(crate) struct Label<C, A: Allocator> {
 }
 
 impl<C, A: Allocator> Label<C, A> {
-  #[inline]
   pub(super) fn with_room(room: usize, alloc: A) -> Result<Self, NoRoom> {
     let parts = Parts::with_room(room, &alloc)?;
     Ok(Self { parts, alloc })
@@ -451,7 +449,10 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
   #[inline]
   pub(super) fn take_tail(parts: &mut Parts<C>, at: usize, alloc: &'a A) -> Result<Self, NoRoom> {
     let behind = parts.len().checked_sub(at).expect("an index in the label");
-    let mut tail = Self::with_room(behind, alloc)?;
+    let mut tail = Self {
+      parts: Parts::with_room(behind, alloc)?,
+      alloc,
+    };
     tail.parts.append(parts, at);
     Ok(tail)
   }
@@ -466,7 +467,6 @@ impl<'a, C, A: Allocator> Label<C, &'a A> {
   /// # Safety
   ///
   /// `alloc` is an allocator of the trie (L2).
-  #[cold]
   #[inline(never)]
   pub(super) unsafe fn cut_off(
     parts: &mut Parts<C>,

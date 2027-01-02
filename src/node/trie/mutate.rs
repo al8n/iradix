@@ -155,6 +155,7 @@ enum Gap<C, A: Allocator> {
 }
 
 impl<C: Component, A: SharedAllocator> Gap<C, A> {
+  #[inline]
   fn new(off: Off, key: &mut impl Walk<C>, alloc: &A) -> Result<Self, NoRoom> {
     Ok(match off {
       Off::New(at) => Self::New(at, key.rest(alloc)?),
@@ -165,6 +166,7 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
   }
 
   /// Puts `value` into a node of ours and counts it. Drops any leftover label last.
+  #[inline]
   fn fill<P: Counter, V>(
     self,
     link: &mut Link<P, C, V, A>,
@@ -186,10 +188,7 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
       Self::Inside(i, n) => (i, n, None),
       Self::Split(i, n, rest) => (i, n, Some(rest)),
     };
-    let left_over = link.split_edge(i, n, rest, value, alloc)?;
-    *len += 1;
-    drop(left_over);
-    Ok(())
+    fill_split(link, i, n, rest, value, len, alloc)
   }
 
   /// Puts `value` into a copy of `node`.
@@ -234,6 +233,23 @@ impl<C: Component, A: SharedAllocator> Gap<C, A> {
       "key component ordering changed during upsert_with callback"
     );
   }
+}
+
+/// Splits an edge of a node of ours, counts the new entry, and drops any leftover label last.
+#[inline(never)]
+fn fill_split<P: Counter, C: Component, V, A: SharedAllocator>(
+  link: &mut Link<P, C, V, A>,
+  i: usize,
+  n: usize,
+  rest: Option<Label<C, A>>,
+  value: V,
+  len: &mut usize,
+  alloc: &A,
+) -> Result<(), NoRoom> {
+  let left_over = link.split_edge(i, n, rest, value, alloc)?;
+  *len += 1;
+  drop(left_over);
+  Ok(())
 }
 
 /// The first node of a trie, for the key whose components are `rest`.
